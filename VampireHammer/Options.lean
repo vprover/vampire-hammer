@@ -70,7 +70,7 @@ register_option vampire.irSetsAsPredicates : Bool := {
 
 register_option vampire.datatypes : Bool := {
   defValue := true
-  descr := "vampire: race an extra first-order search that declares the recursive inductive types the problem mentions as Vampire datatypes, with structural induction (needs a Vampire build with TPTP `datatype` units; with another build the extra search fails and the others proceed)"
+  descr := "vampire: race an extra first-order search that declares the recursive inductive types the problem mentions as Vampire datatypes, with structural induction (the pinned Vampire parses TPTP `datatype` units; with an older build the extra search fails and the others proceed)"
 }
 
 register_option vampire.irAlignDefinitions : Bool := {

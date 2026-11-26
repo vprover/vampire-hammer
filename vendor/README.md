@@ -3,7 +3,7 @@
 | Dependency | Source |
 | --- | --- |
 | TPTP parser | Bundled in [tptp_parser/](tptp_parser/README.md) |
-| Vampire | Certificate-emitting commit `487a35e295a2965e1b579260686b56f344deae24` (`overhaul-polymorphic-export` branch, on top of `tptp-replay-annotations` from `https://github.com/vprover/vampire`; not yet published, so build with `-KvampireRepository=/path/to/vampire`) |
+| Vampire | Certificate-emitting commit `487a35e295a2965e1b579260686b56f344deae24` from `https://github.com/vprover/vampire` (`tptp-replay-annotations` branch) |
 
 Lean and dependency revisions are recorded in [lean-toolchain](../lean-toolchain),
 [lakefile.lean](../lakefile.lean) and [lake-manifest.json](../lake-manifest.json).

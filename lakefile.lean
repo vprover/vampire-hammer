@@ -23,9 +23,7 @@ lean_lib VampireHammer where
 
 /-- Pinned Vampire commit with the replay and higher-order certificates
 this package consumes, TPTP `datatype` units and the datatype replay
-certificates: branch `overhaul-polymorphic-export`, on top of
-`tptp-replay-annotations`. Until that branch is published, fetch it from a
-local clone with `-KvampireRepository=/path/to/vampire`. -/
+certificates, from the `tptp-replay-annotations` branch. -/
 def vampireRevision : String := "487a35e295a2965e1b579260686b56f344deae24"
 
 def vampireRepository : String :=

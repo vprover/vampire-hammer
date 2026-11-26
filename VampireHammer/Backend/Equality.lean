@@ -12,7 +12,6 @@ AVATAR context, leaving this file responsible for the equality inference itself.
 namespace VampireHammer.Backend
 
 open Lean Meta Elab Tactic
-open Auto.Embedding.Lam
 open VampireHammer.ClauseMeta
 open Internal
 

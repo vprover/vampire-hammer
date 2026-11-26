@@ -1,4 +1,4 @@
-import Auto.Tactic
+import VampireHammer.Lemma
 import VampireHammer.Options
 import VampireHammer.Replay.Diagnostics
 import VampireHammer.Export.SearchBudget
@@ -22,7 +22,7 @@ open Lean Meta
 try reflexivity. Lean's dependent substitution updates implicit parameters and
 transports proof fields too; first-order specialization cannot retain these
 connections. No unselected hypothesis is used to close the goal. -/
-private def proveBySelectedSubstitution? (target : Expr) (facts : Array Auto.Lemma) :
+private def proveBySelectedSubstitution? (target : Expr) (facts : Array Lemma) :
     MetaM (Option Expr) := do
   let saved ← saveState
   try
@@ -126,7 +126,7 @@ private def proveConstructorEquivalence? (target : Expr) : MetaM (Option Expr) :
 
 /-- Discharge at most eight application premises by exact collected facts.
 No local hypothesis is consulted unless it belongs to the selected fact set. -/
-private def dischargeSelectedPremises (goals : List MVarId) (facts : Array Auto.Lemma) :
+private def dischargeSelectedPremises (goals : List MVarId) (facts : Array Lemma) :
     MetaM Bool := do
   if goals.length > 8 then return false
   for goal in goals.reverse do
@@ -148,7 +148,7 @@ private def dischargeSelectedPremises (goals : List MVarId) (facts : Array Auto.
 
 /-- Different constructors of one inductive cannot be equal. Use only a
 selected equality proof; the no-confusion principle supplies the contradiction. -/
-private def proveSelectedConstructorClash? (target : Expr) (facts : Array Auto.Lemma) :
+private def proveSelectedConstructorClash? (target : Expr) (facts : Array Lemma) :
     MetaM (Option Expr) := do
   let env ← getEnv
   for fact in facts[:min 64 facts.size] do
@@ -187,7 +187,7 @@ private def compatibleConclusion (target factType : Expr) : MetaM Bool := do
         (env.find? second).any (·.isInductive) then return false
   return true
 
-private def proveWithoutTranslationCore (target : Expr) (facts : Array Auto.Lemma) :
+private def proveWithoutTranslationCore (target : Expr) (facts : Array Lemma) :
     MetaM (Option Expr) := do
   let saved ← saveState
   try
@@ -221,7 +221,7 @@ private def proveWithoutTranslationCore (target : Expr) (facts : Array Auto.Lemm
 /-- Optional direct closure shares one budget across reflexivity, applications,
 premise discharge and structural handlers. Exhaustion leaves the main route
 the original goal and facts, with no speculative assignments. -/
-def proveWithoutTranslation? (target : Expr) (facts : Array Auto.Lemma) : MetaM (Option Expr) := do
+def proveWithoutTranslation? (target : Expr) (facts : Array Lemma) : MetaM (Option Expr) := do
   let budget ← SearchBudget.create (vampire.directProofHeartbeats.get (← getOptions))
   return (← budget.run (proveWithoutTranslationCore target facts)).getD none
 

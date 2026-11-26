@@ -1,4 +1,4 @@
-import Auto.Tactic
+import VampireHammer.Lemma
 
 /-! Coercions of bundled objects in a normal form, with their laws.
 
@@ -89,7 +89,7 @@ private def canonicalizeInstances (type : Expr) : MetaM Expr :=
     catch _ => return .done e)
 
 /-- The fact with its coercion subterms in simp normal form, or `none`. -/
-private def normalize (context : Simp.Context) (fact : Auto.Lemma) : MetaM (Option Auto.Lemma) := do
+private def normalize (context : Simp.Context) (fact : Lemma) : MetaM (Option Lemma) := do
   let defaults := Simp.mkDefaultMethodsCore {}
   let methods := { defaults with
     pre := fun e => if isRewritten e then Simp.rewritePre (rflOnly := false) e else return .continue
@@ -97,8 +97,8 @@ private def normalize (context : Simp.Context) (fact : Auto.Lemma) : MetaM (Opti
   let saved ← saveState
   -- `try` does not catch the heartbeat limit.
   tryCatchRuntimeEx (do
-    let (result, _) ← Auto.Meta.withMaxHeartbeats 8000 <| Simp.main fact.type context (methods := methods)
-    let normal ← Auto.Meta.withMaxHeartbeats 8000 <| canonicalizeInstances result.expr
+    let (result, _) ← withMaxHeartbeats 8000 <| Simp.main fact.type context (methods := methods)
+    let normal ← withMaxHeartbeats 8000 <| canonicalizeInstances result.expr
     if normal == fact.type || normal.hasMVar || (← isTautology normal) then
       saved.restore
       return none
@@ -114,7 +114,7 @@ private def normalize (context : Simp.Context) (fact : Auto.Lemma) : MetaM (Opti
       return none
 
 /-- Copies of the coercion-carrying facts in simp normal form. -/
-def normalizeFacts (facts : Array Auto.Lemma) : MetaM (Array Auto.Lemma) := do
+def normalizeFacts (facts : Array Lemma) : MetaM (Array Lemma) := do
   let candidates := facts.filter fun fact => fact.params.isEmpty && mentionsCoercion fact.type
   if candidates.isEmpty then return #[]
   let context ← Simp.mkContext { maxSteps := 512 } #[← getSimpTheorems] (← getSimpCongrTheorems)
@@ -129,7 +129,7 @@ def normalizeFacts (facts : Array Auto.Lemma) : MetaM (Array Auto.Lemma) := do
 /-- Closed coercions applied in the facts, as the partial applications
 `@DFunLike.coe F α (fun _ => β) i` (with a constant codomain) and
 `@SetLike.coe A B i`. -/
-private def coercions (facts : Array Auto.Lemma) : MetaM (Array Expr) := do
+private def coercions (facts : Array Lemma) : MetaM (Array Expr) := do
   let original ← getLCtx
   let found ← IO.mkRef (#[] : Array Expr)
   for fact in facts do
@@ -149,7 +149,7 @@ private def coercions (facts : Array Auto.Lemma) : MetaM (Array Expr) := do
 
 /-- `∀ f g, f = g ↔ …` from an extensionality lemma `ext_iff {f g}`, and
 `∀ f g, ⇑f = ⇑g → f = g` from `coe_injective`, for one coercion. -/
-private def laws (coercion : Expr) : MetaM (Array Auto.Lemma) := do
+private def laws (coercion : Expr) : MetaM (Array Lemma) := do
   let env ← getEnv
   let arguments := coercion.getAppArgs
   let (extName, injectiveName) := if coercion.isAppOf `DFunLike.coe then
@@ -180,7 +180,7 @@ private def laws (coercion : Expr) : MetaM (Array Auto.Lemma) := do
     return found
 
 /-- Extensionality and coercion injectivity for the coercions of the facts. -/
-def coercionLaws (facts : Array Auto.Lemma) : MetaM (Array Auto.Lemma) := do
+def coercionLaws (facts : Array Lemma) : MetaM (Array Lemma) := do
   let mut found := #[]
   for coercion in ← coercions facts do
     for law in ← laws coercion do
@@ -189,7 +189,7 @@ def coercionLaws (facts : Array Auto.Lemma) : MetaM (Array Auto.Lemma) := do
   return found
 
 /-- The extension passed to `Auto.Monomorphization.monomorphize`. -/
-def extend (facts : Array Auto.Lemma) : MetaM (Array Auto.Lemma) := do
+def extend (facts : Array Lemma) : MetaM (Array Lemma) := do
   let options ← getOptions
   let normalized ← if vampire.normalizeCoercions.get options then normalizeFacts facts else pure #[]
   let laws ← if vampire.coercionLaws.get options then coercionLaws facts else pure #[]

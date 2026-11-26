@@ -1,0 +1,853 @@
+import VampireHammer.IR.Basic
+import Std.Data.HashMap
+import Std.Data.HashSet
+
+/-!
+# Reification: Lean `Expr` → IR
+
+Reification walks a Lean proposition and keeps as much structure as the IR can
+express:
+
+* logical connectives, quantifiers over types, `=`, `≠`, `∃` and (optionally)
+  `ite` become built-ins;
+* a global constant whose type is `(α₁ … αₖ : Sort _) → τ₁ → … → τₙ → σ`, with
+  non-dependent, non-proof parameters `τᵢ`, becomes a polymorphic constant with
+  `k` type parameters (so instance arguments become ordinary term arguments);
+* a global type former `(α₁ … αₖ : Sort _) → Sort _` becomes a type constructor;
+* leading `∀ α : Sort u` binders of a fact become its type parameters.
+
+Everything else is *atomized*: the subterm is abstracted over the bound
+variables and type variables it mentions, and the resulting closed Lean term
+becomes a constant (or type constructor), applied back to those variables.
+Atomization is the fallback whenever the structural translation fails, so it
+only fails when the subterm's own type cannot be expressed (for example a
+dependent type or a proof).
+
+Atoms are identified by their abstracted Lean term, up to `Expr` equality
+after erasing metadata. Definitionally equal but syntactically different
+atoms (for example two instance paths) currently stay distinct symbols.
+-/
+
+namespace VampireHammer.IR
+
+open Lean Meta
+
+/-- Identity of a declared symbol during reification. -/
+inductive SymKey where
+  /-- A global constant. `levels` is empty when its universe levels are
+  re-inferred from the type arguments at each use. -/
+  | global (name : Name) (levels : List Level)
+  /-- An abstracted closed Lean expression. -/
+  | expr (e : Expr)
+  deriving BEq, Hashable, Inhabited
+
+structure ReifyConfig where
+  /-- Translate `ite` as the built-in conditional. Interpretation synthesizes
+  the `Decidable` instance again, which need not be definitionally equal to the
+  source instance; the frontend retries without the built-in in that case. -/
+  iteBuiltin : Bool := true
+  /-- Specialize a global constant to its closed instance arguments: the
+  prefix `@f τ… inst…` up to the last instance argument becomes one symbol
+  (polymorphic in the type variables it mentions), so that instance terms do
+  not become IR terms and class types do not become sorts. -/
+  specializeInstances : Bool := true
+  /-- Keep `Set α` an opaque sort, with `x ∈ s` as membership, instead of the
+  predicate type `α → Prop` it unfolds to. -/
+  opaqueSets : Bool := true
+  deriving Inhabited
+
+structure ReifyContext where
+  config : ReifyConfig := {}
+  /-- Lean fvars standing for `Ty.var 0, Ty.var 1, …`. -/
+  tyVars : Array FVarId := #[]
+  /-- Lean fvars of the enclosing IR binders, outermost first. -/
+  bound : Array FVarId := #[]
+  /-- IR types of `bound`, in the same order. -/
+  boundTys : Array Ty := #[]
+
+structure ReifyState where
+  sig : Signature := {}
+  tyconIds : Std.HashMap SymKey Nat := {}
+  constIds : Std.HashMap SymKey Nat := {}
+  /-- Global constants without a polymorphic IR signature. -/
+  rejectedGlobals : Std.HashSet SymKey := {}
+  deriving Inhabited
+
+abbrev ReifyM := ReaderT ReifyContext (StateRefT ReifyState MetaM)
+
+namespace Reify
+
+private def unsupported (message : MessageData) : ReifyM α :=
+  throwError m!"IR reification: {message}"
+
+/-- Remove all metadata, so that atom keys compare structurally. -/
+partial def eraseMData (e : Expr) : Expr :=
+  e.replace fun
+    | .mdata _ body => some (eraseMData body)
+    | _ => none
+
+/-- Run `structural`; if it fails, discard its symbol table changes and run
+`fallback` instead. Interrupts and runtime limits are never caught. -/
+private def withFallback (structural fallback : ReifyM α) : ReifyM α := do
+  let saved ← get
+  try structural catch ex =>
+    if ex.isInterrupt || ex.isRuntime then throw ex
+    -- Keep negative results: a rejected global stays rejected.
+    let rejectedGlobals := (← get).rejectedGlobals
+    set { saved with rejectedGlobals }
+    fallback
+
+/-- Strip metadata and the binder annotations `outParam`, `semiOutParam`,
+`optParam` and `autoParam`, which do not change the meaning of a type. -/
+partial def cleanType (e : Expr) : Expr :=
+  let e := e.consumeMData
+  if e.isAppOfArity ``outParam 1 || e.isAppOfArity ``semiOutParam 1 ||
+      e.isAppOfArity ``optParam 2 || e.isAppOfArity ``autoParam 2 then
+    cleanType e.getAppArgs[0]!
+  else e
+
+/-- `Sort l` for a level that is not `0`: a binder over types. `Prop` binders
+quantify over propositions, which are ordinary terms of type `Ty.prop`. -/
+def isTypeParamDomain (domain : Expr) : Bool :=
+  match cleanType domain with
+  | .sort l => l.normalize != .zero
+  | _ => false
+
+private def isPropSort (e : Expr) : Bool :=
+  match e with
+  | .sort l => l.normalize == .zero
+  | _ => false
+
+/-- The number of leading type parameters of a constant's type and whether all
+universe parameters of the constant occur in their sorts, so that the levels
+can be re-inferred from the type arguments. -/
+private def typeParamPrefix (type : Expr) (levelParams : List Name) : Nat × Bool :=
+  go type 0 {}
+where
+  go : Expr → Nat → CollectLevelParams.State → Nat × Bool
+    | .forallE _ d b _, k, s =>
+      if isTypeParamDomain d then go b (k + 1) (collectLevelParams s d)
+      else (k, levelParams.all s.params.contains)
+    | .mdata _ e, k, s => go e k s
+    | _, k, s => (k, levelParams.all s.params.contains)
+
+/-- Whether `type` is `(α₁ … αₙ : Sort _) → Sort _` for exactly `n` binders. -/
+private def isTypeFormer : Expr → Nat → Bool
+  | .forallE _ d b _, n + 1 => isTypeParamDomain d && isTypeFormer b n
+  | .mdata _ e, n => isTypeFormer e n
+  | .sort _, 0 => true
+  | _, _ => false
+
+private def globalInterp (info : ConstantInfo) (levelsDetermined : Bool) (levels : List Level) :
+    Interp :=
+  if levelsDetermined then
+    { levelParams := info.levelParams, value := .const info.name (info.levelParams.map .param) }
+  else
+    { value := .const info.name levels }
+
+private def atomInterp (key : Expr) : Interp :=
+  { levelParams := (collectLevelParams {} key).params.toList, value := key }
+
+/-- `fun vars => e` as an atom key, with the universe levels of the abstracted
+binders' sorts renamed canonically (`_ir_u0`, …) and returned as the key's
+parameters to re-infer at each use, so that `α : Type v` and `T0 : Type u`
+give the same key. -/
+private def canonicalKey (vars : Array FVarId) (e : Expr) : MetaM (Expr × List Name) := do
+  let key := eraseMData (← mkLambdaFVars (vars.map .fvar) e)
+  let mut binderParams : Array Name := #[]
+  for x in vars do
+    for p in (collectLevelParams {} (← instantiateMVars (← x.getType))).params do
+      unless binderParams.contains p do binderParams := binderParams.push p
+  let canonical := binderParams.mapIdx fun i _ => Name.mkSimple s!"_ir_u{i}"
+  let key := key.instantiateLevelParams binderParams.toList (canonical.toList.map .param)
+  let others := (collectLevelParams {} key).params.toList.filter (!canonical.contains ·)
+  return (key, canonical.toList ++ others)
+
+/-- A readable hint for the head symbol of an abstracted atom. -/
+private partial def hint (e : Expr) : MetaM String := do
+  match e with
+  | .lam _ _ body _ => hint body
+  | .mdata _ e => hint e
+  | _ =>
+    match e.getAppFn with
+    | .const n _ => pure n.toString
+    | .fvar x =>
+      match (← getLCtx).find? x with
+      | some decl => pure decl.userName.toString
+      | none => pure "local"
+    | .lit (.natVal n) => pure s!"lit_{n}"
+    | .proj s i _ => pure s!"{s}_{i}"
+    | _ => pure "atom"
+
+private def tyconId (key : SymKey) (mk : Unit → ReifyM TyConDecl) : ReifyM Nat := do
+  if let some id := (← get).tyconIds[key]? then return id
+  let decl ← mk ()
+  modifyGet fun s =>
+    let id := s.sig.tycons.size
+    (id, { s with
+      sig := { s.sig with tycons := s.sig.tycons.push decl }
+      tyconIds := s.tyconIds.insert key id })
+
+/-- Whether `general` is strictly more general than `specific` in its
+canonical universe parameters: `specific` is an instance of it
+(`fun (α : Sort u) => …` over `fun (α : Type u) => …`, or over a ground key),
+but not conversely. -/
+private def moreGeneral (general specific : Expr) : MetaM Bool := do
+  let canonical (e : Expr) := (collectLevelParams {} e).params.toList.filter
+    (fun p => "_ir_u".isPrefixOf p.toString)
+  let instanceOf (e target : Expr) : MetaM Bool := withNewMCtxDepth do
+    let params := canonical e
+    let e := e.instantiateLevelParams params (← params.mapM fun _ => mkFreshLevelMVar)
+    withTransparency .instances (isDefEq e target)
+  return (← instanceOf general specific) && !(← instanceOf specific general)
+
+/-- An existing opaque sort key definitionally equal to `key` at instance
+transparency (with the same arity and head), or `key` itself. -/
+private def sameSort (key : Expr) (arity : Nat) : ReifyM Expr := do
+  -- The head constant, or `∀` for a family (`(a b : α) → Decidable (a = b)`).
+  let head (e : Expr) : Option Name :=
+    if e.isForall then some `forall else e.getAppFn.constName?
+  let body (e : Expr) : Expr := Id.run do
+    let mut e := e
+    while e.isLambda do e := e.bindingBody!
+    return e
+  for (k, id) in (← get).tyconIds.toList do
+    let .expr existing := k | continue
+    if existing == key then return key
+    unless (← get).sig.tycons[id]!.arity == arity do continue
+    unless head (body existing) == head (body key) && (head (body key)).isSome do continue
+    -- The canonical universe parameters (`_ir_u…`) of either key may be
+    -- instantiated: a lemma's `fun {α : Type _ir_u0} => …` and the goal's
+    -- `fun {α : Type} => …` are one sort (type parameters are universe-free).
+    let generic (e : Expr) : MetaM Expr := do
+      let params := (collectLevelParams {} e).params.toList.filter
+        (fun p => "_ir_u".isPrefixOf p.toString)
+      return e.instantiateLevelParams params (← params.mapM fun _ => mkFreshLevelMVar)
+    if ← withNewMCtxDepth <| withTransparency .instances do
+        isDefEq (← generic existing) (← generic key) then
+      -- Keep the more general key as the sort's meaning: it also interprets
+      -- the ground uses, whose levels are re-inferred.
+      if ← moreGeneral key existing then
+        let levelParams := (collectLevelParams {} key).params.toList
+        modify fun s => { s with
+          sig := { s.sig with tycons := s.sig.tycons.modify id fun decl =>
+            { decl with interp := { levelParams, value := key } } }
+          tyconIds := s.tyconIds.insert (.expr key) id }
+        return key
+      return existing
+  return key
+
+/-- An existing atom sort family `fun α₁ … αₖ => T` (`k > 0`) and types
+`τ₁ … τₖ` with `T[τ̄] ≡ key`, for a ground key; matched at instance
+transparency, with the family's canonical universe parameters open. -/
+private def familyInstance? (key : Expr) : ReifyM (Option (Nat × Array Expr)) := do
+  let head (e : Expr) : Option Name :=
+    if e.isForall then some `forall else e.getAppFn.constName?
+  let some keyHead := head key | return none
+  for (k, id) in (← get).tyconIds.toList do
+    let .expr family := k | continue
+    let arity := (← get).sig.tycons[id]!.arity
+    if arity == 0 || !family.isLambda then continue
+    let params := (collectLevelParams {} family).params.toList.filter
+      (fun p => "_ir_u".isPrefixOf p.toString)
+    let found? ← withNewMCtxDepth do
+      let family := family.instantiateLevelParams params (← params.mapM fun _ => mkFreshLevelMVar)
+      let (args, _, body) ← lambdaMetaTelescope family (some arity)
+      unless head body == some keyHead do return none
+      unless ← withTransparency .instances (isDefEq body key) do return none
+      let args ← args.mapM instantiateMVars
+      if args.any (·.hasMVar) then return none
+      return some args
+    if let some args := found? then return some (id, args)
+  return none
+
+/-- An existing atom key for a proof of the same proposition as the proof
+`key` (both abstracted the same way), or `key` itself. -/
+private def sameProof (key : Expr) : ReifyM Expr := do
+  let type ← inferType key
+  for (k, _) in (← get).constIds.toList do
+    let .expr existing := k | continue
+    if existing == key then return key
+    unless ← isProof existing do continue
+    if ← withNewMCtxDepth <| withTransparency .instances (isDefEq (← inferType existing) type) then
+      return existing
+  return key
+
+/-- An existing atom key equal to `key` (same head and number of type
+parameters) up to its canonical universe parameters, or `key` itself; the
+more general key is kept as the atom's meaning (see `sameSort`). -/
+private def sameAtom (key : Expr) (tyParams : Nat) : ReifyM Expr := do
+  let body (e : Expr) : Expr := Id.run do
+    let mut e := e
+    while e.isLambda do e := e.bindingBody!
+    return e
+  let head (e : Expr) : Option Name := (body e).getAppFn.constName?
+  let some keyHead := head key | return key
+  let canonical (e : Expr) := (collectLevelParams {} e).params.toList.filter
+    (fun p => "_ir_u".isPrefixOf p.toString)
+  let generic (e : Expr) : MetaM Expr := do
+    let params := canonical e
+    return e.instantiateLevelParams params (← params.mapM fun _ => mkFreshLevelMVar)
+  for (k, id) in (← get).constIds.toList do
+    let .expr existing := k | continue
+    if existing == key then return key
+    unless head existing == some keyHead do continue
+    unless (← get).sig.consts[id]!.tyParams == tyParams do continue
+    let same ← withNewMCtxDepth <| withTransparency .instances do
+      isDefEq (← generic existing) (← generic key)
+    unless same do continue
+    if ← moreGeneral key existing then
+      modify fun s => { s with
+        sig := { s.sig with consts := s.sig.consts.modify id fun decl =>
+          { decl with interp := some (atomInterp key) } }
+        constIds := s.constIds.insert (.expr key) id }
+      return key
+    return existing
+  return key
+
+/-- An existing parametric atom `fun T̄ x̄ => t` (with parameters) and
+arguments `τ̄ ā` with `t[τ̄, ā] ≡ key`, for a ground key: the lemma's numeral
+`fun T inst => @OfNat.ofNat T 2 (… inst …)` at `ℤ` and `Int.instSemiring`.
+Matched at instance transparency; every parameter must be determined. -/
+private def atomFamilyInstance? (key : Expr) : ReifyM (Option (Nat × Array Expr × Array Expr)) := do
+  let body (e : Expr) : Expr := Id.run do
+    let mut e := e
+    while e.isLambda do e := e.bindingBody!
+    return e
+  let some keyHead := key.getAppFn.constName? | return none
+  for (k, id) in (← get).constIds.toList do
+    let .expr family := k | continue
+    unless family.isLambda && (body family).getAppFn.constName? == some keyHead do continue
+    let tyParams := (← get).sig.consts[id]!.tyParams
+    let params := (collectLevelParams {} family).params.toList.filter
+      (fun p => "_ir_u".isPrefixOf p.toString)
+    let found? ← withNewMCtxDepth do
+      let family := family.instantiateLevelParams params (← params.mapM fun _ => mkFreshLevelMVar)
+      let (args, _, inner) ← lambdaMetaTelescope family
+      if args.size < tyParams then return none
+      unless ← withTransparency .instances (isDefEq inner key) do return none
+      let args ← args.mapM instantiateMVars
+      if args.any (·.hasMVar) then return none
+      return some args
+    if let some args := found? then
+      return some (id, args.extract 0 tyParams, args.extract tyParams args.size)
+  return none
+
+private def constId (key : SymKey) (mk : Unit → ReifyM ConstDecl) : ReifyM Nat := do
+  if let some id := (← get).constIds[key]? then return id
+  let decl ← mk ()
+  modifyGet fun s =>
+    let id := s.sig.consts.size
+    (id, { s with
+      sig := { s.sig with consts := s.sig.consts.push decl }
+      constIds := s.constIds.insert key id })
+
+private def tyVarIndex (x : FVarId) : ReifyM Nat := do
+  let some i := (← read).tyVars.findIdx? (· == x)
+    | unsupported m!"{Expr.fvar x} is not a type variable"
+  return i
+
+/-- The de Bruijn index of a bound term variable, if `x` is one. -/
+private def boundIndex? (x : FVarId) : ReifyM (Option Nat) := do
+  let ctx ← read
+  return ctx.bound.findIdx? (· == x) |>.map (ctx.bound.size - 1 - ·)
+
+/-- Run `k` under a new IR binder of Lean type `domain` and IR type `ty`. -/
+private def withBound (name : Name) (bi : BinderInfo) (domain : Expr) (ty : Ty)
+    (k : Expr → ReifyM α) : ReifyM α :=
+  withLocalDecl name bi domain fun x =>
+    withReader (fun c => { c with bound := c.bound.push x.fvarId!, boundTys := c.boundTys.push ty })
+      (k x)
+
+mutual
+
+/-- Translate a Lean type. -/
+partial def reifyType (e : Expr) : ReifyM Ty := do
+  let e := cleanType e
+  -- A type abbreviation and its unfolding are one sort: `α ≃o β` and
+  -- `RelIso (· ≤ ·) (· ≤ ·)`, or a class abbreviation (`DecidableEq α`) and
+  -- its instance family `(a b : α) → Decidable (a = b)`, as normalization may
+  -- leave it. Unfold reducible heads.
+  let e ← match e.getAppFn with
+    | .const name _ =>
+      if (← getReducibilityStatus name) == .reducible then
+        pure (cleanType (← whnfR e))
+      else pure e
+    | _ => pure e
+  -- A type synonym (`Colex α := α`, `WithTop α := Option α`) is the type it
+  -- stands for: Lean identifies them definitionally, and an instance term
+  -- (`Colex.instAdd : Add (Colex α)`) may meet the other spelling
+  -- (`IsLeftCancelAdd α`) after normalization. (A set stays a set when sets
+  -- are opaque.)
+  if let .const name _ := e.getAppFn then
+    if let some (.defnInfo _) := (← getEnv).find? name then
+      unless (← read).config.opaqueSets && name == `Set do
+        let unfolded := cleanType (← whnfD e)
+        if unfolded != e && !unfolded.isForall then return ← reifyType unfolded
+  if isPropSort e then return .prop
+  let ctx ← read
+  if e.hasAnyFVar ctx.bound.contains then
+    unsupported m!"type {e} depends on a bound term variable"
+  match e with
+  | .sort _ => unsupported m!"universe {e} used as a type"
+  | .fvar x =>
+    if ctx.tyVars.contains x then return .var (← tyVarIndex x)
+    atomType e
+  | .forallE _ d b _ =>
+    -- A proposition used as a type is an atomic sort whose elements are its
+    -- proofs; it is never assumed to be nonempty.
+    if ← isProp e then return ← atomType e
+    -- Unsupported, not an opaque sort: `prefixAtom` relies on this to choose
+    -- a longer prefix (`@OfNat.ofNat α 0 inst` rather than `@OfNat.ofNat α`).
+    if b.hasLooseBVars then
+      -- A family of instances (`DecidableEq α`, unfolded by normalization to
+      -- `(a b : α) → Decidable (a = b)`) is an opaque class sort.
+      -- Only a family whose binders are independent, unlike a structure
+      -- constructor's type (`SemilatticeInf.mk`, with proof fields about
+      -- earlier fields), which is a function, not a sort.
+      let independent ← forallTelescopeReducing e fun xs _ => do
+        let mut earlier : Array FVarId := #[]
+        for x in xs do
+          if (← inferType x).hasAnyFVar earlier.contains then return false
+          earlier := earlier.push x.fvarId!
+        return true
+      if independent && (← isClass? e).isSome then return ← atomType e
+      unsupported m!"dependent function type {e}"
+    return .arrow (← reifyType d) (← reifyType b)
+  | _ =>
+    if ← isProp e then return ← atomType e
+    -- A type defined as a function type (`Set α := α → Prop`) is that function
+    -- type: its terms are applied to arguments (`s x`), so an opaque sort would
+    -- make the problem ill-typed.
+    unless ctx.config.opaqueSets && e.isAppOf `Set do
+      if let .forallE _ d b _ ← whnfD e then
+        unless b.hasLooseBVars do return .arrow (← reifyType d) (← reifyType b)
+    match e.getAppFn with
+    | .const n ls => withFallback (globalType n ls e.getAppArgs) (atomType e)
+    | _ => atomType e
+
+/-- A global type former applied to types, such as `List α` or `Nat`. -/
+partial def globalType (n : Name) (levels : List Level) (args : Array Expr) : ReifyM Ty := do
+  let info ← getConstInfo n
+  unless isTypeFormer info.type args.size do
+    unsupported m!"{n} is not a type former of arity {args.size}"
+  let (_, determined) := typeParamPrefix info.type info.levelParams
+  let key := if determined then SymKey.global n [] else .global n levels
+  let id ← tyconId key fun _ =>
+    pure { name := n.toString, arity := args.size, interp := globalInterp info determined levels }
+  return .con id (← args.toList.mapM reifyType)
+
+/-- An opaque type, abstracted over the type variables it mentions. -/
+partial def atomType (e : Expr) : ReifyM Ty := do
+  let ctx ← read
+  if e.hasExprMVar then unsupported m!"type {e} contains metavariables"
+  -- Abstract over the type variables and the local types it mentions, in
+  -- order of occurrence: `(a b : α) → Decidable (a = b)` is the same sort
+  -- whether `α` is a lemma's type variable or the goal's local type.
+  let vars ← (collectFVars {} e).fvarIds.filterM fun x => do
+    if ctx.tyVars.contains x then return true
+    -- A local type on its own is the atom (no abstraction over itself).
+    if ctx.bound.contains x || e.isFVar then return false
+    let .sort l ← whnfD (← x.getType) | return false
+    return !l.isZero
+  let (key, levelParams) ← canonicalKey vars e
+  -- A ground sort may be an existing family at concrete types: the goal's
+  -- `(a b : ℕ) → Decidable (a = b)` is the lemmas' `DecidableEq α` at `ℕ`.
+  if vars.isEmpty then
+    if let some (id, args) ← familyInstance? key then
+      return .con id (← args.toList.mapM reifyType)
+  -- Opaque sorts are identified up to instances: `Submodule F F inst …` is
+  -- one sort whichever instance path spells `inst`.
+  let key ← sameSort key vars.size
+  let id ← tyconId (.expr key) fun _ => do
+    pure { name := ← hint key, arity := vars.size, interp := { levelParams, value := key } }
+  return .con id (← vars.toList.mapM fun x => do
+    if ctx.tyVars.contains x then return .var (← tyVarIndex x)
+    reifyType (.fvar x))
+
+/-- Translate a Lean term (including propositions). -/
+partial def reifyTerm (e : Expr) : ReifyM Tm := do
+  let e := e.consumeMData
+  withFallback (structuralTerm e) (atomTerm e)
+
+partial def structuralTerm (e : Expr) : ReifyM Tm := do
+  match e with
+  | .fvar x =>
+    if let some i ← boundIndex? x then return .bvar i
+    atomTerm e
+  | .lam n d b bi =>
+    let ty ← reifyType d
+    withBound n bi d ty fun x => return .lam ty (← reifyTerm (b.instantiate1 x))
+  | .forallE n d b bi =>
+    unless ← isProp e do unsupported m!"type {e} used as a term"
+    -- A non-dependent proof binder is an implication; a dependent one
+    -- quantifies over the proofs of `d`, an atomic sort.
+    if (← isProp d) && !b.hasLooseBVars then
+      return Tm.mkAppN (.builtin .imp []) #[← reifyTerm d, ← reifyTerm b]
+    let ty ← reifyType d
+    withBound n bi d ty fun x => do
+      return .app (.builtin .all [ty]) (.lam ty (← reifyTerm (b.instantiate1 x)))
+  | .letE _ _ value body _ => reifyTerm (body.instantiate1 value)
+  | .app .. | .const .. => reifyApp e
+  | _ => unsupported m!"unsupported term {e}"
+
+/-- The maximal data terms inside a type that mention variables: `f '' s` in
+`Set.Elem (f '' s)`, `s` in `↑s`. Not types, proofs or instances, and nothing
+under a binder. A type with such a subterm depends on terms, which an IR sort
+cannot. -/
+partial def termsInType (t : Expr) : MetaM (Array Expr) := do
+  let t := t.consumeMData
+  if t.hasLooseBVars || t.hasExprMVar || !t.hasFVar then return #[]
+  unless ← isType t do
+    if ← isProof t then return #[]
+    if (← isClass? (← inferType t)).isSome then return #[]
+    return #[t]
+  match t with
+  | .app .. => t.getAppArgs.foldlM (fun acc a => return acc ++ (← termsInType a)) #[]
+  | _ => return #[]
+
+partial def reifyApp (e : Expr) : ReifyM Tm := do
+  let fn := e.getAppFn.consumeMData
+  let args := e.getAppArgs
+  -- A proof is one atom: split into a function and its arguments
+  -- (`ne_nil_of_mem α a l` applied to `ha`), the function's type would be a
+  -- proposition, an opaque sort rather than a function type.
+  if ← isProof e then return ← atomTerm e
+  -- With opaque sets, a set applied to an element is membership, whatever
+  -- the head of the set expression: `s x`, `Set.univ x`, `sᶜ x`.
+  if (← read).config.opaqueSets then
+    let mut type ← instantiateMVars (← inferType fn)
+    for i in [:args.size] do
+      if type.isAppOf `Set && i < args.size then
+        let set := mkAppN fn (args.extract 0 i)
+        let membership ← mkAppM ``Membership.mem #[set, args[i]!]
+        return Tm.mkAppN (← reifyTerm membership) (← (args.extract (i + 1) args.size).mapM reifyTerm)
+      let .forallE _ _ body _ ← whnf type | break
+      type ← instantiateMVars (body.instantiate1 args[i]!)
+  match fn with
+  | .const n levels =>
+    if let some t ← builtinApp? n args then return t
+    -- A type argument that depends on terms (`Nonempty ↑(f '' s)`): one atom
+    -- over those terms, the same for a bound `s` in a lemma.
+    if ← args.anyM (fun a => do
+        return !a.hasLooseBVars && (← isType a) && !(← termsInType a).isEmpty) then
+      return ← atomTerm e
+    if let some t ← specializedApp? fn args then return t
+    withFallback (do
+        let id ← globalConst n levels
+        let decl := (← get).sig.consts[id]!
+        if args.size < decl.tyParams then
+          unsupported m!"{n} is applied to fewer than {decl.tyParams} type arguments"
+        let tys ← (args.extract 0 decl.tyParams).toList.mapM reifyType
+        let rest ← (args.extract decl.tyParams args.size).mapM reifyTerm
+        return Tm.mkAppN (.const id tys) rest)
+      (prefixAtom fn args 1)
+  | .lam .. => reifyTerm e.headBeta
+  | _ =>
+    -- Bound variables, local constants and other heads: translate the head on
+    -- its own, so that its applications share one symbol.
+    let head ← structuralTerm fn
+    return Tm.mkAppN head (← args.mapM reifyTerm)
+
+/-- For a constant without a polymorphic IR signature (for example one with
+dependent parameters, like a structure projection `@op P Q r n`), atomize the
+shortest proper prefix `@op P Q` whose type the IR can express, and apply it to
+the remaining arguments. All applications then share one function symbol,
+instead of each becoming its own atom. Fails if no proper prefix works; the
+caller then atomizes the whole application. -/
+partial def prefixAtom (fn : Expr) (args : Array Expr) (k : Nat) : ReifyM Tm := do
+  unless k < args.size do unsupported m!"no prefix of {fn} has an IR type"
+  -- Only split before an explicit argument: implicit and instance arguments
+  -- are determined by the earlier ones and belong to the symbol.
+  let info ← getFunInfoNArgs fn args.size
+  unless info.paramInfo[k]?.all (·.binderInfo.isExplicit) do
+    return ← prefixAtom fn args (k + 1)
+  withFallback (do
+      let head ← atomTerm (mkAppN fn (args.extract 0 k))
+      let rest ← (args.extract k args.size).mapM reifyTerm
+      return Tm.mkAppN head rest)
+    (prefixAtom fn args (k + 1))
+
+/-- `@f τ… inst… x…` with closed instance arguments as the symbol
+`@f τ… inst…` applied to `x…` (see `ReifyConfig.specializeInstances`). The
+prefix ends at the last instance argument and must contain no explicit
+argument, no bound variable and no type variable. `none` if the application does not qualify or
+the prefix has no IR type. -/
+partial def specializedApp? (fn : Expr) (args : Array Expr) : ReifyM (Option Tm) := do
+  let ctx ← read
+  unless ctx.config.specializeInstances do return none
+  let info ← getFunInfoNArgs fn args.size
+  let some last := (List.range args.size).reverse.find? fun i =>
+      info.paramInfo[i]?.any (·.binderInfo.isInstImplicit)
+    | return none
+  for i in [:last + 1] do
+    if info.paramInfo[i]?.any (·.binderInfo.isExplicit) then return none
+    if ctx.bound.any args[i]!.containsFVar then return none
+    -- Ground prefixes only: a polymorphic fact meets ground ones by
+    -- monomorphization (`IR/Instances`), and a symbol keyed on `List.{u}`
+    -- could not be shared with one keyed on `List.{0}`.
+    if ctx.tyVars.any args[i]!.containsFVar then return none
+  try
+    let head ← atomTerm (mkAppN fn (args.extract 0 (last + 1)))
+    let rest ← (args.extract (last + 1) args.size).mapM reifyTerm
+    return some (Tm.mkAppN head rest)
+  catch ex =>
+    if ex.isInterrupt || ex.isRuntime then throw ex
+    return none
+
+/-- Recognize logical constants. Partial applications are eta-expanded. -/
+partial def builtinApp? (n : Name) (args : Array Expr) : ReifyM (Option Tm) := do
+  let spec? : Option (Builtin × Bool × List Nat) := match n with
+    | ``True => some (.true, false, [])
+    | ``False => some (.false, false, [])
+    | ``Not => some (.not, false, [0])
+    | ``And => some (.and, false, [0, 1])
+    | ``Or => some (.or, false, [0, 1])
+    | ``Iff => some (.iff, false, [0, 1])
+    | ``Eq => some (.eq, true, [1, 2])
+    | ``Exists => some (.ex, true, [1])
+    | ``ite => some (.ite, true, [1, 3, 4])
+    | _ => none
+  -- With opaque sets, an equation with a set on one side is an equation of
+  -- sets: a predicate on the other side (`fun x => …`, as definition
+  -- unfolding may leave it) is the set `{x | …}`, definitionally.
+  if n == ``Eq && args.size == 3 && (← read).config.opaqueSets then
+    let types ← #[args[1]!, args[2]!].mapM fun a => do instantiateMVars (← inferType a)
+    if let some set := types.find? (·.isAppOf `Set) then
+      if !args[0]!.isAppOf `Set || types.any (!·.isAppOf `Set) then
+        let builder := if (← getEnv).contains `Set.ofPred then `Set.ofPred else `setOf
+        let sides ← (#[args[1]!, args[2]!].zip types).mapM fun (a, t) =>
+          if t.isAppOf `Set then pure a else mkAppM builder #[a]
+        return some (Tm.mkAppN (.builtin .eq [← reifyType set]) (← sides.mapM reifyTerm))
+  if n == ``Ne && args.size == 3 then
+    let ty ← reifyType args[0]!
+    return some <| .app (.builtin .not [])
+      (Tm.mkAppN (.builtin .eq [ty]) #[← reifyTerm args[1]!, ← reifyTerm args[2]!])
+  let some (b, hasTyArg, positions) := spec? | return none
+  if b == .ite && !(← read).config.iteBuiltin then return none
+  if hasTyArg && args.isEmpty then return none
+  let tys ← if hasTyArg then pure [← reifyType args[0]!] else pure []
+  let present := positions.filter (· < args.size)
+  let termArgs ← present.toArray.mapM fun i => reifyTerm args[i]!
+  let used := positions.foldl (fun m i => max m (i + 1)) (if hasTyArg then 1 else 0)
+  if present.length < positions.length then
+    return some (Tm.etaBuiltin b tys termArgs)
+  let extra ← (args.extract used args.size).mapM reifyTerm
+  return some (Tm.mkAppN (Tm.mkAppN (.builtin b tys) termArgs) extra)
+
+/-- Declare a global constant with a polymorphic IR signature, or fail. -/
+partial def globalConst (n : Name) (levels : List Level) : ReifyM Nat := do
+  let info ← getConstInfo n
+  let (k, determined) := typeParamPrefix info.type info.levelParams
+  let key := if determined then SymKey.global n [] else .global n levels
+  if let some id := (← get).constIds[key]? then return id
+  if (← get).rejectedGlobals.contains key then
+    unsupported m!"{n} has no IR signature"
+  try
+    let type ← instantiateTypeLevelParams info.toConstantVal levels
+    let decl ← forallTelescope type fun xs body => do
+      let tyVars := (xs.extract 0 k).map (·.fvarId!)
+      let params := xs.extract k xs.size
+      let paramIds := params.map (·.fvarId!)
+      withReader (fun c => { c with tyVars, bound := #[], boundTys := #[] }) do
+        let mut domains := #[]
+        for x in params do
+          let d ← x.fvarId!.getType
+          if isTypeParamDomain d then unsupported m!"{n} has a type parameter after a term parameter"
+          if d.hasAnyFVar paramIds.contains then unsupported m!"{n} has a dependent parameter"
+          if ← isProp d then unsupported m!"{n} has a proof parameter"
+          domains := domains.push (← reifyType d)
+        if body.hasAnyFVar paramIds.contains then unsupported m!"{n} has a dependent result type"
+        let result ← reifyType body
+        pure { name := n.toString, tyParams := k, type := Ty.arrows domains.toList result,
+               interp := some (globalInterp info determined levels) : ConstDecl }
+    constId key fun _ => pure decl
+  catch ex =>
+    if ex.isInterrupt || ex.isRuntime then throw ex
+    modify fun s => { s with rejectedGlobals := s.rejectedGlobals.insert key }
+    throw ex
+
+/-- An atom, with the proofs among the direct arguments of an application
+generalized: `@invFun α β ⟨a⟩` is the atom `fun h => @invFun α β h` applied
+to the proof, so that it is the same symbol as `@invFun α β h` under a bound
+`h : Nonempty α` in a lemma (`atomTermCore` abstracts over the generalized
+proofs as over bound variables). Proofs of one proposition are one symbol, so
+nothing is lost. -/
+partial def atomTerm (e : Expr) : ReifyM Tm := do
+  if !e.isApp || (← isProof e) then return ← atomTermCore e #[]
+  let args := e.getAppArgs
+  -- The subterms to generalize: proofs among the direct arguments, and the
+  -- data terms inside type arguments (`f '' s` in `Nonempty ↑(f '' s)`).
+  let mut generalize : Array Expr := #[]
+  for arg in args do
+    if arg.hasLooseBVars || arg.hasExprMVar then continue
+    if !arg.isFVar && (← isProof arg) then
+      generalize := generalize.push arg
+    else if ← isType arg then
+      for t in ← termsInType arg do
+        unless generalize.contains t do generalize := generalize.push t
+  -- Not a subterm that the type of another free variable of the application
+  -- mentions (the relation of `f : α ≃o β` in `⇑f`): generalized, `f` would
+  -- no longer fit.
+  let mut fvarTypes : Array Expr := #[]
+  for y in (collectFVars {} e).fvarIds do
+    let t ← instantiateMVars (← y.getType)
+    -- Also unfolded: `α ≃o β` is `RelIso (· ≤ ·) (· ≤ ·)`.
+    fvarTypes := fvarTypes.push t |>.push (← Core.betaReduce (← whnfR t))
+  generalize := generalize.filter fun u =>
+    !fvarTypes.any fun t => (t.find? (· == u)).isSome
+  if generalize.isEmpty then return ← atomTermCore e #[]
+  let rec go (j : Nat) (e' : Expr) (extra : Array (FVarId × Expr)) : ReifyM Tm := do
+    if h : j < generalize.size then
+      let original := generalize[j]
+      let type ← inferType original
+      withLocalDeclD `h type fun x =>
+        go (j + 1) (e'.replace fun y => if y == original then some x else none)
+          (extra.push (x.fvarId!, original))
+    else
+      -- Only if the application still type-checks with the subterms
+      -- generalized (a later argument's type may mention a proof), and the
+      -- result does not depend on them; otherwise the plain atom.
+      let mine (x : FVarId) := extra.any (·.1 == x)
+      let independent ← (try
+          pure !(← instantiateMVars (← inferType e')).hasAnyFVar mine
+        catch _ => pure false)
+      if ← (try Meta.isTypeCorrect e' catch _ => pure false) then
+        if independent then
+          -- No symbol created under the generalized locals may mention them.
+          let saved ← get
+          try
+            let tm ← atomTermCore e' extra
+            let sig := (← get).sig
+            let leaked := sig.consts.any (fun c => c.interp.any (·.value.hasAnyFVar mine)) ||
+              sig.tycons.any (fun t => t.interp.value.hasAnyFVar mine)
+            unless leaked do return tm
+            set saved
+          catch ex =>
+            if ex.isInterrupt || ex.isRuntime then throw ex
+            set saved
+      atomTermCore e #[]
+  go 0 e #[]
+
+/-- Abstract `e` over the bound and type variables it mentions (and the
+generalized proofs `extra`) and declare the result as a constant. Fails only
+if the type of `e` has no IR translation. -/
+partial def atomTermCore (e : Expr) (extra : Array (FVarId × Expr)) : ReifyM Tm := do
+  let ctx ← read
+  if e.hasExprMVar then unsupported m!"term {e} contains metavariables"
+  -- Abstract over the bound variables the term mentions, and over local
+  -- instance variables: `@IsCompl α (toPartialOrder inst) (toBoundedOrder inst)`
+  -- must be the same symbol whether `inst` is bound (in a lemma) or a local
+  -- instance (in the goal). In order of first occurrence, so that both give
+  -- the same abstraction.
+  let occurring := (collectFVars {} e).fvarIds
+  let localInstances ← if e.isFVar then pure #[] else
+    occurring.filterM fun x => do
+      if ctx.bound.contains x || ctx.tyVars.contains x then return false
+      return (← isClass? (← instantiateMVars (← x.getType))).isSome
+  -- Not an instance that the type of another free variable of the atom
+  -- mentions (`f : α ≃o β` over `[LE α]` in `⇑f`): abstracted, `f` would
+  -- escape its scope.
+  let localInstances ← localInstances.filterM fun x => do
+    for y in occurring do
+      if y == x || ctx.bound.contains y || localInstances.contains y then continue
+      let t ← instantiateMVars (← y.getType)
+      if t.containsFVar x || (← whnfR t).containsFVar x then return false
+    return true
+  let generalized := extra.map (·.1)
+  let xs := occurring.filter fun x =>
+    ctx.bound.contains x || localInstances.contains x || generalized.contains x
+  -- Only if the atom's type stays non-dependent: a proof argument whose type
+  -- mentions the instance (`SemilatticeInf.mk inst p₁ p₂`) would make it depend.
+  let dependent (xs : Array FVarId) : MetaM Bool := do
+    let mut t ← inferType (← mkLambdaFVars (xs.map .fvar) e)
+    for _ in xs do
+      let .forallE _ _ b _ ← whnf t | return true
+      if b.hasLooseBVars then return true
+      t := b
+    return false
+  let xs ← if !localInstances.isEmpty && (← dependent xs) then
+      pure (xs.filter (!localInstances.contains ·))
+    else pure xs
+  let type ← instantiateMVars (← inferType e)
+  let body ← mkLambdaFVars (xs.map .fvar) e
+  -- Type parameters of the atom: the type variables and, as for opaque
+  -- sorts, the local types it mentions, in order of first occurrence, so that
+  -- `@invFun α β h` is the same symbol whether `α` is a lemma's type variable
+  -- or the goal's local type.
+  let isLocalType (x : FVarId) : MetaM Bool := do
+    if ctx.bound.contains x || ctx.tyVars.contains x || generalized.contains x then return false
+    if e == .fvar x then return false
+    let .sort l ← whnfD (← instantiateMVars (← x.getType)) | return false
+    return !l.isZero
+  let occurringFVars := (collectFVars (collectFVars {} body) type).fvarIds.foldl
+    (fun acc x => if acc.contains x then acc else acc.push x) #[]
+  -- A local type can only be abstracted if no other free variable of the
+  -- key depends on it (`f : α → β` in `fun α β => f` would escape its scope).
+  let mut freeTypes : Array Expr := #[]
+  for y in occurringFVars do
+    unless ctx.tyVars.contains y do freeTypes := freeTypes.push (← instantiateMVars (← y.getType))
+  let mut vars : Array FVarId := #[]
+  for x in occurringFVars do
+    if ctx.tyVars.contains x then vars := vars.push x
+    else if (← isLocalType x) && !freeTypes.any (·.containsFVar x) then vars := vars.push x
+  let locals := vars.filter (!ctx.tyVars.contains ·)
+  let (key, _) ← canonicalKey vars body
+  -- A ground term may be an existing parametric atom at concrete arguments
+  -- (a lemma's numeral at `ℤ`); then it is that atom applied, so that an
+  -- equation between it and another spelling relates the lemma's symbol.
+  if vars.isEmpty && xs.isEmpty && !(← get).constIds.contains (.expr key) && !(← isProof e) then
+    if let some (id, tyArgs, termArgs) ← atomFamilyInstance? key then
+      let tys ← tyArgs.toList.mapM reifyType
+      return Tm.mkAppN (.const id tys) (← termArgs.mapM reifyTerm)
+  -- Proofs of one proposition are one symbol (proof irrelevance): another
+  -- proof of `l ≠ []` must not make `l.getLast h` a different term.
+  let key ← if ← isProof e then sameProof key else sameAtom key vars.size
+  let extended := ctx.tyVars ++ locals
+  let (result, domains) ← withReader (fun c => { c with tyVars := extended }) do
+    let result ← reifyType type
+    let domains ← xs.mapM fun x => do
+      match ctx.bound.findIdx? (· == x) with
+      | some i => pure ctx.boundTys[i]!
+      | none => reifyType (← instantiateMVars (← x.getType))
+    return (result, domains)
+  let rename := extended.mapIdx fun i x => match vars.findIdx? (· == x) with
+    | some j => Ty.var j
+    | none => Ty.var i
+  let type := (Ty.arrows domains.toList result).subst rename
+  let id ← constId (.expr key) fun _ => do
+    pure { name := ← hint key, tyParams := vars.size, type, interp := some (atomInterp key) }
+  let tyArgs ← vars.toList.mapM fun x => do
+    if ctx.tyVars.contains x then return .var (← tyVarIndex x) else reifyType (.fvar x)
+  let args ← xs.mapM fun x => do
+    if let some (_, proof) := extra.find? (·.1 == x) then return ← reifyTerm proof
+    match ← boundIndex? x with
+    | some i => pure (Tm.bvar i)
+    | none => reifyTerm (.fvar x)
+  return Tm.mkAppN (.const id tyArgs) args
+
+end
+
+end Reify
+
+/-- Reify a closed Lean proposition. Leading `∀ α : Sort u` binders become
+the fact's type parameters. -/
+partial def reifyFact (name : Name) (role : Role) (statement : Expr)
+    (proof? : Option Expr := none) : ReifyM Fact := do
+  let statement ← instantiateMVars statement
+  unless ← isProp statement do
+    throwError "IR reification: {name} is not a proposition: {statement}"
+  let rec go (e : Expr) (tyVars : Array FVarId) (params : Array (Name × Expr)) :
+      ReifyM Fact := do
+    match e.consumeMData with
+    | .forallE n d b bi =>
+      if Reify.isTypeParamDomain d then
+        return ← withLocalDecl n bi d fun x =>
+          go (b.instantiate1 x) (tyVars.push x.fvarId!) (params.push (n, Reify.cleanType d))
+    | _ => pure ()
+    let body ← withReader (fun c => { c with tyVars, bound := #[], boundTys := #[] })
+      (Reify.reifyTerm e)
+    return { name, role, tyParams := params, body, statement, proof? }
+  go statement #[] #[]
+
+end VampireHammer.IR

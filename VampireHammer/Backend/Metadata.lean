@@ -1,9 +1,9 @@
-import VampireHammer.Backend.Types
+import VampireHammer.Backend.Certificate
 import Tptp
 
 /-!
 Decode the generic TPTP annotation grammar into the certificates in
-`Backend.Types`. Each `Inference.*?` decoder validates one certificate shape.
+`Backend.Certificate`. Each `Inference.*?` decoder validates one certificate shape.
 
 This layer does not instantiate variables or build Lean proofs: raw unifier
 terms remain `MetadataTerm` until a handler opens the conclusion binders.
@@ -12,7 +12,6 @@ terms remain `MetadataTerm` until a handler opens the conclusion binders.
 namespace VampireHammer.Backend
 
 open Lean Meta Elab Tactic
-open Auto.Embedding.Lam
 open Tptp.Data
 
 namespace MetadataTerm
@@ -45,6 +44,23 @@ private def numberText : Tptp.Data.Number → String
   | value => reprStr value
 
 /- Convert TPTP's generic annotation AST to the reconstruction API. -/
+/-- `$fot($true)` and `$fot($false)`, which is how the parser reads the bare
+FOOL constants Vampire prints in certificate terms. -/
+private def foolConstant? : FormulaData → Option String
+  | .fofTerm (.fofFunctionTerm (.fofDefinedTerm (.fofDefinedAtomicTerm
+      (.mk (.definedConstant (.mk (.mk (.mk (.mk name))))))))) =>
+    match name.dropWhile (· == '$') |>.toString with
+    | "true" => some "$true"
+    | "false" => some "$false"
+    | _ => none
+  | _ => none
+
+/-- `$fot(sK2)`, a constant as formula data: how NewCNF prints a constant
+Skolem replacement (`skolemize(X0, $fot(sK2))`). -/
+private def fotConstant? : FormulaData → Option String
+  | .fofTerm (.fofFunctionTerm (.fofPlainTerm (.constant (.mk (.mk name))))) => some (word name)
+  | _ => none
+
 mutual
 
 private partial def ofGeneralTerm : GeneralTerm → MetadataTerm
@@ -55,7 +71,9 @@ private partial def ofGeneralTerm : GeneralTerm → MetadataTerm
   | .generalData (.distinctObject (.mk text)) => .distinctObject text
   | .generalData (.formulaData (.thfFormula (.thfLogicFormula rawFormula))) =>
     .higherOrder (THF.Syntax.term rawFormula)
-  | .generalData (.formulaData _) => .formula
+  | .generalData (.formulaData data) => match foolConstant? data <|> fotConstant? data with
+    | some name => .atom name
+    | none => .formula
   | .generalDataGeneralTerm head tail => .annotated (ofGeneralData head) (ofGeneralTerm tail)
   | .generalList entries => .list (ofList entries)
 
@@ -67,7 +85,9 @@ private partial def ofGeneralData : GeneralData → MetadataTerm
   | .distinctObject (.mk text) => .distinctObject text
   | .formulaData (.thfFormula (.thfLogicFormula rawFormula)) =>
     .higherOrder (THF.Syntax.term rawFormula)
-  | .formulaData _ => .formula
+  | .formulaData data => match foolConstant? data <|> fotConstant? data with
+    | some name => .atom name
+    | none => .formula
 
 private partial def ofTerms : GeneralTerms → Array MetadataTerm
   | .mk first rest => #[ofGeneralTerm first] ++ rest.toArray.map fun | .mk term => ofGeneralTerm term
@@ -128,11 +148,28 @@ def Inference.ofDefinition (info : UsefulInfo) (marker : Parents) : Inference :=
     | #["general_splitting_component_introduction"] => "general_splitting_component_introduction"
     | #["inequality_splitting_name_introduction"] => "inequality_splitting_name_introduction"
     | #["equality_proxy_definition"] => "equality_proxy_definition"
+    | #["fool_formula_definition"] => "fool_formula_definition"
     | _ => "avatar_definition"
   { rule, info := metadataList info, parents := #[] }
 
-/-- Only the EUF conflict marker and the FOOL exhaustiveness and distinctness
-axioms are accepted here. Their handlers independently prove the purported theory axiom; other
+/-- Vampire's datatype theory axioms, by their printed name
+(`'structural_induction_formula_(one)'`): structural induction formulas of
+every kind, and the distinctness and injectivity axioms. The handlers prove
+them from the datatype laws. -/
+def datatypeTheoryRule? (name : String) : Option String :=
+  if name.startsWith "structural_induction_formula" then some "structural_induction_formula"
+  else if name == "term_algebras_distinctness_axiom" || name == "term_algebras_injectivity_axiom" then
+    some name
+  else none
+
+/-- Rules about datatypes: their theory axioms and Vampire's datatype
+inferences (`term_algebras_injectivity_(generating)`, …). Their handlers may use
+the datatype laws. -/
+def isDatatypeRule (rule : String) : Bool :=
+  rule == "structural_induction_formula" || rule.startsWith "term_algebras_"
+
+/-- Only the EUF conflict marker, the FOOL exhaustiveness and distinctness
+axioms and the datatype axioms (`datatypeTheoryRule?`) are accepted here. Their handlers independently prove the purported theory axiom; other
 introduced theory nodes stay unsupported. -/
 def Inference.ofTheory? (info : UsefulInfo) : Option Inference := do
   let entries := metadataList info
@@ -140,6 +177,7 @@ def Inference.ofTheory? (info : UsefulInfo) : Option Inference := do
     | #[.atom "theory_tautology_sat_conflict"] => some "theory_tautology_sat_conflict"
     | #[.atom "fool_exhaustiveness_axiom"] => some "fool_exhaustiveness_axiom"
     | #[.atom "fool_distinctness_axiom"] => some "fool_distinctness_axiom"
+    | #[.atom name] => datatypeTheoryRule? name
     | _ => none
   pure { rule, info := #[], parents := #[] }
 
@@ -538,7 +576,7 @@ replay reads off the definition itself (see `Replay/Symbols.lean`). -/
 def symbolDefinitionRules : Array String :=
   #["predicate_definition_introduction", "function_definition", "fool_ite_definition",
     "general_splitting_component_introduction", "inequality_splitting_name_introduction",
-    "equality_proxy_definition"]
+    "equality_proxy_definition", "fool_formula_definition"]
 
 /-- Decode the one fresh symbol certified by a formula-naming definition, or
 by one of the other `symbolDefinitionRules`. -/
@@ -616,6 +654,71 @@ def Inference.skolemization? (inference : Inference) : Option SkolemizationInfo 
   guard (bindings.all fun binding =>
     (bindings.filter (·.existentialVariable == binding.existentialVariable)).size == 1)
   pure { bindings }
+
+/-- The Skolem replacements (possibly none) of a `cnf_transformation` by
+Vampire's NewCNF clausifier, which clausifies induction formulas even under
+`--newcnf off`:
+`skolemize(X0, $fot(sK2))` entries at the top level of the certificate, and the
+symbols this step introduces (`new_symbols(skolem, [sK2])`; a sibling clause of
+the same formula reuses them). Only constant Skolems are supported: an
+induction formula is closed. -/
+structure NewCnfSkolemization where
+  bindings : Array SkolemBinding
+  introduced : Array String
+  deriving Inhabited
+
+def Inference.newCnfSkolemization? (inference : Inference) : Option NewCnfSkolemization := do
+  guard (inference.rule == "cnf_transformation")
+  guard <| inference.info.any fun
+    | .application "newcnf" _ => true
+    | _ => false
+  let mut introduced : Array String := #[]
+  let mut bindings : Array SkolemBinding := #[]
+  for entry in inference.info do
+    match entry with
+    | .application "new_symbols" #[.atom "skolem", .list symbols] =>
+      for symbol in symbols do
+        if let .atom name := symbol then
+          unless introduced.contains name do introduced := introduced.push name
+    | .application "skolemize" #[.variable variableName, replacement] =>
+      let replacement := match replacement with
+        | .application "$fot" #[inner] => inner
+        | other => other
+      let .atom symbol := replacement | none
+      unless bindings.any (·.existentialVariable == variableName) do
+        bindings := bindings.push { existentialVariable := variableName, symbol, arguments := #[] }
+    | _ => continue
+  guard (introduced.all fun symbol => bindings.any (·.symbol == symbol))
+  pure { bindings, introduced }
+
+/-- The certificate of a term algebra inference: the premise literal it acts on
+(`term_algebra_literal(literal(fP,i))`) and, for generating injectivity, the
+constructor argument (`term_algebra_argument(j)`, among the term arguments). -/
+structure TermAlgebraLiteralInfo where
+  literal : LiteralRef
+  argument : Nat := 0
+
+def Inference.termAlgebraLiteral? (inference : Inference) : Option TermAlgebraLiteralInfo := do
+  guard (inference.rule.startsWith "term_algebras_")
+  let mut found : Option LiteralRef := none
+  let mut argument := 0
+  for entry in inference.info do
+    match entry with
+    | .application "term_algebra_literal" #[reference] => found := literal? reference
+    | .application "term_algebra_argument" #[.number text] => argument := text.toNat?.getD 0
+    | _ => continue
+  let literal ← found
+  pure { literal, argument }
+
+/-- The certificate of an induction hyperresolution: one substitution per
+parent, in parent order, after which the conclusion is a propositional
+consequence of the instantiated parents. -/
+def Inference.inductionHyperresolution? (inference : Inference) : Option (Array ParentSubstitution) := do
+  guard (inference.rule == "induction_hyperresolution")
+  for entry in inference.info do
+    if let .application "unifier" #[.list entries] := entry then
+      return ← entries.mapM substitution?
+  none
 
 /-- Decode the permutation carried by an explicit parser-side clause bridge.
 The entry at output position `i` is the source-clause position that supplies

@@ -1,4 +1,4 @@
-import Auto.Tactic
+import VampireHammer.Lemma
 import VampireHammer.Options
 
 /-! Provenance retained in checked proof terms, including cached proofs. -/
@@ -36,7 +36,7 @@ def foundStrategy? (proof : Expr) : Option String :=
       | .lit (.strVal text) => some text
       | _ => none
 
-def markLemma (lemma : Auto.Lemma) : Auto.Lemma :=
+def markLemma (lemma : Lemma) : Lemma :=
   let proof := mkApp3 (mkConst ``additionalFact) lemma.type
     (toExpr (toString lemma.deriv)) lemma.proof
   { lemma with proof }
@@ -81,40 +81,5 @@ def shortTerm (term : String) : CoreM String :=
   if term.isEmpty || term.any (fun c => c == ' ' || c == '(' || c == '*' || c == '[') || term == "*" then
     pure term
   else shortName term
-
-/-- Emit once, after cache lookup or search has committed its winning proof.
-Unused collected premises and failed speculative attempts produce no report.
-The suggestion is a `vampire only` call that supplies the requested hints plus
-exactly the automatic premises the proof used. -/
-def report (goal : MVarId) (hints : TSyntax ``Auto.hints) : TacticM Unit := goal.withContext do
-  unless vampire.reportFacts.get (← getOptions) do return
-  let facts ← usedFacts (← instantiateMVars (mkMVar goal))
-  unless facts.isEmpty do
-    let requested := match hints.raw[0] with
-      | .node _ _ args => if args.size == 3 then
-          (args[1]!.getSepArgs.toList.map fun hint => (hint.reprint.getD "").trimAscii.toString)
-        else ["*"] -- an omitted list means all local hypotheses in `vampire`
-      | _ => []
-    -- Direct proofs leave neither marker; a parallel race records the winner.
-    let used := (← instantiateMVars (mkMVar goal)).getUsedConstants
-    let mode :=
-      if used.contains `VampireHammer.Replay.higherOrderRefutation then
-        ["(parallel := false) (routedSlices := false) (higherOrder := true)"]
-      else if used.contains `VampireHammer.Replay.firstOrderRefutation then
-        ["(parallel := false) (routedSlices := false) (higherOrder := false)"]
-      else []
-    let strategy := match foundStrategy? (← instantiateMVars (mkMVar goal)) with
-      | some text => [s!"(strategy := \"{text}\")"]
-      | none => []
-    let (settings, facts) := facts.partition (·.2.startsWith "(unfold")
-    let settings ← settings.mapM fun (description, _) => do
-      let names := (description.drop "unfolded definitions: ".length).toString.splitOn " "
-      let names ← names.mapM (liftM ∘ shortName)
-      pure (description, s!"(unfold := [{", ".intercalate names}])")
-    let terms ← facts.foldlM (fun terms (_, term) => do
-      let term ← shortTerm term
-      pure (if terms.contains term then terms else terms ++ [term])) requested
-    let call := s!"vampire only {"".intercalate ((settings.toList.map (·.2) ++ mode ++ strategy).map (· ++ " "))}[{", ".intercalate terms}]"
-    TryThis.addSuggestion (← getRef) (s := call)
 
 end VampireHammer.FactReporting

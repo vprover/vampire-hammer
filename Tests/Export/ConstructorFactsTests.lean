@@ -15,7 +15,7 @@ inductive TaggedValue (α : Type u) where
 -- noConfusion and must close over precisely the caller's context.
 elab "check_constructor_laws " proposition:term : tactic => withMainContext do
   let type ← instantiateMVars (← Term.elabTerm proposition (some (mkSort .zero)))
-  let source : Auto.Lemma := ⟨⟨← mkFreshExprMVar type, type, .leaf "test source"⟩, #[]⟩
+  let source : VampireHammer.Lemma := ⟨⟨← mkFreshExprMVar type, type, .leaf "test source"⟩, #[]⟩
   let laws ← VampireHammer.Export.ConstructorFacts.collect #[source]
   -- One injectivity law for `first`, one distinctness law for `first`/`second`.
   unless laws.size == 2 do throwError "expected two checked constructor laws, got {laws.size}: {laws.map (·.type)}"
@@ -34,7 +34,7 @@ inductive DependentValue where
 
 elab "check_no_constructor_laws " proposition:term : tactic => withMainContext do
   let type ← instantiateMVars (← Term.elabTerm proposition (some (mkSort .zero)))
-  let source : Auto.Lemma := ⟨⟨← mkFreshExprMVar type, type, .leaf "test source"⟩, #[]⟩
+  let source : VampireHammer.Lemma := ⟨⟨← mkFreshExprMVar type, type, .leaf "test source"⟩, #[]⟩
   let laws ← VampireHammer.Export.ConstructorFacts.collect #[source]
   unless laws.isEmpty do throwError "dependent constructor fields should be left to the existing encoding"
 
@@ -48,7 +48,7 @@ inductive Tier where
 -- Nullary constructors have no injectivity law, but every pair is distinct.
 elab "check_distinctness_laws " count:num proposition:term : tactic => withMainContext do
   let type ← instantiateMVars (← Term.elabTerm proposition (some (mkSort .zero)))
-  let source : Auto.Lemma := ⟨⟨← mkFreshExprMVar type, type, .leaf "test source"⟩, #[]⟩
+  let source : VampireHammer.Lemma := ⟨⟨← mkFreshExprMVar type, type, .leaf "test source"⟩, #[]⟩
   let laws ← VampireHammer.Export.ConstructorFacts.collect #[source]
   unless laws.size == count.getNat do
     throwError "expected {count.getNat} distinctness laws, got {laws.size}: {laws.map (·.type)}"

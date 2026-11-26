@@ -6,7 +6,7 @@ private instance : Inhabited AvatarSplitBinding := ⟨⟨"", "", ""⟩⟩
 
 private def component (name : String) (names : Array String) : ParentProof := {
   parent := { name }, binders := #[], existentialVariables := #[],
-  componentBinders := names.map fun name => { name, sort := .base .prop },
+  componentBinders := names.map fun name => { name },
   target := mkConst ``True, clauseForm := false, clauseLiterals? := none,
   cnfCandidates := pure none, proof := mkConst ``True.intro }
 
@@ -43,7 +43,7 @@ elab_rules : tactic
         { bindings[1]! with definitionParent := "left", definitionVariable := "A" }]
     | "missing" => bindings := bindings.extract 0 1
     | _ => pure ()
-    let sourceBinders := sourceNames.map fun name => ({ name, sort := .base .prop } : FormulaBinder)
+    let sourceBinders := sourceNames.map fun name => ({ name } : FormulaBinder)
     let close := closeAvatarGoalDirect goal source sourceBinders parents { bindings }
     let success ← if variant == "carried" then do
       let unfoldable := (← getLCtx).foldl (init := ({} : FVarIdSet)) fun set declaration =>

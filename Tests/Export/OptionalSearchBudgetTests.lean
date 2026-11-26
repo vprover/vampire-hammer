@@ -99,7 +99,7 @@ elab "check_data_witnesses " rule:term ", " wrong:term ", " right:term : tactic 
     let rule ← Term.elabTerm rule none
     let wrong ← Term.elabTerm wrong none
     let right ← Term.elabTerm right none
-    let premise : Auto.Lemma := ⟨⟨rule, ← inferType rule, .leaf "budget test"⟩, #[]⟩
+    let premise : VampireHammer.Lemma := ⟨⟨rule, ← inferType rule, .leaf "budget test"⟩, #[]⟩
     let witnesses ← #[wrong, right].mapM fun value => do
       return { value, type := ← inferType value, params := #[], label := "budget test" :
         VampireHammer.Export.DataWitnesses.Witness }

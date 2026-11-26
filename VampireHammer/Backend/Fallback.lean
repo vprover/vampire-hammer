@@ -1,5 +1,6 @@
 import VampireHammer.Backend.Common
-import Auto.Tactic
+import VampireHammer.Lemma
+import VampireHammer.StrictTactic
 
 /-!
 The single `grind` fallback boundary.
@@ -18,9 +19,53 @@ register_option vampire.grindMaxHeartbeats : Nat := {
   defValue := 100000
   descr := "Heartbeat limit (in thousands) for each `grind` fallback step; 0 uses only the enclosing limit"
 }
-open Auto.Embedding.Lam
 open VampireHammer.ClauseMeta
 open Internal
+
+/-- Add `w : T.type := Classical.choice T.property` for every local
+`T : NonemptyType` of the goal, and every hypothesis `h : ∀ x : T.type, …`
+instantiated at these witnesses (`h w`, as far as the leading binders are
+witnessed sorts). `grind` neither destructs `Nonempty` nor instantiates a
+universal without a ground term to match, so a ground contradiction between
+universal clauses (`∀ x, ¬q x`, `∀ x, p x ∨ q x`, `∀ x, ¬p x`) needs both. -/
+def withNonemptyWitnesses (goal : MVarId) : MetaM (Option MVarId) := goal.withContext do
+  let mut goal := goal
+  let mut witnesses : Array Expr := #[]
+  let hypotheses ← (← getLCtx).decls.toArray.filterMapM fun
+    | some decl => do
+      if decl.isImplementationDetail then return none
+      return if ← isProp decl.type then some decl.toExpr else none
+    | none => pure none
+  for decl in ← getLCtx do
+    if decl.isImplementationDetail then continue
+    let type ← whnfR (← instantiateMVars decl.type)
+    let .const ``NonemptyType [u] := type | continue
+    let carrier := mkApp (.const ``NonemptyType.type [u]) decl.toExpr
+    let property ← mkExpectedTypeHint (← mkAppM ``Subtype.property #[decl.toExpr])
+      (← mkAppM ``Nonempty #[carrier])
+    let witness ← mkAppOptM ``Classical.choice #[carrier, property]
+    let (w, next) ← (← goal.assert (decl.userName.appendAfter "_witness") carrier witness).intro1P
+    goal := next
+    witnesses := witnesses.push (.fvar w)
+  if witnesses.isEmpty then return none
+  let instances ← goal.withContext do
+    let mut instances := #[]
+    for h in hypotheses do
+      let mut type ← instantiateMVars (← inferType h)
+      let mut proof := h
+      let mut applied := false
+      repeat
+        let .forallE _ domain body _ := type | break
+        let some w ← witnesses.findM? fun w => do isDefEq domain (← inferType w) | break
+        type := body.instantiate1 w
+        proof := mkApp proof w
+        applied := true
+      if applied then instances := instances.push (type, proof)
+    return instances
+  for (type, proof) in instances do
+    let (_, next) ← (← goal.assert `vampireWitnessInstance type proof).intro1P
+    goal := next
+  return some goal
 
 /-- Prove a fallback rule over temporary ordinary-formula parents.
 
@@ -43,10 +88,42 @@ def fallbackToGrind (input : RuleInput) : MetaM Expr := do
     let clauseParents := input.parents.filterMap fun parent =>
       if parent.clauseForm then parent.proof.fvarId? else none
     let goalExpr ← mkGoalWithout input.target (input.sourceFVars ++ clauseParents)
-    let goal := goalExpr
     -- One hard step must not consume the whole elaboration budget.
     let limit := vampire.grindMaxHeartbeats.get (← getOptions)
-    let grind := do Lean.Elab.runTactic goal (← `(tactic| grind))
+    let grindOn (goal : MVarId) := do VampireHammer.runTacticStrict goal (← `(tactic| grind))
+    -- If `grind` fails, retry with witnesses of the nonempty sorts.
+    -- Vampire normalizes the orientation of equations, also under binders
+    -- (`fool_elimination` turns `P (λx. x = c)` into `P (λy. c = y) = $true`),
+    -- which `grind` does not see through. `eq_comm` is a permutation lemma, so
+    -- `simp` orients both sides the same way.
+    let orientation := do
+      VampireHammer.runTacticStrict goalExpr
+        (← `(tactic| (simp_all only [eq_comm, eq_iff_iff, iff_true, true_iff]; try grind)))
+    -- If `grind` fails, retry with witnesses of the nonempty sorts, then with
+    -- equations oriented uniformly.
+    -- Each attempt may exhaust the step's heartbeats, which `try` does not
+    -- catch: that is a failure of the attempt, not of the whole replay.
+    let attempt {β : Type} (x : MetaM β) (handler : Exception → MetaM β) : MetaM β :=
+      tryCatchRuntimeEx x fun error => do
+        if error.isInterrupt then throw error
+        handler error
+    let grind : MetaM (List MVarId × Term.State) := do
+      let saved ← saveState
+      attempt (grindOn goalExpr) fun error => do
+        saved.restore
+        if let some goal ← withNonemptyWitnesses goalExpr then
+          trace[vampire.replay] "retrying `grind` with witnesses of the nonempty sorts"
+          if let some result ← attempt (some <$> grindOn goal) fun _ => do saved.restore; pure none then
+            return result
+        trace[vampire.replay] "retrying with equations oriented uniformly"
+        attempt (do
+          let (remaining, state) ← orientation
+          unless remaining.isEmpty do throw error
+          return (remaining, state))
+          fun _ => do
+            saved.restore
+            -- A failed attempt's traces are rolled back: name the step here.
+            throwError "`grind` fallback failed for step `{input.step.name}` ({input.step.inference?.map (·.rule) |>.getD "?"}) proving{indentExpr input.target}\n{error.toMessageData}"
     let (remaining, _) ← if limit == 0 then grind else do
       -- Never extend the enclosing limit: cap the step at what is left of it.
       let context ← readThe Core.Context

@@ -45,7 +45,7 @@
 extern int yydebug;
 #endif
 /* "%code requires" blocks.  */
-#line 67 "parser.y"
+#line 74 "parser.y"
 
   #include <stdbool.h>
   #include <stdio.h>
@@ -160,7 +160,7 @@ extern int yydebug;
 #if ! defined YYSTYPE && ! defined YYSTYPE_IS_DECLARED
 union YYSTYPE
 {
-#line 101 "parser.y"
+#line 108 "parser.y"
 
   char *raw;
   lean_object *data;
@@ -179,7 +179,7 @@ typedef union YYSTYPE YYSTYPE;
 int yyparse (yyscan_t scanner, TptpParseContext *context);
 
 /* "%code provides" blocks.  */
-#line 86 "parser.y"
+#line 93 "parser.y"
 
   int yylex(YYSTYPE *value, yyscan_t scanner);
   int yylex_init_extra(TptpParseContext *context, yyscan_t *scanner);

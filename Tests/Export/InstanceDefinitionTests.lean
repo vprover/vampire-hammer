@@ -35,12 +35,3 @@ theorem low_lt_x : Val.Low < Val.X := by vampire
 
 end Val
 
-/-! Without the definition `≤` is an uninterpreted predicate, and the problem
-is satisfiable. (Definition alignment would open the inline `≤` of the goal by
-itself.) -/
-
-set_option vampire.outputPath "artifacts/instance-definition-off.p" in
-example (a : Val) : a ≤ a := by
-  fail_if_success vampire (instanceDefinitions := false) (unfoldingPlan := false)
-    (alignInstantiatedDefinitions := false)
-  exact Or.inl rfl

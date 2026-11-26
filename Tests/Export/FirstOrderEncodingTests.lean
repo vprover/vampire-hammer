@@ -2,7 +2,6 @@ import VampireHammer
 
 -- Exercise the FO encoding and its opt-out without a native HO alternative.
 set_option vampire.parallel false
-set_option vampire.routedSlices false
 
 set_option vampire.executable "Tests/testdata/scripts/local-vampire.sh"
 set_option vampire.attributeLemmas false
@@ -73,13 +72,6 @@ set_option vampire.outputPath "artifacts/first-order-encoding-empty.p" in
 example (f : Empty → Empty) : True := by
   fail_if_success have : Nonempty Empty := by vampire []
   trivial
-
--- Users can turn off the translation fallback.
-set_option vampire.higherOrderEncoding false in
-example {α β : Type} (f g : α → β) (accepts : (α → β) → Prop)
-    (positive : accepts f) (rewrite : f = g) : accepts g := by
-  fail_if_success vampire [positive, rewrite]
-  exact rewrite ▸ positive
 
 set_option vampire.outputPath "artifacts/first-order-encoding-function-extensionality.p" in
 theorem encoded_function_extensionality (f g : Nat → Nat) (accepts : (Nat → Nat) → Prop)

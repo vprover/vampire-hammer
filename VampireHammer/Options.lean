@@ -12,26 +12,9 @@ register_option vampire.onlyFacts : Bool := {
   descr := "Internal: restrict vampire only to selected source facts"
 }
 
-register_option vampire.quiet : Bool := {
-  defValue := true
-  descr := "Suppress the success message after vampire closes the goal (errors are still reported)"
-}
-
-register_option vampire.reportFacts : Bool := {
-  defValue := true
-  descr := "Report automatically added premises used by the completed proof"
-}
-
 register_option vampire.cache : Bool := {
   defValue := true
   descr := "Reuse completed kernel-checked Lean proofs from a bounded in-memory cache in this Lean process"
-}
-
-/-- Script used only by `vampire_export`. It receives the generated TPTP text
-on stdin and the configured output path as its first argument. -/
-register_option vampire.mockScript : String := {
-  defValue := "Tests/testdata/scripts/mock-vampire.sh"
-  descr := "Shell script that captures the TPTP problem on stdin"
 }
 
 /-- Base path for the generated TF0 input and raw process artifacts. Vampire
@@ -51,16 +34,64 @@ register_option vampire.executable : String := {
   descr := "Path to the Vampire executable (empty: the package-built Vampire, else `vampire` on PATH)"
 }
 
-/-- Encoded Vampire strategy; an empty string uses the configured search mode. -/
-register_option vampire.strategy : String := {
+/-- Vampire's formula-naming threshold on the IR route (`vampire`); `0`
+disables naming. Vampire's own default is `8`. -/
+register_option vampire.irNaming : Nat := {
+  defValue := 8
+  descr := "Vampire's formula-naming threshold for `vampire` (0 disables naming)"
+}
+
+/-- Additional Vampire options for `vampire`, separated by spaces, for
+example `--equality_proxy RSTC`. -/
+register_option vampire.irInstances : Bool := {
+  defValue := true
+  descr := "vampire: monomorphize facts with instance arguments where they meet the problem, canonicalize instances, and specialize constants to their ground instance arguments"
+}
+
+register_option vampire.irEncoding : Bool := {
+  defValue := true
+  descr := "vampire: also search a ground higher-order problem in its first-order (TF0) encoding"
+}
+
+register_option vampire.irEncodingFirst : Bool := {
+  defValue := false
+  descr := "vampire: try the first-order encoding of a higher-order problem before the native rendering"
+}
+
+register_option vampire.irInstanceMode : String := {
+  defValue := "equations"
+  descr := "vampire with irInstances: \"equations\" keeps facts polymorphic and exports the definitional equalities between instance terms (proved by rfl); \"monomorphize\" instantiates facts with instance arguments where they meet the problem and specializes constants to their ground instances"
+}
+
+register_option vampire.irSetsAsPredicates : Bool := {
+  defValue := false
+  descr := "vampire: export sets as predicates `α → Prop` (membership as application, higher-order) instead of an opaque sort `Set α` with a membership predicate"
+}
+
+register_option vampire.datatypes : Bool := {
+  defValue := true
+  descr := "vampire: race an extra first-order search that declares the recursive inductive types the problem mentions as Vampire datatypes, with structural induction (needs a Vampire build with TPTP `datatype` units; with another build the extra search fails and the others proceed)"
+}
+
+register_option vampire.irAlignDefinitions : Bool := {
+  defValue := true
+  descr := "vampire: add definition alignment and coercion facts over the ground facts (expanded copies, defining equations, definitional inverses)"
+}
+
+register_option vampire.irGroundUniverses : Bool := {
+  defValue := false
+  descr := "vampire: make a problem whose sorts span several universes ground before the search, instead of searching it in universe-free TF1 and making the proof ground afterwards"
+}
+
+register_option vampire.irOptions : String := {
   defValue := ""
-  descr := "Encoded strategy passed to Vampire with `--decode`"
+  descr := "Additional Vampire options for `vampire`, separated by spaces"
 }
 
 /-- Use a portfolio when no encoded strategy is supplied. -/
 register_option vampire.use_portfolio : Bool := {
   defValue := true
-  descr := "Use Vampire portfolio mode when vampire.strategy is empty"
+  descr := "Use Vampire portfolio mode for first-order problems"
 }
 
 register_option vampire.portfolioCores : Nat := {
@@ -86,99 +117,9 @@ register_option vampire.timeLimit : Nat := {
   descr := "External proof-search allowance in seconds, per attempt in parallel mode and shared in sequential mode (0 means unlimited; sequential routedSlices requires a positive budget)"
 }
 
-/-- Most failed hammer problems are satisfiable abstractions on which saturation
-never terminates. A short finite-model-building run recognizes many of them,
-leaving the search budget to later attempts. -/
-register_option vampire.satPrecheck : Nat := {
-  defValue := 0
-  descr := "Finite model building run before proof search, in deciseconds (0 disables)"
-}
-
-/-- AVATAR introduces fresh split predicates and ends the proof with a SAT
-refutation. Replay treats its definitions as proof-local propositions and
-rederives the propositional contradiction with `bv_decide`. This option still
-allows examples focused on first-order rules to request a proof without AVATAR. -/
-register_option vampire.disableAvatar : Bool := {
-  defValue := false
-  descr := "Pass `--avatar off` to request a non-AVATAR Vampire proof"
-}
-
-/-- Ask Vampire to annotate `avatar_split_clause` nodes with the definition
-binders used after expansion. This turns otherwise implicit universal-variable
-permutations into a replayable certificate. -/
-register_option vampire.avatarSplitCertificate : Bool := {
-  defValue := true
-  descr := "Request replay certificates through `--proof_extra`"
-}
-
-/-- Certificate detail level used by current Vampire builds. Older custom
-builds used `avatar_split`; callers can select that spelling explicitly. -/
-register_option vampire.proofExtra : String := {
-  defValue := "replay"
-  descr := "Vampire proof_extra value when replay certificates are enabled"
-}
-
-register_option vampire.higherOrderEncoding : Bool := {
-  defValue := true
-  descr := "Use checked object encoding for function/proposition values, conditionals and quantifiers without known domain witnesses when ordinary TF0 translation rejects them"
-}
-
 register_option vampire.deferInhabitants : Bool := {
   defValue := true
   descr := "Assume `Nonempty α` for a type variable without inhabitant and discharge the assumption only if the proof uses it"
-}
-
-/-- Representation of the single-route search and export-only tactic.
-Parallel search and routed slices select their own FO/HO representations. -/
-register_option vampire.higherOrder : Bool := {
-  defValue := false
-  descr := "When parallel and routedSlices are disabled, select native higher-order THF (true) or first-order TFF (false); also controls export-only calls"
-}
-
-/-- Keep the checked first-order route available when native higher-order
-translation, search or replay fails. Both attempts share the search budget. -/
-register_option vampire.higherOrderFallback : Bool := {
-  defValue := false
-  descr := "Retry failed native higher-order problems with the checked first-order encoding"
-}
-
-register_option vampire.higherOrderSliceShare : Nat := {
-  defValue := 75
-  descr := "Percentage of the remaining search budget for native higher-order search before a first-order retry"
-}
-
-register_option vampire.higherOrderSearchRetry : Bool := {
-  defValue := true
-  descr := "Retry a fast native HO GaveUp with extensionality and heuristic instantiation, using only unspent search time"
-}
-
-/-- Constant-specialization saturation can storm on polymorphic premise lists
-and consume a whole case budget inside monomorphization. The first-order
-monomorphization of the default route is therefore windowed; a blown window
-abandons the attempt before the export. The default/sliced tactic first tries
-bounded constructor decomposition with one shared additional mono window when
-enabled, then retries the original proof natively higher-order with
-specialization saturation skipped. This is experimental:
-useful dependent and type-polymorphic instances may be lost. Zero disables
-both the window and the retry. -/
-register_option vampire.monoHeartbeats : Nat := {
-  defValue := 0
-  descr := "Heartbeat window for first-order monomorphization; on exhaustion the attempt is retried natively higher-order without constant-specialization saturation (0 disables both)"
-}
-
-/-- Omitting unsupported local hypotheses weakens the refutation problem.
-Every retained premise keeps its checked proof; disable this option to report
-unsupported local premises instead. -/
-register_option vampire.omitUnsupportedLocalHypotheses : Bool := {
-  defValue := true
-  descr := "After a monomorphization failure, retry while omitting unrepresentable local hypothesis instances"
-}
-
-/-- Shared library that provides the C-backed TPTP parser. Empty selects the
-library built with the `tptp_parser` dependency. -/
-register_option vampire.tptpParserDynlib : String := {
-  defValue := ""
-  descr := "Shared library implementing the TPTP parser (empty: the one built with this package)"
 }
 
 namespace VampireHammer
@@ -186,33 +127,6 @@ namespace VampireHammer
 initialize registerTraceClass `vampire
 
 end VampireHammer
-
-/-- Sequential time-sliced search over a shared FO/HO preparation, used when
-parallel search is disabled. -/
-register_option vampire.routedSlices : Bool := {
-  defValue := true
-  descr := "Time-sliced HO -> FO -> HO schedule over one shared monomorphization: native HO searches its share first, FO then searches its share plus any time HO left unspent, and HO searches again with the alternate strategy only if FO ended early (finite model, GaveUp or another failure, not a timeout) and HO had been prepared (requires a finite timeLimit; ignores monoHeartbeats)"
-}
-
-register_option vampire.sliceHoFirst : Nat := {
-  defValue := 20
-  descr := "Percentage of the search budget for the first native HO slice of routedSlices"
-}
-
-register_option vampire.sliceFo : Nat := {
-  defValue := 80
-  descr := "Percentage of the search budget for the FO slice of routedSlices (plus unspent time of the first HO slice)"
-}
-
-register_option vampire.sliceFoBeforeRecovery : Nat := {
-  defValue := 10
-  descr := "Percentage of the search budget for the first-order slice when the native slice failed on a missing domain; the tactic's inhabitant recovery then retries with the remaining time"
-}
-
-register_option vampire.decompositionReserve : Nat := {
-  defValue := 30
-  descr := "With routedSlices, percentage of the search budget held back from the main attempt for goal decomposition when the goal is one it can split; unspent main time is returned to it"
-}
 
 -- Experimental schedules are available to implementation tests only. These
 -- keys are deliberately unregistered, so neither set_option nor vampire's

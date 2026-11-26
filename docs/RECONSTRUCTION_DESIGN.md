@@ -1,8 +1,8 @@
 # Proof reconstruction
 
-Replay converts Vampire's TSTP proof into a typed proof DAG and reconstructs
-it in a local Lean signature. It then imports the completed refutation
-through lean-auto's `Lam2DAAF` bridge.
+Replay decodes Vampire's TSTP proof into the IR and reconstructs it in a
+local Lean signature, whose symbols are then instantiated with their meanings
+(`IR/Replay.lean`).
 
 | Boundary | Check |
 | --- | --- |
@@ -21,7 +21,6 @@ Regular clauses use ordered literal lists; AVATAR assumptions have separate
 set semantics. Unsupported direct inferences may use an isolated `grind`
 check. Vampire's reported success alone is never accepted as a proof.
 
-Entry points are [Decode.lean](../VampireHammer/Replay/Decode.lean),
-[Steps.lean](../VampireHammer/Replay/Steps.lean),
-[Import.lean](../VampireHammer/Replay/Import.lean) and the
+Entry points are [IR/Proof/Decode.lean](../VampireHammer/IR/Proof/Decode.lean),
+[IR/Replay.lean](../VampireHammer/IR/Replay.lean) and the
 [inference backend](../VampireHammer/Backend/README.md).

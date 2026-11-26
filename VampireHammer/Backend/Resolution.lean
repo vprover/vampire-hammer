@@ -17,7 +17,6 @@ The displayed regular order is checked without silently permuting it.
 namespace VampireHammer.Backend
 
 open Lean Meta Elab Tactic
-open Auto.Embedding.Lam
 open VampireHammer.ClauseMeta
 open Internal
 

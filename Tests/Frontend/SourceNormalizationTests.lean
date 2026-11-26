@@ -71,18 +71,3 @@ example {α : Type} (s t : Set α) : True := by
   check_set_expansion (s ≤ t) against (∀ x, s x ↔ t x)
   trivial
 
-elab "check_alias_application " source:term : tactic => withMainContext do
-  let expression ← Term.elabTerm source none
-  Term.synthesizeSyntheticMVarsNoPostponing
-  let expression ← instantiateMVars expression
-  let some _ ← Auto.Monomorphization.ConstInst.ofExpr? #[] #[] expression
-    | throwError "alias application was not recognized"
-  let type ← inferType expression.getAppFn
-  let normalized ← Auto.prepReduceTypeForall type
-  unless normalized.isForall do
-    throwError "function alias was not exposed: {normalized}"
-
--- Exercise both instance collection and reifier type normalization on Set aliases.
-example {α : Type} (s : Set α) (x : α) : True := by
-  check_alias_application (s x)
-  trivial

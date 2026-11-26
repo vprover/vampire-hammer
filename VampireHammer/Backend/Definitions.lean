@@ -1,5 +1,7 @@
+import VampireHammer.Lemma
 import VampireHammer.Backend.Common
 import VampireHammer.Backend_Preprocessing
+import VampireHammer.StrictTactic
 
 /-!
 Proof-local AVATAR and formula-naming definitions, and definition folding.
@@ -12,7 +14,6 @@ corresponding local proof; they do not introduce symbols into the replay DAG.
 namespace VampireHammer.Backend
 
 open Lean Meta Elab Tactic
-open Auto.Embedding.Lam
 open VampireHammer.ClauseMeta
 open Internal
 
@@ -112,10 +113,11 @@ def predicateDefinition (input : RuleInput) (info : PredicateDefinitionInfo) :
 /-- Reconstruct the parentless definition of a fresh symbol other than a
 formula-naming predicate: `function_definition` (`sF x̄ = t`),
 `equality_proxy_definition` (`sQ x y ↔ x = y`),
-`general_splitting_component_introduction` (`(∀ y, M) ↔ ¬ sP x̄`) and
-`inequality_splitting_name_introduction` (`¬ sP t`). Replay bound the symbol
+`general_splitting_component_introduction` (`(∀ y, M) ↔ ¬ sP x̄`),
+`inequality_splitting_name_introduction` (`¬ sP t`) and FOOL's
+`fool_formula_definition` (`φ ↔ (True = bG x̄)`). Replay bound the symbol
 to the value read off this very formula, so after unfolding it each holds by
-reflexivity or double negation. -/
+reflexivity, double negation, or `True = φ ↔ φ`. -/
 def symbolDefinition (input : RuleInput) (info : PredicateDefinitionInfo) :
     MetaM (Option Expr) := withConfig (fun config => { config with zetaDelta := true }) do
   unless input.sourceProof?.isNone && input.parents.isEmpty do return none
@@ -123,21 +125,23 @@ def symbolDefinition (input : RuleInput) (info : PredicateDefinitionInfo) :
   let unfolded ← Core.betaReduce (← zetaReduce (← instantiateMVars input.target))
   let .mvar goal ← mkFreshExprSyntheticOpaqueMVar unfolded | return none
   try
-    let (remaining, _) ← Lean.Elab.runTactic goal (← `(tactic|
+    let (remaining, _) ← VampireHammer.runTacticStrict goal (← `(tactic|
       (intros
        first
          | constructor <;> intros <;>
              (try apply Iff.of_eq
               first
-                | exact Auto.Bool.ite'_eq_true _ _ _ (by assumption)
-                | exact Auto.Bool.ite'_eq_false _ _ _ (by assumption)
-                | exact (Auto.Bool.ite'_eq_true _ _ _ (by assumption)).symm
-                | exact (Auto.Bool.ite'_eq_false _ _ _ (by assumption)).symm)
+                | exact VampireHammer.Bool.ite'_eq_true _ _ _ (by assumption)
+                | exact VampireHammer.Bool.ite'_eq_false _ _ _ (by assumption)
+                | exact (VampireHammer.Bool.ite'_eq_true _ _ _ (by assumption)).symm
+                | exact (VampireHammer.Bool.ite'_eq_false _ _ _ (by assumption)).symm)
          | rfl
          | exact Iff.rfl
          | exact Classical.not_not.symm
          | exact Classical.not_not
-         | exact fun h => h rfl)))
+         | exact fun h => h rfl
+         | exact ⟨fun h => propext ⟨fun _ => h, fun _ => trivial⟩, fun h => cast h trivial⟩
+         | exact ⟨fun h => cast h trivial, fun h => propext ⟨fun _ => h, fun _ => trivial⟩⟩)))
     unless remaining.isEmpty do return none
     asExpectedType (← instantiateMVars (.mvar goal)) input.target
   catch error =>
@@ -153,7 +157,7 @@ def unusedPredicateDefinitionRemoval (input : RuleInput) : MetaM (Option Expr) :
   if parent.clauseForm then return none
   let binderCount := input.step.binders.size
   unless parent.binders.size == binderCount do return none
-  -- lean-auto spells connectives and quantifiers as beta-redexes.
+  -- The former lean-auto translation spelled connectives and quantifiers as beta-redexes.
   let target ← Core.betaReduce (← instantiateMVars input.target)
   let proof? ← forallBoundedTelescope target (some binderCount) fun variables body => do
     unless variables.size == binderCount do return none
@@ -224,7 +228,7 @@ def definitionUnfolding (input : RuleInput) : MetaM (Option Expr) := do
     mkForallFVars hypotheses (← mkArrow (← inferType clause) input.target)
   let .mvar goal ← mkFreshExprSyntheticOpaqueMVar lemmaType | return none
   try
-    let (remaining, _) ← Lean.Elab.runTactic goal (← `(tactic|
+    let (remaining, _) ← VampireHammer.runTacticStrict goal (← `(tactic|
       (intro $names* vampireUnfoldedClause
        simp only [$rules,*] at vampireUnfoldedClause ⊢
        first

@@ -6,6 +6,22 @@ bound variables are opened as fresh locals before comparing their bodies. -/
 namespace VampireHammer.Backend.Internal
 open Lean Meta
 
+/-- The equations at the bound variable `x : domain` just opened: a
+higher-order constraint is a disagreement pair abstracted over the binders
+above it (`(λ y. s) = (λ y. t)` for `s`, `t` under `λ x`), so an equation
+between abstractions over `domain` also holds pointwise (`congrFun`). -/
+private def openEquations (equations : Array (Expr × Expr × Expr)) (x domain : Expr) :
+    MetaM (Array (Expr × Expr × Expr)) := do
+  let mut opened := equations
+  for (proof, u, v) in equations do
+    let .lam _ ud ub _ := u.consumeMData | continue
+    let .lam _ vd vb _ := v.consumeMData | continue
+    unless ← (isDefEq ud domain <&&> isDefEq vd domain) do continue
+    try
+      opened := opened.push (← mkCongrFun proof x, ub.instantiate1 x, vb.instantiate1 x)
+    catch _ => pure ()
+  return opened
+
 partial def congruenceWithEquations (equations : Array (Expr × Expr × Expr))
     (left right : Expr) : MetaM (Option Expr) := do
   -- Substitution values are applied without normalization, so instances may
@@ -27,14 +43,14 @@ partial def congruenceWithEquations (equations : Array (Expr × Expr × Expr))
   | .lam name ld lb _, .lam _ rd rb _ =>
     unless ← isDefEq ld rd do return none
     withLocalDeclD name ld fun boundValue => do
-      let some body ← congruenceWithEquations equations
+      let some body ← congruenceWithEquations (← openEquations equations boundValue ld)
           (lb.instantiate1 boundValue) (rb.instantiate1 boundValue) | return none
       let pointwise ← mkLambdaFVars #[boundValue] body
       some <$> mkAppM ``funext #[pointwise]
   | .forallE name ld lb _, .forallE _ rd rb _ =>
     unless ← (isProp left <&&> isProp right <&&> isDefEq ld rd) do return none
     withLocalDeclD name ld fun boundValue => do
-      let some body ← congruenceWithEquations equations
+      let some body ← congruenceWithEquations (← openEquations equations boundValue ld)
           (lb.instantiate1 boundValue) (rb.instantiate1 boundValue) | return none
       let pointwise ← mkLambdaFVars #[boundValue] body
       let fnEquality ← mkAppM ``funext #[pointwise]

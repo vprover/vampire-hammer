@@ -12,7 +12,7 @@ set_option vampire.executable "Tests/testdata/scripts/local-vampire.sh"
 elab "check_law_instances " proposition:term " expect " count:num : tactic =>
   withMainContext do
     let type ← instantiateMVars (← Term.elabTerm proposition (some (mkSort .zero)))
-    let source : Auto.Lemma := ⟨⟨← mkFreshExprMVar type, type, .leaf "test source"⟩, #[]⟩
+    let source : VampireHammer.Lemma := ⟨⟨← mkFreshExprMVar type, type, .leaf "test source"⟩, #[]⟩
     let laws ← VampireHammer.Export.LawInstances.collect #[source]
     unless laws.size == count.getNat do
       throwError "expected {count.getNat} law-instance facts, got {laws.size}: {laws.map (·.type)}"

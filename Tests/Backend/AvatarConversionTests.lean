@@ -46,9 +46,9 @@ elab_rules : tactic
       rule := "sat_conversion", info := info, parents := parents.map (·.parent) }
     let input : RuleInput := {
       step := {
-        name := "conversion", formula := .base .falseE, binders := #[],
+        name := "conversion", binders := #[],
         parents := parents.map (·.parent), sourceFact? := none,
-        inference? := some inference, clauseLiterals? := some #[] },
+        inference? := some inference, clausePhase := true },
       target := target, clauseLiterals? := some targetView.regular, parents := parents,
       sourceProof? := none, sourceFVars := #[], symbols := symbols }
     let some (handler, proof) ← dispatch input inference | throwError "conversion rejected"

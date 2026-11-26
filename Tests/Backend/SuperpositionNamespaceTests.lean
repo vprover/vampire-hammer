@@ -20,7 +20,7 @@ elab_rules : tactic
     let makeParent (name binder : String) (term : Syntax) : TacticM ParentProof := do
       let proof ← Term.elabTerm term none
       pure {
-        parent := { name }, binders := #[{ name := binder, sort := .base .prop }]
+        parent := { name }, binders := #[{ name := binder }]
         existentialVariables := #[], componentBinders := #[]
         target := ← inferType proof, clauseForm := true, clauseLiterals? := none
         cnfCandidates := pure none, proof }
@@ -37,9 +37,9 @@ elab_rules : tactic
     let parents := if variant.getString == "reversed" then #[side, main] else #[main, side]
     let input : RuleInput := {
       step := {
-        name := "direct", formula := .base .falseE, binders := #[]
+        name := "direct", binders := #[]
         parents := parents.map (·.parent), sourceFact? := none, inference? := none
-        clauseLiterals? := none }
+        clausePhase := false }
       target, clauseLiterals? := some (view.regular ++ view.avatar), parents
       sourceProof? := none, sourceFVars := #[]
       symbols := ({} : Std.HashMap String Expr).insert "f" fn

@@ -1,4 +1,5 @@
 import Tptp
+import Lake.Util.NativeLib
 import Lean.LoadDynlib
 import Lean.Util.Path
 import Std.Sync.Mutex
@@ -31,12 +32,10 @@ private def loadParser (dynlibPath : System.FilePath) : IO Unit := do
       return
     let some directory := path.parent
       | throw <| IO.userError s!"TPTP parser library has no parent directory: {path}"
-    -- The C parser calls constructors exported by `tptp_data`. Loading the
-    -- data library first makes those symbols available to the interpreter.
-    -- This Lean module supplies the interpreter wrapper for the external
-    -- declaration `Tptp.CParser.parseFile`.
-    for library in #[directory / "libtptp__parser_tptp__data.so", path,
-        directory / "libtptp__parser_tptp__parser.so"] do
+    -- Register the Lean constructors, the C entry points, and the Lean
+    -- wrappers for those entry points with the interpreter.
+    for library in #[directory / Lake.nameToSharedLib "tptp__parser_tptp__data", path,
+        directory / Lake.nameToSharedLib "tptp__parser_tptp__parser"] do
       unless (← get).contains library do
         Lean.loadDynlib library
         modify (·.insert library)
@@ -52,9 +51,7 @@ private def packageBuildDir (module : Lean.Name) : IO System.FilePath := do
 
 /-- The C parser library built alongside the `Tptp` modules. -/
 def defaultParserDynlib : IO System.FilePath := do
-  let extension := if System.Platform.isWindows then "dll"
-    else if System.Platform.isOSX then "dylib" else "so"
-  return (← packageBuildDir `Tptp) / "lib" / s!"libtptp_cparser.{extension}"
+  return (← packageBuildDir `Tptp) / "lib" / Lake.nameToSharedLib "tptp_cparser"
 
 /-- The Vampire binary built by this package's `vampire` target, if present;
 otherwise `vampire` from `PATH`. -/

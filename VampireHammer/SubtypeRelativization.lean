@@ -1,4 +1,4 @@
-import Auto.Tactic
+import VampireHammer.Lemma
 
 /-! Quantifiers over subtypes, relativized to the base type.
 
@@ -95,11 +95,11 @@ private def instances (e : Expr) : MetaM (Array Expr) := do
   found.get
 
 /-- The fact with its subtype quantifiers relativized, or the fact itself. -/
-def relativize (lemma : Auto.Lemma) : MetaM Auto.Lemma := do
+def relativize (lemma : Lemma) : MetaM Lemma := do
   unless vampire.relativizeSubtypes.get (← getOptions) do return lemma
   let saved ← saveState
   -- `try` does not catch the heartbeat limit.
-  tryCatchRuntimeEx (Auto.Meta.withMaxHeartbeats 4000 do
+  tryCatchRuntimeEx (withMaxHeartbeats 4000 do
     unless ← bindsSubtype lemma.type do return lemma
     let exposed ← exposeSubtypes lemma.type
     let mut theorems ← ({} : SimpTheorems).addConst ``exists_prop

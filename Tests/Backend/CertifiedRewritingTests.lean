@@ -51,10 +51,10 @@ private def runRewrite (rule : TSyntax `str) (parentTerms : Array (TSyntax `term
         occurrence? }
       let input : RuleInput := {
         step := {
-          name := "test", formula := .base .falseE, binders := #[],
+          name := "test", binders := #[],
           parents := parents.map (·.parent), sourceFact? := none,
           inference? := some { rule := rule.getString, parents := parents.map (·.parent), info := #[] },
-          clauseLiterals? := some #[] }, target,
+          clausePhase := true }, target,
         clauseLiterals? := some (targetView.regular ++ targetView.avatar), parents,
         sourceProof? := none, sourceFVars := #[], symbols }
       let some proof ← certifiedRewriting input info | throwError "rewrite certificate declined"

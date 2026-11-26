@@ -1,8 +1,9 @@
 import VampireHammer.Clause_Meta
 import VampireHammer.Backend_Structural
 import VampireHammer.Backend.Types
-import VampLean
-import Auto.Tactic
+import VampireHammer.VampLean
+import VampireHammer.Lemma
+import VampireHammer.StrictTactic
 
 /-!
 Proof reconstruction for Vampire's logical preprocessing rules.
@@ -135,7 +136,7 @@ private def transformationLemma (source : Expr)
        nnf_transformation at vampireTransformParent;
        exact vampireTransformParent))
   try
-    let (remaining, _) ← Lean.Elab.runTactic goal tactic
+    let (remaining, _) ← VampireHammer.runTacticStrict goal tactic
     unless remaining.isEmpty do return none
     let proof ← instantiateMVars (.mvar goal)
     unless ← isTypeCorrect proof do return none
@@ -400,7 +401,7 @@ def symmMatch (proof target : Expr) : MetaM (Option Expr) := do
   let theoremType := mkForall `vampireSymmSource .default source target
   let .mvar goal ← mkFreshExprSyntheticOpaqueMVar theoremType | return none
   try
-    let (remaining, _) ← Lean.Elab.runTactic goal (← `(tactic|
+    let (remaining, _) ← VampireHammer.runTacticStrict goal (← `(tactic|
       (intro vampireSymmSource;
        symm_match using vampireSymmSource)))
     unless remaining.isEmpty do return none
@@ -409,8 +410,8 @@ def symmMatch (proof target : Expr) : MetaM (Option Expr) := do
     trace[vampire.replay] "symm_match failed: {error.toMessageData}"
     pure none
 
-/-- Prove `target` from `proof` when the two differ only in the grouping of
-`∨`/`∧`, double negations, or propositional equality versus equivalence.
+/-- Prove `target` from `proof` when the two differ only in the grouping or
+order of `∨`/`∧` operands, double negations, or propositional equality versus equivalence.
 Used solely at the input boundary: TPTP's
 `|` and `&` are n-ary, so an exported fact's Lean grouping is not represented
 in Vampire's proof, Vampire prints an input `¬¬P` as `P`, and proposition
@@ -421,18 +422,43 @@ def regroup (proof target : Expr) : MetaM (Option Expr) := do
   if let some result ← Structural.transport proof target then
     trace[vampire.replay] "structural transport replaced `regroup`"
     return some result
-  let theoremType := mkForall `vampireRegroupSource .default source target
-  let .mvar goal ← mkFreshExprSyntheticOpaqueMVar theoremType | return none
-  try
-    let (remaining, _) ← Lean.Elab.runTactic goal (← `(tactic|
+  let attempt (tactic : TSyntax `tactic) : MetaM (Option Expr) := do
+    let saved ← saveState
+    let theoremType := mkForall `vampireRegroupSource .default source target
+    let .mvar goal ← mkFreshExprSyntheticOpaqueMVar theoremType | return none
+    try
+      let (remaining, _) ← VampireHammer.runTacticStrict goal tactic
+      unless remaining.isEmpty do saved.restore; return none
+      pure (some (mkApp (← instantiateMVars (.mvar goal)) proof))
+    catch error =>
+      trace[vampire.replay] "regroup failed: {error.toMessageData}"
+      saved.restore
+      pure none
+  if let some result ← attempt (← `(tactic|
       (intro vampireRegroupSource;
        simp only [or_assoc, and_assoc, Classical.not_not] at vampireRegroupSource ⊢;
-       exact vampireRegroupSource)))
-    unless remaining.isEmpty do return none
-    pure (some (mkApp (← instantiateMVars (.mvar goal)) proof))
-  catch error =>
-    trace[vampire.replay] "regroup failed: {error.toMessageData}"
-    pure none
+       exact vampireRegroupSource))) then
+    return some result
+  -- Vampire may also reorder the operands of `∧`/`∨`, under binders too
+  -- (`∃ x, (∃ y, q ∧ p) ∧ r` for `∃ x, r ∧ ∃ y, p ∧ q`): bring both sides to
+  -- simp's ordered AC normal form as a second attempt. Ordered rewriting can
+  -- take long on large formulas, so it gets its own heartbeat budget (whose
+  -- exhaustion `try` does not catch).
+  let tactic ← `(tactic|
+      (intro vampireRegroupSource;
+       simp only [or_assoc, and_assoc, Classical.not_not, and_comm, and_left_comm, or_comm,
+         or_left_comm] at vampireRegroupSource ⊢;
+       exact vampireRegroupSource))
+  let saved ← saveState
+  let heartbeats ← IO.getNumHeartbeats
+  tryCatchRuntimeEx
+    (withTheReader Core.Context (fun c => { c with initHeartbeats := heartbeats, maxHeartbeats := 2000000 })
+      (attempt tactic))
+    fun error => do
+      if error.isInterrupt then throw error
+      trace[vampire.replay] "regroup (AC) failed: {error.toMessageData}"
+      saved.restore
+      pure none
 
 /-- Like `symmMatch`, but first right-associates `∨`/`∧` on both sides.  Only
 for proofs that are *constructed* with a different grouping than the target
@@ -446,7 +472,7 @@ def assocSymmMatch (proof target : Expr) : MetaM (Option Expr) := do
   let theoremType := mkForall `vampireAssocSymmSource .default source target
   let .mvar goal ← mkFreshExprSyntheticOpaqueMVar theoremType | return none
   try
-    let (remaining, _) ← Lean.Elab.runTactic goal (← `(tactic|
+    let (remaining, _) ← VampireHammer.runTacticStrict goal (← `(tactic|
       (intro vampireAssocSymmSource;
        try simp only [or_assoc, and_assoc] at vampireAssocSymmSource ⊢;
        symm_match using vampireAssocSymmSource)))
@@ -468,7 +494,7 @@ private def xorAsNotIff (proof : Expr) : MetaM (Option Expr) := do
   let .mvar goal ← mkFreshExprSyntheticOpaqueMVar (mkForall `vampireXorSource .default source target)
     | return none
   try
-    let (remaining, _) ← Lean.Elab.runTactic goal (← `(tactic|
+    let (remaining, _) ← VampireHammer.runTacticStrict goal (← `(tactic|
       (intro vampireXorSource; simpa only [VampLean.not_iff_xor] using vampireXorSource)))
     unless remaining.isEmpty do return none
     pure (some (mkApp (← instantiateMVars (.mvar goal)) proof))
@@ -699,7 +725,9 @@ def certifiedCnf (parentProof target : Expr) (targetBinders parentBinders : Arra
         let some index := targetBinders.toList.idxOf? targetName | return none
         let argument := variables[index]!
         let .forallE _ domain inner _ ← whnf source | return none
-        if ← isProp domain then return none
+        -- A binder over a proposition (a proof-typed sort such as `True`)
+        -- is a variable here, not an antecedent: the binder count comes from
+        -- the certificate, and the argument must have exactly its type.
         unless ← isDefEq domain (← inferType argument) do return none
         source := inner.instantiate1 argument
         proof := mkApp proof argument

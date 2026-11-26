@@ -16,3 +16,14 @@ The lookahead buffer belongs to the individual parse context and is released
 on both success and failure. TFF and THF records do not use lookahead.
 
 
+
+Vampire also prints FOOL's `$true`/`$false` bare in certificate terms, such as
+the unifier `b(X0,$false)`. A bare defined constant is not a TPTP general term;
+the parser accepts it as general data and reads it as `$fot($true)`.
+
+Lean compiles the nullary constructors of enumeration types (`FofQuantifier`,
+connectives, …) to `uint8_t` globals. `extern_defs.h` declares those 24
+globals as `uint8_t`, and the parser keeps such a value in a semantic value as
+a small integer (`TPTP_ENUM`); the error-recovery destructor skips these
+values, which are not heap objects. Before, they were read as `lean_object *`
+from 1-byte globals, so a syntax error after `!` crashed the destructor.

@@ -8,6 +8,8 @@ lean_lib tptp_data where
   srcDir := "tptp_data"
   roots := #[`Data, `Export]
   moreLeanArgs := #["-DmaxHeartbeats=1000000"]
+  moreLinkArgs := if System.Platform.isOSX then
+    #[s!"-Wl,-install_name,@rpath/{nameToSharedLib "tptp__parser_tptp__data"}"] else #[]
 
 input_file cparser_parser.tab.c where
   path := "cparser" / "parser.tab.c"
@@ -75,14 +77,16 @@ target libtptp_cparser pkg : Dynlib := do
   ]
   let weakArgs := #[
     "-pthread",
-    "-I", (← getLeanIncludeDir).toString,
     "-L", (← getLeanLibDir).toString,
+    s!"-Wl,-rpath,{← getLeanLibDir}",
+  ]
+  let siblingRpath := if System.Platform.isOSX then "@loader_path" else "$ORIGIN"
+  let traceArgs := #[
     "-lInit_shared",
     "-lleanshared_2",
     "-lleanshared_1",
     "-lleanshared",
-    s!"-Wl,-rpath,{← getLeanLibDir}",
-    s!"-Wl,-rpath,{pkg.buildDir}/lib",
+    s!"-Wl,-rpath,{siblingRpath}",
   ]
   -- Link the C bridge against Lean's shared libraries explicitly above.
   -- Lean's bundled compiler flags select its own sysroot, libc++ and lld;
@@ -90,7 +94,8 @@ target libtptp_cparser pkg : Dynlib := do
   -- Compiler environments (e.g. micromamba) select a driver through CXX;
   -- the unprefixed system c++ may not find their linker or sysroot.
   let linker := (← IO.getEnv "CXX").getD "c++"
-  buildSharedLib libName libFile linkObjs linkLibs weakArgs #[] (linker := linker)
+  buildSharedLib libName libFile linkObjs linkLibs weakArgs traceArgs
+    (linker := linker) (linkDeps := true)
 
 lean_lib tptp_parser where
   srcDir := "tptp_parser"

@@ -3,6 +3,7 @@ import VampireHammer.Backend.Common
 import VampireHammer.Backend.Instantiation
 import VampireHammer.Backend.AvatarPrenex
 import VampireHammer.Backend_Preprocessing
+import VampireHammer.StrictTactic
 
 /-!
 AVATAR component, split, and contradiction inferences.
@@ -16,7 +17,6 @@ AVATAR transport is distinct from ordinary calculus inference reconstruction.
 namespace VampireHammer.Backend
 
 open Lean Meta Elab Tactic
-open Auto.Embedding.Lam
 open VampireHammer.ClauseMeta
 open Internal
 
@@ -205,7 +205,7 @@ private def closeAvatarGoalByAC (goal : MVarId) (source : Expr) : MetaM Bool := 
   for tactic in [direct, normalized] do
     let saved ← saveState
     try
-      let (remaining, _) ← Lean.Elab.runTactic goal tactic
+      let (remaining, _) ← VampireHammer.runTacticStrict goal tactic
       if remaining.isEmpty then return true
       if let [remainingGoal] := remaining then
         -- Call the implementation behind `symm_match` directly. A failed
@@ -418,7 +418,7 @@ private def closeAvatarGoalByCertificate (goal : MVarId) (source : Expr)
   let sourceDecl ← getFVarLocalDecl source
   let sourceName := sourceDecl.userName
   let prenexSource ← `(tactic| prenexify at $(mkIdent sourceName):ident)
-  let (prenexedGoals, _) ← Lean.Elab.runTactic goal prenexSource
+  let (prenexedGoals, _) ← VampireHammer.runTacticStrict goal prenexSource
   let [initialTargetGoal] := prenexedGoals | return false
   let mut targetGoal := initialTargetGoal
 
@@ -504,7 +504,7 @@ private def closeAvatarGoalByCertificate (goal : MVarId) (source : Expr)
      ac_nf0 at $(mkIdent instanceName):ident
      all_goals try simp only [eq_comm, ne_comm]
      all_goals ac_nf))
-  let (remaining, _) ← Lean.Elab.runTactic targetGoal finish
+  let (remaining, _) ← VampireHammer.runTacticStrict targetGoal finish
   if remaining.isEmpty then return true
   let [remainingGoal] := remaining | return false
   remainingGoal.withContext do
@@ -640,7 +640,7 @@ def avatarSplitClause (input : RuleInput) : MetaM (Option Expr) := do
             -- paper-style proof scripts do.  The principal source is normalized by
             -- `closeAvatarGoalByAC` below.
             let tactic ← `(tactic| prenexify)
-            let (remaining, _) ← Lean.Elab.runTactic goal tactic
+            let (remaining, _) ← VampireHammer.runTacticStrict goal tactic
             unless remaining.isEmpty do
               let [normalizedGoal] := remaining
                 | throwError "AVATAR split prenexing created multiple goals"

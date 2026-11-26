@@ -16,7 +16,6 @@ not a second dispatcher. Formula conversion is used at phase and tactic boundari
 namespace VampireHammer.Backend.Internal
 
 open Lean Meta Elab Tactic
-open Auto.Embedding.Lam
 open VampireHammer.ClauseMeta
 
 /-- The proof-local propositions that Vampire uses as AVATAR split atoms.

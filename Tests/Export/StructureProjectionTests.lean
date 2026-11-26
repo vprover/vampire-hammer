@@ -55,28 +55,11 @@ example {α β : Type} (f g : α → β) (a b : Nat) (equal : (f, a) = (g, b))
   fail_if_success vampire []
   vampire [equal, positive]
 
-structure DependentBundle where
-  carrier : Type
-  value : carrier
-
-open Lean Meta Elab Command Auto.Embedding.Lam
-
--- A dependent field cannot be assigned a fixed first-order result sort.
-run_cmd liftTermElabM do
-  let constructor ← mkAppM ``DependentBundle.mk #[mkConst ``Nat, toExpr (42 : Nat)]
-  let argument : VampireHammer.Export.StructureProjections.Argument :=
-    ⟨.base .nat, .base (.ncst (.natVal 42)), toExpr (42 : Nat)⟩
-  let fields ← VampireHammer.Export.StructureProjections.collect
-    (mkConst ``DependentBundle) constructor #[argument]
-  unless fields.isEmpty do throwError "dependent field was given a fixed first-order sort"
-
 structure VerifiedFunction (α β : Type) where
   mapping : α → β
   property : ∀ x, mapping x = mapping x
 
--- A dependent proof field makes Auto specialize the preceding mapping.
--- The metadata equation must recover that field from the source valuation,
--- even when it is no longer an explicit constructor-function argument.
+-- A structure with a proof field about its data field.
 set_option vampire.outputPath "artifacts/structure-specialized-field.p" in
 theorem structure_specialized_field {α β : Type} (f g : α → β)
     (hf : ∀ x, f x = f x) (hg : ∀ x, g x = g x)
@@ -93,6 +76,8 @@ theorem structure_proof_irrelevance {α β : Type} (f g : α → β)
     VerifiedFunction.mk f hf = VerifiedFunction.mk g hg := by
   vampire [equal, hf, hg]
 #print axioms structure_proof_irrelevance
+
+open Lean Meta Elab Command
 
 -- A subset of data fields cannot justify extensionality.
 run_cmd liftTermElabM do

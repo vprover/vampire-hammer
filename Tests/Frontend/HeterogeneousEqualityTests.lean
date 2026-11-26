@@ -13,7 +13,7 @@ elab "check_heq_normalization " source:term " against " expected:term : tactic =
     Term.synthesizeSyntheticMVarsNoPostponing
     let proof ← instantiateMVars proof
     let expected ← instantiateMVars expected
-    let lemma : Auto.Lemma := ⟨⟨proof, ← inferType proof, .leaf "HEq normalization test"⟩, #[]⟩
+    let lemma : VampireHammer.Lemma := ⟨⟨proof, ← inferType proof, .leaf "HEq normalization test"⟩, #[]⟩
     let normalized ← VampireHammer.HeterogeneousEquality.normalizeLemma lemma
     unless ← isDefEq normalized.type expected do
       throwError "unexpected normalized proposition: {normalized.type}"

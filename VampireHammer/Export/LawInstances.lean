@@ -1,4 +1,4 @@
-import Auto.Tactic
+import VampireHammer.Lemma
 import VampireHammer.Options
 
 /-!
@@ -184,7 +184,7 @@ private partial def scan (original : LocalContext) (state : IO.Ref ScanState)
 
 /-- One law fact.  The projected proof keeps its type up to beta reduction, so
 the statement is beta-normalized here to keep reification first-order. -/
-private def lawOf (label : String) (proof : Expr) : MetaM Auto.Lemma := do
+private def lawOf (label : String) (proof : Expr) : MetaM Lemma := do
   let type ← instantiateMVars (← inferType proof)
   let type ← Lean.Core.betaReduce type
   if proof.hasMVar || type.hasMVar then throwError "law certificate contains metavariables"
@@ -193,7 +193,7 @@ private def lawOf (label : String) (proof : Expr) : MetaM Auto.Lemma := do
 /-- `Std.Commutative`, `Std.Associative` and `Std.IdempotentOp` laws of one
 operation.  Class arguments are read back from the synthesized instance so the
 projected proof is exactly typed. -/
-private def operationLawsOf (op : Expr) : MetaM (Array Auto.Lemma) := do
+private def operationLawsOf (op : Expr) : MetaM (Array Lemma) := do
   let description := describeOp op
   let (carrier, level) ← carrierOf op
   let mut facts := #[]
@@ -217,7 +217,7 @@ private def operationLawsOf (op : Expr) : MetaM (Array Auto.Lemma) := do
 /-- Both identity laws of one operation for one concrete source unit.  Only a
 term of the operation's carrier is tried; the synthesized instance supplies the
 verified unit and its projections supply the two laws. -/
-private def identityLawsOf (op unit : Expr) : MetaM (Array Auto.Lemma) := do
+private def identityLawsOf (op unit : Expr) : MetaM (Array Lemma) := do
   let description := describeOp op
   let (carrier, level) ← carrierOf op
   let unitType ← instantiateMVars (← inferType unit)
@@ -255,8 +255,8 @@ the types of auxiliary facts that remain in the problem as axioms; laws they
 already state are not duplicated.  The requested facts are deliberately not in
 that baseline: the goal is negated, not kept, so a law it states is still
 needed as an axiom. -/
-def collect (sources : Array Auto.Lemma) (stated : Array Expr := #[]) :
-    MetaM (Array Auto.Lemma) := do
+def collect (sources : Array Lemma) (stated : Array Expr := #[]) :
+    MetaM (Array Lemma) := do
   unless vampire.lawInstances.get (← getOptions) do return #[]
   let original ← getLCtx
   let mut operations : Array Expr := #[]
@@ -276,7 +276,7 @@ def collect (sources : Array Auto.Lemma) (stated : Array Expr := #[]) :
     for unit in found.units do
       if units.size >= maxUnits then break
       unless units.contains unit do units := units.push unit
-  let mut facts : Array Auto.Lemma := #[]
+  let mut facts : Array Lemma := #[]
   let mut stated := stated
   trace[vampire] "Law-instance anchors: {operations.size} operations [{",".intercalate (operations.map describeOp).toList}], {units.size} units [{",".intercalate (units.map describeTerm).toList}]"
   for op in operations do

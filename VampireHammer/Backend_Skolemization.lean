@@ -1,5 +1,6 @@
 import Lean
-import VampLean
+import VampireHammer.VampLean
+import VampireHammer.StrictTactic
 
 /-!
 Reconstruction of Vampire's explicit Skolemization rule.
@@ -187,7 +188,7 @@ def existsPrenex (parentProof : Expr) (originalNames : Array String) :
          [orExistsPrenex, andExistsPrenex, Classical.skolem, -eq_self] at vampireSkolemParent);
      exact vampireSkolemParent))
   try
-    let (remaining, _) ← Lean.Elab.runTactic goal tactic
+    let (remaining, _) ← VampireHammer.runTacticStrict goal tactic
     unless remaining.isEmpty do return none
     let lemma ← instantiateMVars (.mvar goal)
     unless ← isTypeCorrect lemma do return none

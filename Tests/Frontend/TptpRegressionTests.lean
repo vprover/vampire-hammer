@@ -1,7 +1,6 @@
 import VampireHammer
 
 set_option vampire.executable "Tests/testdata/scripts/local-vampire.sh"
-set_option vampire.disableAvatar false
 set_option trace.vampire.replay false
 
 -- SYN978+1: Vampire's ennf_transformation emits `<~>` (XOR), which the proof

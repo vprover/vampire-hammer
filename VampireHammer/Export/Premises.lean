@@ -1,4 +1,4 @@
-import Auto.Tactic
+import VampireHammer.Lemma
 import VampireHammer.FactReporting
 import VampireHammer.Replay.Diagnostics
 import VampireHammer.SourceNormalization
@@ -150,7 +150,7 @@ objects of the problem, along its morphisms; the data binders stay
 quantified. The raw law cannot pass the quasi-monomorphic gate, and the
 instantiated ones connect to the problem through its own morphisms. -/
 private def instantiateLawObjects (proof type : Expr) (label : String) :
-    MetaM (Array Auto.Lemma) := do
+    MetaM (Array Lemma) := do
   let pairs ← problemHomPairs
   if pairs.isEmpty then return #[]
   forallTelescope type fun binders _ => do
@@ -190,7 +190,7 @@ private def instantiateLawObjects (proof type : Expr) (label : String) :
     -- Assignments along the morphism graph of the problem
     let assignments ← extendLawAssignment constraints domains pairs maxLawInstantiations
       0 #[] #[]
-    let mut facts : Array Auto.Lemma := #[]
+    let mut facts : Array Lemma := #[]
     for assignment in assignments do
       let instantiated := mkAppN proof assignment
       let type ← instantiateMVars (← inferType instantiated)
@@ -202,7 +202,7 @@ private def instantiateLawObjects (proof type : Expr) (label : String) :
 inherited fields. This handles both class instances and ordinary records such
 as functors. Data fields are ignored; no global instance search or mathematical
 lemma names are needed. -/
-private def collectLocalStructureLaws (exclude? : Option Name) : MetaM (Array Auto.Lemma) := do
+private def collectLocalStructureLaws (exclude? : Option Name) : MetaM (Array Lemma) := do
   let env ← getEnv
   let mut laws := #[]
   for fVarId in (← getLCtx).getFVarIds do
@@ -327,99 +327,43 @@ private def lowerDefeqNatCasts (type : Expr) : MetaM Expr :=
 of one source fact.  The proof object itself is retained: Lean accepts it at
 the new type because the transformation above only uses definitional equality.
 -/
-private def lowerDefeqNatCastsInLemma (lemma : Auto.Lemma) : MetaM Auto.Lemma := do
+private def lowerDefeqNatCastsInLemma (lemma : Lemma) : MetaM Lemma := do
   let ⟨fact, parameters⟩ := lemma
   let type ← lowerDefeqNatCasts fact.type
   pure ⟨{ fact with type }, parameters⟩
 
-/-- Collect a bare proof as its complete polymorphic constant, without
-inserting implicit/default arguments. In particular an `autoParam` tactic
-must not run while elaborating an unconstrained premise. Local names, applied
-terms and bundled definitions keep their ordinary elaboration behavior. -/
-private def explicitProofHints (hints : TSyntax ``Auto.hints) :
-    TacticM (TSyntax ``Auto.hints) := do
-  let `(Auto.hints| [ $[$elems],* ]) := hints | return hints
-  let mut explicit := #[]
-  for elem in elems do
-    let `(Auto.hintelem| $term:term) := elem | explicit := explicit.push elem; continue
-    unless term.raw.isIdent do explicit := explicit.push elem; continue
-    if ((← getLCtx).findFromUserName? term.raw.getId).isSome then
-      explicit := explicit.push elem
-      continue
-    let name? ← try some <$> resolveGlobalConstNoOverload term.raw catch _ => pure none
-    let some name := name? | explicit := explicit.push elem; continue
-    let some info := (← getEnv).find? name | explicit := explicit.push elem; continue
-    unless ← isProp info.type do explicit := explicit.push elem; continue
-    let constant : Term := ⟨mkIdent name⟩
-    let term ← `(term| @$constant)
-    explicit := explicit.push (← `(Auto.hintelem| $term:term))
-  `(Auto.hints| [ $explicit,* ])
+/-- The facts of a base collection that `enrichFacts` builds on. -/
+structure BaseFacts where
+  /-- The requested propositions, the negated goal (labelled
+  `negatedGoalLabel`) included. Explicit hints are labelled `❰term❱`. -/
+  lemmas : Array Lemma
+  /-- Inhabitation facts `∀ xs, α`. -/
+  inhabitants : Array Lemma
+  /-- The inhabitation facts stated by explicit hints (also in `inhabitants`).
+  `vampire only` keeps the inhabitants that mention only their variables. -/
+  hintInhabitants : Array Lemma := #[]
+  /-- Closed non-proposition hints with their labels, for coercion bridges. -/
+  hintValues : Array (Expr × String × Array Name) := #[]
+  /-- Every non-proposition hint, for `DataWitnesses`. -/
+  witnesses : Array DataWitnesses.Witness := #[]
 
-/-- lean-auto rejects the whole call when one explicit hint states inhabitation
-(`Nonempty α`, `Inhabited α`, possibly under binders) or is not a proposition,
-e.g. a premise list taken from a library proof. Turn the former into
-inhabitation facts, `∀ xs, α` proved by `Classical.choice`/`Inhabited.default`,
-and drop the latter: omitting a premise from a refutation is sound. A closed
-non-proposition, such as a bundled map `ENNReal.toRealHom`, is returned with
-its label for `CoercionBridges.hintBridges`. Terms that fail to elaborate stay
-in the hints, so lean-auto reports their error. Every non-proposition, also
-one with arguments such as `Equiv.ulift`, is a witness for `DataWitnesses`. -/
-private def separateHints (hints : TSyntax ``Auto.hints) :
-    TacticM (TSyntax ``Auto.hints × Array Auto.Lemma × Array (Expr × String × Array Name) ×
-      Array DataWitnesses.Witness) := do
-  let `(Auto.hints| [ $[$elems],* ]) := hints | return (hints, #[], #[], #[])
-  let mut kept := #[]
-  let mut inhabitants := #[]
-  let mut values := #[]
-  let mut witnesses := #[]
-  for elem in elems do
-    let `(Auto.hintelem| $term:term) := elem | kept := kept.push elem; continue
-    let lemma? ← try
-      some <$> withNewMCtxDepth (Auto.Prep.elabLemma term (.leaf s!"❰{term}❱"))
-    catch _ => pure none
-    let some ⟨⟨proof, type, deriv⟩, params⟩ := lemma? | kept := kept.push elem; continue
-    if ← Auto.Prep.isNonemptyInhabited type then
-      let inhabitant? ← forallTelescope type fun xs body => do
-        let body ← whnfR body
-        let value? := match body.getAppFn, body.getAppArgs with
-          | .const ``Nonempty [u], #[α] => some (α, mkApp2 (.const ``Classical.choice [u]) α (mkAppN proof xs))
-          | .const ``Inhabited [u], #[α] => some (α, mkApp2 (.const ``Inhabited.default [u]) α (mkAppN proof xs))
-          | _, _ => none
-        let some (α, value) := value? | return none
-        return some (← mkLambdaFVars xs value, ← mkForallFVars xs α)
-      if let some (proof, type) := inhabitant? then
-        inhabitants := inhabitants.push ⟨⟨proof, type, deriv⟩, params⟩
-      else
-        trace[vampire] "Dropping inhabitation hint {term} with unrecognized type {type}"
-    else if ← isProp type then
-      kept := kept.push elem
-    else
-      unless type.isForall do values := values.push (proof, s!"❰{term}❱", params)
-      witnesses := witnesses.push { value := proof, type, params, label := s!"❰{term}❱" }
-      trace[vampire] "Not passing hint {term} as a fact: its type {type} is not a proposition"
-  return (← `(Auto.hints| [ $kept,* ]), inhabitants, values, witnesses)
-
-/-- Collect lean-auto's usual facts and supplement them with laws contained in
-local structure values, including the theorem's typeclass parameters.  Both `vampire`
-and `vampire_export` call this helper so the inspected TPTP problem is exactly
-the problem reconstructed by the prover path. -/
-def collectFactsWithTypeclassLaws
-    (hints : TSyntax ``Auto.hints) (uords : Array (TSyntax `Auto.uord))
-    (binders : Array FVarId) (negHyp : FVarId) (exposedDefinitions : Array Name := #[]) :
-    TacticM (Array Auto.Lemma × Array Auto.Lemma) := do
+/-- Supplement a base collection with the facts the problem needs beyond the
+requested ones: laws contained in local structure values (including the
+theorem's typeclass parameters), attribute, sibling and suggested lemmas, data
+witnesses, instance and projection definitions, constructor facts, law
+instances, coercion bridges, `Bool` and `decide` facts, and definition
+alignment. `constructorProjections` adds the projection laws of structure
+constructors. -/
+def enrichFacts (base : BaseFacts) (negHyp : FVarId) (exposedDefinitions : Array Name := #[])
+    (constructorProjections : Bool := false) :
+    TacticM (Array Lemma × Array Lemma) := do
   let nestedDefinitions ← liftMetaM <|
     SourceNormalization.collectLogicalDefinitions (← negHyp.getType)
-  let hints ← explicitProofHints hints
-  let (hints, hintInhabitants, hintValues, witnesses) ← separateHints hints
-  let (lemmas, inhs) ← Auto.collectAllLemmas hints uords (binders.push negHyp)
-  -- Auto labels the negated goal like any local hypothesis. Keep it outside
-  -- the optional-local prefix so the subset retry cannot omit the target.
-  let lemmas := lemmas.map fun lemma =>
-    if lemma.proof == mkFVar negHyp then
-      { lemma with deriv := .leaf negatedGoalLabel }
-    else lemma
-  let inhs := inhs ++ hintInhabitants
-  let lemmas ← liftMetaM <| lemmas.mapM lowerDefeqNatCastsInLemma
+  let hintInhabitants := base.hintInhabitants
+  let hintValues := base.hintValues
+  let witnesses := base.witnesses
+  let inhs := base.inhabitants
+  let lemmas ← liftMetaM <| base.lemmas.mapM lowerDefeqNatCastsInLemma
   if vampire.onlyFacts.get (← getOptions) then
     -- Keep only requested propositions (and the refutation hypothesis).
     -- In particular, do not project instance laws or add datatype/Bool facts.
@@ -476,6 +420,7 @@ def collectFactsWithTypeclassLaws
   let projectionDefinitions ← liftMetaM <|
     (← ProjectionDefinitions.collect requested).mapM SourceNormalization.normalizeLemma
   let constructorLaws ← liftMetaM <| ConstructorFacts.collect (requested ++ instanceDefinitions)
+    (projections := constructorProjections)
   -- Law-instance facts pass through the same checked normalization as the
   -- structure laws: both are projected theorems rather than source hypotheses.
   -- Besides the requested facts, the fields of the caller's own local
@@ -500,7 +445,7 @@ def collectFactsWithTypeclassLaws
     bridges.mapM SourceNormalization.normalizeLemma
   let lemmas := lemmas ++ instanceDefinitions ++ projectionDefinitions ++ coercionBridges ++
     constructorLaws ++ lawInstances
-  -- `Bool` is an uninterpreted sort for the prover; lean-auto's `boolFacts`
+  -- `Bool` is an uninterpreted sort for the prover; the former lean-auto `boolFacts`
   -- state its constants but not that they are its only values.
   let mentionsBool := lemmas.any fun lemma => (lemma.type.find? (·.isConstOf ``Bool)).isSome
   let exhaustive := mkConst ``Bool.eq_false_or_eq_true
@@ -508,7 +453,7 @@ def collectFactsWithTypeclassLaws
   let lemmas := if mentionsBool then
       lemmas.push ⟨⟨exhaustive, exhaustiveType, .leaf "Bool.eq_false_or_eq_true"⟩, #[]⟩
     else lemmas
-  -- `decide p` that lean-auto does not rewrite to `ofProp` is otherwise an
+  -- `decide p` that is not rewritten to a proposition is otherwise an
   -- unrelated Boolean function of `p`.
   let mentionsDecide := lemmas.any fun lemma =>
     (lemma.type.find? (·.isConstOf ``Decidable.decide)).isSome
@@ -534,23 +479,14 @@ def collectFactsWithTypeclassLaws
   -- Preserve the interface facts and add definitionally equal expanded
   -- copies only for the definitions opened in the goal. The original proof
   -- objects justify every copy; this introduces neither axioms nor hints.
-  let unfolds? ← liftMetaM do
-    let saved ← saveState
-    try
-      let unfolds ← exposedDefinitions.mapM Auto.Prep.getConstUnfoldInfo
-      return some (← Auto.Prep.topoSortUnfolds unfolds)
-    catch error =>
-      saved.restore
-      trace[vampire.unfold] "Definition alignment declined: {error.toMessageData}"
-      return none
-  let some unfolds := unfolds? | return (lemmas, inhs)
   let mut expanded := #[]
   for lemma in lemmas do
     unless (lemma.type.find? fun expression =>
         expression.isConst && exposedDefinitions.contains expression.constName!).isSome do
       continue
     let copy ← liftMetaM do
-      SourceNormalization.normalizeLemma (← Auto.unfoldConstAndPreprocessLemma unfolds lemma)
+      let type ← UnfoldingPlan.apply exposedDefinitions (← instantiateMVars lemma.type)
+      SourceNormalization.normalizeLemma { lemma with type }
     if copy.type == lemma.type || copy.type.sizeWithoutSharing > lemma.type.sizeWithoutSharing + 4096 then
       continue
     unless lemmas.any (·.type == copy.type) || expanded.any (·.type == copy.type) do

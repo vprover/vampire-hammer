@@ -1,4 +1,4 @@
-import Auto.Tactic
+import VampireHammer.Lemma
 
 /-! Proof-producing normalization of heterogeneous equality at equal types. -/
 
@@ -14,7 +14,7 @@ quantifiers and negation. Congruence constructs a proof of the entire rewrite;
 transport the source proof along it so replay retains the original assumptions.
 Different types remain heterogeneous. Never solve unknown type metavariables
 just to make this conversion applicable. -/
-def normalizeLemma (lemma : Auto.Lemma) : MetaM Auto.Lemma := do
+def normalizeLemma (lemma : Lemma) : MetaM Lemma := do
   unless (lemma.type.find? (·.isConstOf ``HEq)).isSome do return lemma
   let context ← Simp.mkContext { maxSteps := 100000, zetaDelta := false, dsimp := false }
   let (result, _) ← Simp.main lemma.type context (methods := { post := fun expression => do

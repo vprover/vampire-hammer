@@ -2,7 +2,8 @@ import VampireHammer.Backend.Common
 import VampireHammer.Backend.EUF
 import VampireHammer.Backend.SatCertificate
 import Lean.Meta.Native
-import VampLean
+import VampireHammer.VampLean
+import VampireHammer.StrictTactic
 
 /-!
 AVATAR SAT closure and the `sat_conversion` representation exit.
@@ -17,7 +18,6 @@ not a `grind` fallback.
 namespace VampireHammer.Backend
 
 open Lean Meta Elab Tactic
-open Auto.Embedding.Lam
 open VampireHammer.ClauseMeta
 open Internal
 
@@ -370,7 +370,7 @@ def avatarSatByBVDecide (input : RuleInput) : MetaM (Option Expr) := do
       -- Remove every surrounding replay hypothesis from the Boolean theorem.
       let theoremGoal ← theoremGoalId.clearAllExcept
         (booleanVariables.map (·.fvarId!))
-      let (remaining, _) ← Lean.Elab.runTactic theoremGoal (← `(tactic| bv_decide))
+      let (remaining, _) ← VampireHammer.runTacticStrict theoremGoal (← `(tactic| bv_decide))
       unless remaining.isEmpty do throwError "Boolean SAT refutation left goals"
       instantiateMVars theoremProof
     let booleanTheorem ← mkLambdaFVars booleanVariables theoremBody

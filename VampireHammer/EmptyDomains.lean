@@ -17,7 +17,13 @@ types built from it such as `ULift α` have witnesses):
    with a projection to `α` (`α` itself, `ULift α`, `{x // p x}`, `α × β`) has
    no elements: after opening proposition-valued definitions, `∀ x : T, P x`
    is rewritten to `True` and `∃ x : T, P x` to `False` by checked equations,
-   and `simp` simplifies the rest. Anything left goes back to the hammer. -/
+   every term of a function type out of `α` (a local, or a closed term of the
+   goal and hypotheses such as `f ⁻¹' s` or `g ∘ f`) to one canonical
+   function (`∅` for a set), outermost terms first, and `simp` simplifies the
+   rest. Anything left goes back to the hammer, without the `IsEmpty`
+   instances and, once unused, the assumption `¬ Nonempty α`: the prover's
+   sorts are nonempty, so a fact stating the emptiness (`∀ x : α, False`)
+   would refute any problem by a proof that cannot be replayed. -/
 
 namespace VampireHammer.EmptyDomains
 
@@ -44,12 +50,23 @@ def candidates : MetaM (Array Expr) := do
     found := found.push type
   return found
 
-/-- `x ↦ e x : T → type`, for `T` the type itself or a structure with a field
-of that type (`ULift`, `Subtype`, `Prod`). -/
+/-- `x ↦ e x : T → type`, for `T` the type itself, a structure with a field
+of that type (`ULift`, `Subtype`, `Prod`), or the domain of a local function
+into such a type (if `type` is empty, so is the domain of `f : α → type`). -/
 private partial def projection? (domain type : Expr) (depth : Nat := 3) : MetaM (Option Expr) := do
   if ← isDefEq domain type then
     return some (← withLocalDeclD `x domain fun x => mkLambdaFVars #[x] x)
   if depth == 0 then return none
+  for decl in ← getLCtx do
+    if decl.isImplementationDetail then continue
+    let .forallE _ argument result _ ← whnf (← instantiateMVars decl.type) | continue
+    if result.hasLooseBVars || (← isProp result) then continue
+    unless ← isDefEq argument domain do continue
+    -- Only through a function whose result is not `domain` again.
+    if ← isDefEq result domain then continue
+    if let some down ← projection? result type (depth - 1) then
+      return some (← withLocalDeclD `x domain fun x =>
+        mkLambdaFVars #[x] (mkApp down (mkApp decl.toExpr x)).headBeta)
   let .const name _ := (← whnfR domain).getAppFn | return none
   let env ← getEnv
   unless isStructure env name do return none
@@ -62,8 +79,8 @@ private partial def projection? (domain type : Expr) (depth : Nat := 3) : MetaM 
         return some (← mkLambdaFVars #[x] (mkApp down value).headBeta)
     return none
 
-/-- Types bound in `e` by `∀`, `fun` or `∃` that do not depend on bound
-variables. -/
+/-- Types bound in `e` by `∀`, `fun` or `∃`, or claimed inhabited
+(`Nonempty T`), that do not depend on bound variables. -/
 private def binderTypes (e : Expr) : Array Expr := Id.run do
   let mut found := #[]
   let mut pending := [e]
@@ -72,7 +89,8 @@ private def binderTypes (e : Expr) : Array Expr := Id.run do
     pending := rest
     let type? : Option Expr := match sub with
       | .forallE _ type _ _ | .lam _ type _ _ => some type
-      | _ => if sub.isAppOfArity ``Exists 2 then some sub.appFn!.appArg! else none
+      | _ => if sub.isAppOfArity ``Exists 2 then some sub.appFn!.appArg!
+          else if sub.isAppOfArity ``Nonempty 1 then some sub.appArg! else none
     if let some type := type? then
       unless type.hasLooseBVars || found.contains type do found := found.push type
     pending := match sub with
@@ -99,7 +117,26 @@ private def emptinessEquations (domain empty : Expr) : MetaM (Array Expr) := do
         mkLambdaFVars #[x, hx] (mkApp empty x)
       mkLambdaFVars #[h] (mkApp5 (.const ``Exists.elim [level]) domain p (mkConst ``False) h elim)
     let existsEq ← mkLambdaFVars #[p] (← mkAppM ``eq_false #[existsProof])
-    return #[forallEq, existsEq]
+    -- An empty subtype `{x // q x}` (`↥s`): nothing satisfies `q`.
+    let subtype ← whnfR domain
+    let property? ← if subtype.isAppOfArity ``Subtype 2 then
+        try
+          let base := subtype.appFn!.appArg!
+          let q := subtype.appArg!
+          some <$> withLocalDeclD `x base fun x => do
+            let refuted ← withLocalDeclD `hx (mkApp q x).headBeta fun hx => do
+              let value ← mkAppOptM ``Subtype.mk #[base, q, x, hx]
+              mkLambdaFVars #[hx] (mkApp empty (← mkExpectedTypeHint value domain))
+            mkLambdaFVars #[x] (← mkAppM ``eq_false #[refuted])
+        catch _ => pure none
+      else pure none
+    let nonemptyEq ← do
+      let nonempty := mkApp (.const ``Nonempty [level]) domain
+      let refuted ← withLocalDeclD `h nonempty fun h => do
+        let elim ← withLocalDeclD `x domain fun x => mkLambdaFVars #[x] (mkApp empty x)
+        mkLambdaFVars #[h] (mkApp4 (.const ``Nonempty.elim [level]) domain (mkConst ``False) h elim)
+      mkAppM ``eq_false #[refuted]
+    return #[forallEq, existsEq, nonemptyEq] ++ property?.toArray
 
 /-- Open proposition-valued definitions of `type`, so that its quantifiers
 become visible (`Function.Injective f`). A definitional change. -/
@@ -124,12 +161,25 @@ private def simplifyEmptyCore (goal : MVarId) (type empty : Expr) : MetaM (Optio
     let declarations := (← getLCtx).getFVarIds
     for id in declarations do
       let decl ← id.getDecl
-      if decl.isImplementationDetail || !(← isProp decl.type) then continue
+      if decl.isImplementationDetail then continue
+      unless ← isProp decl.type do
+        -- The domain of a local function into an empty type is empty too.
+        if let .forallE _ argument result _ ← whnf (← instantiateMVars decl.type) then
+          unless result.hasLooseBVars || argument.hasLooseBVars || domains.contains argument do
+            domains := domains.push argument
+        continue
       let opened ← openPropositions decl.type
       domains := domains ++ binderTypes opened
       goal ← goal.replaceLocalDeclDefEq id opened
     let mut theorems ← getSimpTheorems
+    -- The emptiness equations alone, for a cheap first attempt.
+    let mut emptiness : SimpTheorems := {}
     let mut instances := #[]
+    -- Terms out of the empty type, rewritten to their canonical value in a
+    -- first pass, outermost first: `simp` works bottom-up and would otherwise
+    -- rewrite `f` in `f ⁻¹' s` or `g ∘ f` first, after which the equation of
+    -- the whole term no longer matches. Sets become `∅`.
+    let mut canonicalEquations : Array (Expr × Expr × Bool) := #[]
     for domain in domains do
       let some down ← projection? domain type | continue
       let eliminate ← withLocalDeclD `x domain fun x => do
@@ -144,15 +194,125 @@ private def simplifyEmptyCore (goal : MVarId) (type empty : Expr) : MetaM (Optio
         instances := instances.push (mkFVar instanceId)
       for equation in ← emptinessEquations domain eliminate do
         theorems ← theorems.add (.other `emptyDomain) #[] equation
+        emptiness ← emptiness.add (.other `emptyDomain) #[] equation
+      -- All functions out of an empty type are equal: rewrite every local
+      -- one, and every closed term of such a type in the goal and the
+      -- hypotheses (`f ⁻¹' s : Set α`), to the canonical
+      -- `fun y => (empty y).elim`, so that `P f` and `P g` become the same
+      -- statement. A set is rewritten to `∅` (`Set α` is `α → Prop`), which
+      -- the simp set knows (`f '' ∅ = ∅`).
+      let mut locals : Array Expr := #[]
+      for decl in ← getLCtx do
+        unless decl.isImplementationDetail do locals := locals.push decl.toExpr
+      let mut statements := #[← goal.getType]
+      for decl in ← goal.withContext getLCtx do
+        if !decl.isImplementationDetail && (← isProp decl.type) then statements := statements.push decl.type
+      let found ← IO.mkRef locals
+      for statement in statements do
+        Meta.forEachExpr statement fun e => do
+          let known ← found.get
+          if known.size < 64 && !e.hasLooseBVars && !e.hasMVar && (e.isApp || e.isFVar) &&
+              !known.contains e then
+            found.modify (·.push e)
+      for term in ← found.get do
+        let saved ← saveState
+        try
+          let declared ← instantiateMVars (← inferType term)
+          -- A type with a single value once the domain is empty (`List α`,
+          -- `Option α`, `Finset α`): every term of it is `default`, so `l`
+          -- and `[]` become the same term.
+          -- (Functions and sets have their canonical value below.)
+          if !(← whnfD declared).isForall && !(← isProp declared) && (← getEnv).contains `Unique &&
+              !term.isAppOf ``Inhabited.default && (declared.find? (· == domain)).isSome then
+            let unique ← goal.withContext <| withNewLocalInstances instances 0 <|
+              synthInstance? (← mkAppM `Unique #[declared])
+            if let some unique := unique then
+              let equation ← mkAppOptM `Unique.eq_default #[declared, unique, term]
+              theorems ← theorems.add (.other `emptyDomainUnique) #[] equation
+              continue
+          let .forallE _ argument result _ ← whnf declared | continue
+          if result.hasLooseBVars || (← isProp declared) then continue
+          unless ← isDefEq argument domain do continue
+          let set := declared.isAppOf `Set && (← getEnv).contains `Set
+          let canonical ← withLocalDeclD `y domain fun y => do
+            mkLambdaFVars #[y] <| ← if set && result.isProp then pure (mkConst ``False)
+              else mkAppOptM ``False.elim #[result, mkApp eliminate y]
+          let pointwise ← withLocalDeclD `y domain fun y => do
+            let equation ← mkEq (mkApp term y) (mkApp canonical y).headBeta
+            mkLambdaFVars #[y] (← mkAppOptM ``False.elim #[equation, mkApp eliminate y])
+          let equation ← mkAppM ``funext #[pointwise]
+          if set then
+            let empty ← mkAppOptM ``EmptyCollection.emptyCollection #[declared, none]
+            let statement ← mkEq term empty
+            if ← isDefEq (← inferType equation) statement then
+              canonicalEquations := canonicalEquations.push (term, ← mkExpectedTypeHint equation statement, true)
+              continue
+          canonicalEquations := canonicalEquations.push (term, equation, false)
+          theorems ← theorems.add (.other `emptyDomainFunction) #[] equation
+        catch _ => saved.restore
+    -- A hypothesis that the emptiness alone refutes (`Nonempty ↥s` with `s`
+    -- in an empty type) closes the goal before any rewriting of terms, which
+    -- can get stuck on instances over the rewritten terms.
+    if let some closed ← (do
+        let context ← Simp.mkContext { maxSteps := 2048 } #[emptiness] (← getSimpCongrTheorems)
+        let saved ← saveState
+        try
+          let hypotheses ← goal.withContext do
+            (← getLCtx).foldlM (init := #[]) fun acc decl => do
+              if decl.isImplementationDetail then return acc
+              return if ← isProp decl.type then acc.push decl.fvarId else acc
+          let (result, _) ← goal.withContext <| withNewLocalInstances instances 0 <|
+            simpGoal goal context (fvarIdsToSimp := hypotheses)
+          if result.isNone then return some none
+          saved.restore
+          return none
+        catch error =>
+          if error.isInterrupt || error.isRuntime then throw error
+          saved.restore
+          return none : MetaM (Option (Option MVarId))) then
+      return closed
+    -- The first pass rewrites the maximal terms (not inside another one, as
+    -- `f` is inside `g ∘ f`) and all sets.
+    let setEquations := canonicalEquations.filterMap fun (term, equation, set) =>
+      let inner := canonicalEquations.any fun (other, _, _) =>
+        other != term && (other.find? (· == term)).isSome
+      if set || !inner then some equation else none
+    if !setEquations.isEmpty then
+      let mut sets : SimpTheorems := {}
+      for equation in setEquations do
+        sets ← sets.add (.other `emptyDomainSet) #[] equation
+      let context ← Simp.mkContext { maxSteps := 2048 } #[sets] (← getSimpCongrTheorems)
+      let saved ← saveState
+      try
+        -- The target and the hypotheses, but not the emptiness assumption
+        -- and instances, which the later equations refer to.
+        let keep := (collectFVars {} empty).fvarIds ++ instances.map (·.fvarId!)
+        let hypotheses ← goal.withContext do
+          (← getLCtx).foldlM (init := #[]) fun acc decl => do
+            if decl.isImplementationDetail || keep.contains decl.fvarId then return acc
+            return if ← isProp decl.type then acc.push decl.fvarId else acc
+        let (result, _) ← simpGoal goal context (fvarIdsToSimp := hypotheses)
+        let some (_, result) := result | return none
+        goal := result
+      catch error =>
+        if error.isInterrupt || error.isRuntime then throw error
+        saved.restore
     let context ← Simp.mkContext { maxSteps := 2048 } #[theorems] (← getSimpCongrTheorems)
     let saved ← saveState
     try
       let (result, _) ← goal.withContext <| withNewLocalInstances instances 0 <| simpAll goal context
-      return result
+      -- What remains goes back to the hammer, whose sorts are nonempty: the
+      -- `IsEmpty` instances (their law `∀ x, False` would refute any
+      -- problem) leave with the simplification that used them.
+      let some result := result | return none
+      return some (← result.tryClearMany (instances.map (·.fvarId!)))
     catch error =>
       if error.isInterrupt || error.isRuntime then throw error
+      trace[vampire] "empty-domain simplification failed: {error.toMessageData}"
       saved.restore
-      return some goal
+      -- The `IsEmpty` instances must not reach the hammer either: their law
+      -- `∀ x, False` contradicts its nonempty sorts.
+      return some (← goal.tryClearMany (instances.map (·.fvarId!)))
 
 private def simplifyEmpty (goal : MVarId) (type empty : Expr)
     (budget? : Option Export.SearchAllowance := none) : MetaM (Option MVarId) := do
@@ -167,7 +327,9 @@ def closeEmpty (goal : MVarId) (type : Expr) (h : FVarId)
   goal.withContext do
     let empty ← withLocalDeclD `x type fun x => do
       mkLambdaFVars #[x] (mkApp (mkFVar h) (← mkAppM ``Nonempty.intro #[x]))
-    simplifyEmpty goal type empty budget?
+    let some remaining ← simplifyEmpty goal type empty budget? | return none
+    -- Likewise the assumption `¬ Nonempty type`, once used.
+    return some (← remaining.tryClear h)
 
 /-- A known-empty type is simplified directly, without asking the external
 prover for a contradiction under an inconsistent nonempty assumption. -/

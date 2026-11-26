@@ -41,7 +41,7 @@ example (p : Prop) (h : p) : p := by
 example (p : Prop) (h : p) : p := by vampire only [*]
 example (p : Prop) : p → p := by vampire only
 example (p q : Prop) (h : p) (step : p → q) : q := by
-  vampire only (timeout := 1) [h, step] (quiet := true)
+  vampire only (timeout := 1) [h, step]
 
 -- Datatype and Boolean facts must not leak through direct closure either.
 example : true ≠ false := by
@@ -57,14 +57,12 @@ example (h : true = false) : False := by
 elab "check_only_collection" : tactic => withMainContext do
   let target ← (← getMainGoal).getType
   withLocalDeclD `negative (mkApp (mkConst ``Not) target) fun negative => do
-    let hints ← `(Auto.hints| [])
     withOptions (fun options => options.set `vampire.onlyFacts true
         |>.set `vampire.attributeLemmas true |>.set `vampire.siblingLemmas true
         |>.set `vampire.suggestedLemmas 16) do
-      let (facts, _) ← VampireHammer.Export.Internal.collectFactsWithTypeclassLaws
-        hints #[] #[] negative.fvarId!
-      unless facts.size == 1 && facts[0]!.proof == negative do
-        throwError "unexpected automatic facts: {facts.map (·.deriv)}"
+      let (facts, _) ← VampireHammer.IR.goalSources {} negative.fvarId!
+      unless facts.size == 1 && facts[0]!.proof? == some negative do
+        throwError "unexpected automatic facts: {facts.map (·.name)}"
 
 example [Laws α] (x : α) : 1 * x = x := by
   check_only_collection
@@ -82,15 +80,7 @@ set_option vampire.directProof false in
 set_option vampire.cache false in
 set_option vampire.portfolioCores 1 in
 example (p q r : Prop) (h : p) (pq : p → q) (qr : q → r) : r := by
-  vampire only (parallel := false) (routedSlices := false)
-    (higherOrder := false) [h, pq, qr]
-
-set_option vampire.executable "Tests/testdata/scripts/local-vampire.sh" in
-set_option vampire.directProof false in
-set_option vampire.cache false in
-example (p q r : Prop) (h : p) (pq : p → q) (qr : q → r) : r := by
-  vampire only (parallel := false) (routedSlices := false)
-    (higherOrder := true) [h, pq, qr]
+  vampire only (parallel := false) [h, pq, qr]
 
 -- Export supports the same restriction and does not solve the goal.
 set_option vampire.outputPath "artifacts/only-facts.p" in

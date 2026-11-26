@@ -1,5 +1,5 @@
 import VampireHammer.Backend.Common
-import VampLean
+import VampireHammer.VampLean
 
 /-! Direct universal-prefix movement and occurrence permutation for AVATAR.
 These helpers construct ordinary theorem applications rather than running

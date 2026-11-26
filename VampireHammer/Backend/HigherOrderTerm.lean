@@ -1,3 +1,4 @@
+import VampireHammer.Lemma
 import VampireHammer.Backend.Types
 import VampireHammer.Backend.LogicalWitness
 
@@ -14,7 +15,12 @@ private def certificateSort : THF.SortExpr → MetaM Expr
     if name == "s_int" then return mkConst ``Int
     for declaration in (← getLCtx) do
       if declaration.userName == Name.mkSimple name then
-        if (← whnf (← inferType declaration.toExpr)).isSort then
+        let declared ← instantiateMVars (← inferType declaration.toExpr)
+        -- The IR route's sorts are `T : NonemptyType`, denoting `T.type`
+        -- (checked before `whnf`, which unfolds `NonemptyType`).
+        if let .const ``NonemptyType [u] := declared then
+          return mkApp (mkConst ``NonemptyType.type [u]) declaration.toExpr
+        if (← whnf declared).isSort then
           return declaration.toExpr
     throwError "unknown higher-order certificate sort `{name}`"
 
@@ -63,7 +69,7 @@ private partial def higherOrderExpr (term : THF.Term)
     unless ← isProp condition do throwError "higher-order conditional requires a proposition"
     unless ← isDefEq (← inferType left) (← inferType right) do
       throwError "higher-order conditional branches have different types"
-    mkAppM ``Auto.Bool.ite' #[condition, left, right]
+    mkAppM ``VampireHammer.Bool.ite' #[condition, left, right]
   | .app fn arg => do
     let fn ← higherOrderExpr fn symbols variables
     let arg ← higherOrderExpr arg symbols variables
@@ -127,8 +133,12 @@ def inferHigherOrderVariableDomains (term : THF.Term) (expected : Expr)
       variables := variables.push (name, value)
       inferred := inferred.insert name domain
     let value ← higherOrderExpr term symbols variables
-    unless ← isDefEq (← inferType value) expected do return none
+    unless ← isDefEq (← inferType value) expected do
+      trace[vampire.replay] "certificate term {value} : {← inferType value} does not have the type {expected}"
+      return none
     pure (some inferred)
-  catch _ => pure none
+  catch error =>
+    trace[vampire.replay] "certificate term not materialized: {error.toMessageData}"
+    pure none
 
 end VampireHammer.Backend.Internal

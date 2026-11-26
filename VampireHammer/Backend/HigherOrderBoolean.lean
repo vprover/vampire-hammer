@@ -1,5 +1,6 @@
 import VampireHammer.Backend.HigherOrder
 import VampireHammer.Backend.Occurrence
+import VampireHammer.StrictTactic
 
 /-! Fixed Boolean normalization and propositional transport for HOL rules.
 Only the displayed parent participates; there is no unification or grind. -/
@@ -153,7 +154,7 @@ def higherOrderBooleanTransport (parent target : Expr) : MetaM (Option Expr) := 
   let .mvar goal ← mkFreshExprSyntheticOpaqueMVar (← mkArrow source target) | return none
   let sourceName := mkIdent (← mkFreshUserName `booleanSource)
   try
-    let (remaining, _) ← Lean.Elab.runTactic goal (← `(tactic|
+    let (remaining, _) ← VampireHammer.runTacticStrict goal (← `(tactic|
       (classical
        intro $sourceName:ident
        try simp only [prop_not_diseq_left, prop_not_diseq_right,

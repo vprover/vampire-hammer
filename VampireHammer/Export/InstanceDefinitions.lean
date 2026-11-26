@@ -1,4 +1,4 @@
-import Auto.Tactic
+import VampireHammer.Lemma
 
 /-! Defining equivalences for proposition-valued class operations whose
 instance reduces to a logical formula, such as
@@ -54,7 +54,7 @@ private def candidate? (original : LocalContext) (expression : Expr) : MetaM (Op
 
 /-- `∀ xs, operation xs ↔ body xs`, where the body is the instance-transparent
 reduction of the operation. Returns none unless that body is a formula. -/
-private def definitionLaw? (operation : Expr) : MetaM (Option Auto.Lemma) := do
+private def definitionLaw? (operation : Expr) : MetaM (Option Lemma) := do
   forallTelescopeReducing (← inferType operation) fun arguments result => do
     unless result.isProp do return none
     let application := mkAppN operation arguments
@@ -68,7 +68,7 @@ private def definitionLaw? (operation : Expr) : MetaM (Option Auto.Lemma) := do
 /-- Inspect the requested source, and the generated definitions themselves so
 that an operation defined through another one (`<` through `≤`) is covered.
 At most eight definitions are added. -/
-def collect (sources : Array Auto.Lemma) : MetaM (Array Auto.Lemma) := do
+def collect (sources : Array Lemma) : MetaM (Array Lemma) := do
   unless vampire.instanceDefinitions.get (← getOptions) do return #[]
   let original ← getLCtx
   let mut pending := sources.map (·.type)

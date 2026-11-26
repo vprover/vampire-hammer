@@ -1,4 +1,4 @@
-import Auto.Tactic
+import VampireHammer.Lemma
 import VampireHammer.SourceNormalization
 import VampireHammer.UnfoldingPlan
 
@@ -77,7 +77,7 @@ private def Side.tag : Side → String
 
 /-- Hypotheses and the negated goal (`lctxLem`) versus explicit premises
 (`❰term❱`). Automatically added facts belong to neither side. -/
-private partial def side : Auto.DTr → Side
+private partial def side : DTr → Side
   | .leaf label =>
     -- `Premises` labels the negated goal separately from other hypotheses.
     if label.startsWith "lctxLem " || label.startsWith "vampire required negated goal" ||
@@ -140,7 +140,7 @@ private def isTautology (type : Expr) : MetaM Bool :=
     if let some (lhs, rhs) := body.iff? then return lhs == rhs
     return false
 
-private def isEquation : Auto.DTr → Bool
+private def isEquation : DTr → Bool
   | .leaf label => label.startsWith labelPrefix && (label.splitOn " equation of ").length > 1
   | _ => false
 
@@ -159,11 +159,11 @@ private structure Occurrence where
   isProp : Bool
   side : Side
   /-- The defining equation, closed over the fact's binders it uses. -/
-  equation : Option Auto.Lemma
+  equation : Option Lemma
 
 /-- Applications of eligible definitions in `fact`, with the instantiated
 defining equation at each distinct occurrence. -/
-private def occurrences (fact : Auto.Lemma) (wanted : Name → Bool) : MetaM (Array Occurrence) := do
+private def occurrences (fact : Lemma) (wanted : Name → Bool) : MetaM (Array Occurrence) := do
   let original ← getLCtx
   let found ← IO.mkRef (#[] : Array Occurrence)
   let factSide := side fact.deriv
@@ -188,7 +188,7 @@ private def occurrences (fact : Auto.Lemma) (wanted : Name → Bool) : MetaM (Ar
 
 /-- The fact with one layer of the selected proposition-valued definitions
 expanded, or `none` if nothing changes. -/
-private def expand (selected : Array Name) (fact : Auto.Lemma) : MetaM (Option Auto.Lemma) := do
+private def expand (selected : Array Name) (fact : Lemma) : MetaM (Option Lemma) := do
   -- Expanding a defining equation only yields `body ↔ body`.
   if isEquation fact.deriv then return none
   let type ← Meta.transform fact.type (post := fun e => do
@@ -204,7 +204,7 @@ private def expand (selected : Array Name) (fact : Auto.Lemma) : MetaM (Option A
   return some ⟨⟨← mkExpectedTypeHint fact.proof type, type, .leaf (label.take 300).toString⟩, #[]⟩
 
 /-- Consistent unfolding of the instantiated facts, see the module comment. -/
-def alignDefinitions (facts : Array Auto.Lemma) : MetaM (Array Auto.Lemma) := do
+def alignDefinitions (facts : Array Lemma) : MetaM (Array Lemma) := do
   let goalDefinitions := (vampire.goalDefinitions.get (← getOptions)).splitOn " "
     |>.filter (!·.isEmpty) |>.map String.toName
   let facts := facts.filter (·.params.isEmpty)
@@ -238,7 +238,7 @@ def alignDefinitions (facts : Array Auto.Lemma) : MetaM (Array Auto.Lemma) := do
   return added
 
 /-- Closed unary functions `f : α → β` applied in the facts. -/
-private def unaryFunctions (facts : Array Auto.Lemma) : MetaM (Array Expr) := do
+private def unaryFunctions (facts : Array Lemma) : MetaM (Array Expr) := do
   let original ← getLCtx
   let found ← IO.mkRef (#[] : Array Expr)
   for fact in facts do
@@ -258,10 +258,10 @@ private def unaryFunctions (facts : Array Auto.Lemma) : MetaM (Array Expr) := do
 a structure with a single field: `x` is `⟨f x⟩` by structure eta, so the
 constructor is a left inverse even when it does not occur in the problem
 (`Quiver.Hom.unmop`, `Opposite.unop`, `Multiplicative.toAdd`). -/
-private def projectionInjectivity? (f : Expr) : MetaM (Option Auto.Lemma) := do
+private def projectionInjectivity? (f : Expr) : MetaM (Option Lemma) := do
   let saved ← saveState
   -- `try` does not catch the heartbeat limit.
-  tryCatchRuntimeEx (Auto.Meta.withMaxHeartbeats 2000 <| withNewMCtxDepth do
+  tryCatchRuntimeEx (withMaxHeartbeats 2000 <| withNewMCtxDepth do
       let .forallE _ domain _ _ ← whnfR (← inferType f) | return none
       let structureType ← whnf domain
       let .const structureName levels := structureType.getAppFn | return none
@@ -288,7 +288,7 @@ private def projectionInjectivity? (f : Expr) : MetaM (Option Auto.Lemma) := do
       return none
 
 /-- `∀ x, g (f x) = x` for functions of the facts that are inverse by unfolding. -/
-def definitionalInverses (facts : Array Auto.Lemma) : MetaM (Array Auto.Lemma) := do
+def definitionalInverses (facts : Array Lemma) : MetaM (Array Lemma) := do
   let functions ← unaryFunctions facts
   let mut added := #[]
   for f in functions do
@@ -297,7 +297,7 @@ def definitionalInverses (facts : Array Auto.Lemma) : MetaM (Array Auto.Lemma) :
       let .forallE _ domain' codomain' _ ← whnfR (← inferType g) | continue
       let saved ← saveState
       let inverse ← tryCatchRuntimeEx
-        (Auto.Meta.withMaxHeartbeats 2000 <| withNewMCtxDepth <| withTransparency .default do
+        (withMaxHeartbeats 2000 <| withNewMCtxDepth <| withTransparency .default do
           unless ← isDefEq codomain domain' <&&> isDefEq codomain' domain do return none
           withLocalDeclD `x domain fun x => do
             let composite := mkApp g (mkApp f x)
@@ -316,7 +316,7 @@ def definitionalInverses (facts : Array Auto.Lemma) : MetaM (Array Auto.Lemma) :
   return added
 
 /-- The extension passed to `Auto.Monomorphization.monomorphize`. -/
-def extend (facts : Array Auto.Lemma) : MetaM (Array Auto.Lemma) := do
+def extend (facts : Array Lemma) : MetaM (Array Lemma) := do
   let options ← getOptions
   let goalDefinitions := (vampire.goalDefinitions.get options).splitOn " "
     |>.filter (!·.isEmpty) |>.map String.toName |>.toArray

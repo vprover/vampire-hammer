@@ -1,5 +1,6 @@
 import VampireHammer.Backend.Common
 import VampireHammer.Backend_Preprocessing
+import VampireHammer.StrictTactic
 
 /-!
 Single-parent structural and simplification rules that need no certificate:
@@ -68,7 +69,7 @@ def reduceFalseTrue (input : RuleInput) : MetaM (Option Expr) := do
       (mkForall `vampireTrueFalseSource .default source input.target)
     | return none
   try
-    let (remaining, _) ← Lean.Elab.runTactic goal (← `(tactic|
+    let (remaining, _) ← VampireHammer.runTacticStrict goal (← `(tactic|
       (intro vampireTrueFalseSource;
        try simp only [true_and, and_true, false_and, and_false,
          true_or, or_true, false_or, or_false,
@@ -130,7 +131,7 @@ the implication proved by `flipClause`. -/
 def polarityFlipping (input : RuleInput) : MetaM (Option Expr) := do
   let some parentProof ← singleFormulaParent? input | return none
   withConfig (fun config => { config with zetaDelta := true }) do
-    -- lean-auto spells `∀` as a beta-redex of its quantifier combinator.
+    -- The former lean-auto translation spelled `∀` as a beta-redex of its quantifier combinator.
     let source ← Core.betaReduce (← instantiateMVars (← inferType parentProof))
     let target ← Core.betaReduce (← instantiateMVars input.target)
     let some proof ← flipClause parentProof source target | return none

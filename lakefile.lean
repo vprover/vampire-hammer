@@ -11,12 +11,6 @@ package vampire_hammer where
   version := v!"0.1.0"
   extraDepTargets := #[`vampire]
 
-require auto from git "https://github.com/i-am-a-teapot/lean-auto" @
-  "1fefc577fdd613aea04de629936d0295bf987fe0"
-
-require vamplean from git "https://github.com/vprover/vamplean" @
-  "fda0586b716ae9844bb33cbe0d2053730afcc16b"
-
 require tptp_parser from "vendor/tptp_parser"
 
 meta if get_config? mathlib == some "true" then
@@ -27,19 +21,12 @@ lean_lib VampireHammer where
   -- Load native tactic code in the editor and with `lake lean FILE`.
   precompileModules := true
 
--- Keep benchmark harnesses interpreted so they can call lean-auto's
--- non-native evaluation helpers while loading the compiled tactic library.
-meta if get_config? mathlib == some "true" then
-  @[default_target]
-  lean_lib VampireHammerBenchmarkMathlib where
-    roots := #[`VampireHammer.Benchmark.Mathlib]
-
-lean_exe «vampire-preprocess» where
-  root := `VampireHammer.CLI
-
 /-- Pinned Vampire commit with the replay and higher-order certificates
-this package consumes, from the `tptp-replay-annotations` branch. -/
-def vampireRevision : String := "6ee1f120df1b6c38705066dcbe7c858c09b12ded"
+this package consumes, TPTP `datatype` units and the datatype replay
+certificates: branch `overhaul-polymorphic-export`, on top of
+`tptp-replay-annotations`. Until that branch is published, fetch it from a
+local clone with `-KvampireRepository=/path/to/vampire`. -/
+def vampireRevision : String := "487a35e295a2965e1b579260686b56f344deae24"
 
 def vampireRepository : String :=
   (get_config? vampireRepository).getD "https://github.com/vprover/vampire"
@@ -53,11 +40,7 @@ memory, since Vampire's translation units are memory-hungry. -/
 def vampireJobs : LogIO Nat := do
   if let some jobs := (get_config? vampireJobs).bind String.toNat? then
     return max jobs 1
-  let query (cmd : String) (args : Array String) : LogIO (Option Nat) := do
-    try
-      return (← captureProc { cmd, args }).trimAscii.toString.toNat?
-    catch _ => return none
-  let cores := (← query "getconf" #["_NPROCESSORS_ONLN"]).getD 1
+  let cores := (Platform.Internal.getHardwareConcurrency ()).toNat
   let memoryGiB ← do
     if ← FilePath.pathExists "/proc/meminfo" then
       let available := (← IO.FS.lines "/proc/meminfo").findSome? fun line =>
@@ -65,9 +48,17 @@ def vampireJobs : LogIO Nat := do
           ((line.drop "MemAvailable:".length).trimAscii.toString.takeWhile Char.isDigit).toNat?
         else none
       pure <| available.map (· / (1024 * 1024))
-    else
+    else if Platform.isOSX then
       -- macOS reports total memory only; assume half of it is available.
-      pure <| (← query "sysctl" #["-n", "hw.memsize"]).map (· / (2 * 1024 * 1024 * 1024))
+      try
+        let output ← IO.Process.output { cmd := "sysctl", args := #["-n", "hw.memsize"] }
+        if output.exitCode == 0 then
+          pure <| output.stdout.trimAscii.toString.toNat?.map (· / (2 * 1024 * 1024 * 1024))
+        else
+          pure none
+      catch _ => pure none
+    else
+      pure none
   let byMemory := memoryGiB.map (· / 2) |>.getD cores
   return max 1 (min cores byMemory)
 
@@ -109,6 +100,8 @@ target vampire pkg : FilePath := Job.async do
   let build := root / "build"
   let executable := build / "vampire"
   unless buildVampire do return executable
+  if vampireStatic && Platform.isOSX then
+    error "macOS does not support a fully static Vampire executable. Set -KvampireStatic=false."
   let stamp := root / "built-from"
   unless ← (source / ".git").pathExists do
     IO.FS.createDirAll source
@@ -132,9 +125,10 @@ target vampire pkg : FilePath := Job.async do
   prepareVampireSubmodules source
   proc { cmd := "cmake", args := #["-S", source.toString, "-B", build.toString,
     "-DCMAKE_BUILD_TYPE=Release",
+    s!"-DCMAKE_RUNTIME_OUTPUT_DIRECTORY_RELEASE={build}",
     if vampireStatic then "-DBUILD_SHARED_LIBS=OFF" else "-DBUILD_SHARED_LIBS=ON",
     "-DTHREADS_PREFER_PTHREAD_FLAG=ON"] }
-  proc { cmd := "cmake", args := #["--build", build.toString, "--target", "vampire",
+  proc { cmd := "cmake", args := #["--build", build.toString, "--config", "Release", "--target", "vampire",
     "--parallel", toString jobs] }
   IO.FS.writeFile stamp (wanted ++ "\n")
   return executable

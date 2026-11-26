@@ -1,5 +1,6 @@
 import VampireHammer.Backend.Common
 import VampireHammer.Backend.Instantiation
+import VampireHammer.StrictTactic
 
 /-! Higher-order inference handlers: Boolean equality normalization,
 certified instantiation and extensionality, and clause equality rules. Every
@@ -116,7 +117,7 @@ def foolElimination (input : RuleInput) : MetaM (Option Expr) := do
   let .mvar goal ← mkFreshExprSyntheticOpaqueMVar
       (mkForall `foolSource .default source input.target) | return none
   try
-    let (remaining, _) ← Lean.Elab.runTactic goal (← `(tactic|
+    let (remaining, _) ← VampireHammer.runTacticStrict goal (← `(tactic|
       (intro foolSource;
        simp only [fool_eq_true, fool_eq_false, fool_true_eq, fool_false_eq] at foolSource ⊢;
        exact foolSource)))
@@ -151,6 +152,11 @@ private partial def transportDifference (proof source target : Expr) (selected :
     unless equality.eq?.isSome do return none
     let candidate ← mkAppM ``differenceWitness_spec #[proof]
     let result ← asExpectedType candidate target
+    -- Vampire may state the child disequality with its operands swapped
+    -- (`g ≠ f` becomes `f sK ≠ g sK`).
+    let result ← match result with
+      | some result => pure (some result)
+      | none => asExpectedType (← mkAppM ``Ne.symm #[candidate]) target
     if result.isNone then
       trace[vampire.replay] "negative extensionality: witness mismatch: {← inferType candidate} versus {target}"
     pure result

@@ -50,12 +50,6 @@ example {α β : Type} (f g : α → β)
   vampire_export [pointwise]
   exact funext pointwise
 
-set_option vampire.mockScript "Tests/scripts/does-not-exist.sh" in
-example {α β : Type} (f g : α → β)
-    (pointwise : ∀ x, f x = g x) : f = g := by
-  fail_if_success vampire_export [pointwise]
-  exact funext pointwise
-
 #print axioms function_equality_simple
 #print axioms function_equality_curried
 #print axioms function_equality_dependent

@@ -12,12 +12,11 @@ private def inputFor (target : Expr) : MetaM RuleInput := do
   pure {
     step := {
       name := "boolean"
-      formula := .base .trueE
       binders := #[]
       parents := #[{ name := "parent" }]
       sourceFact? := none
       inference? := none
-      clauseLiterals? := none }
+      clausePhase := false }
     target
     clauseLiterals? := none
     parents := #[{

@@ -1,4 +1,4 @@
-import Auto.Tactic
+import VampireHammer.Lemma
 import VampireHammer.SourceNormalization
 import VampireHammer.FactReporting
 
@@ -74,9 +74,19 @@ def eligible (name : Name) : MetaM Bool := do
   -- plumbing between a class operation and its field, not vocabulary.
   if ← forallTelescopeReducing info.type fun _ result => return (← isClass? result).isSome then
     return false
+  -- A class abbreviation (`DecidableEq α`) stays folded, as in
+  -- `Premise.normalize`: unfolded in one fact, its instances no longer share a
+  -- sort with the folded instances of another.
+  if ← forallTelescope info.type fun xs _ => do
+      try return (← isClass? (mkAppN (mkConst name (info.levelParams.map Level.param)) xs)).isSome
+      catch _ => return false then
+    return false
   return (info.value.find? fun e => match e with
     | .const used _ => used == name || isAuxRecursor env used || isRecCore env used ||
         isMatcherCore env used || used == ``WellFounded.fix ||
+        -- Quotient machinery behind a definition (`Quot.liftOn` in
+        -- `Multiset.Mem`), not only the primitives themselves.
+        (`Quot).isPrefixOf used || (`Quotient).isPrefixOf used ||
         (match env.find? used with | some (.quotInfo _) => true | _ => false)
     | _ => false).isNone
 
@@ -170,7 +180,7 @@ def apply (planned : Array Name) (type : Expr) : MetaM Expr := do
 out (`try` does not catch the heartbeat limit). -/
 private def bounded (x : MetaM α) (fallback : α) : MetaM α := do
   let saved ← saveState
-  tryCatchRuntimeEx (Auto.Meta.withMaxHeartbeats 4000 x) fun error => do
+  tryCatchRuntimeEx (withMaxHeartbeats 4000 x) fun error => do
     if error.isInterrupt then throw error
     saved.restore
     pure fallback
@@ -185,7 +195,7 @@ inductive Side where
   | local | premise | neutral
   deriving BEq, Inhabited
 
-partial def side : Auto.DTr → Side
+partial def side : DTr → Side
   | .leaf label =>
     if label.startsWith "lctxLem " || label.startsWith "vampire required negated goal" then .local
     else if label.startsWith "❰" then .premise
@@ -199,6 +209,12 @@ private structure Usage where
   inLocal : Bool := false
   inPremise : Bool := false
   rejected : Bool := false
+  /-- A class operation at an instance that does not reduce (a polymorphic
+  fact's `@LT.lt α inst`), keyed by the operation; never planned itself. -/
+  generic : Bool := false
+  /-- The class operation through whose concrete instance the definition was
+  reached (`LT.lt` for `Nat.lt`). -/
+  via : Option Name := none
 
 /-- Whether `expression` binds a proof whose proposition depends on bound
 variables in a lambda (`fun (h : t ∈ S) => …`, as in `⋂ t ∈ S, ↑t`). lean-auto
@@ -221,8 +237,23 @@ private def scan (type : Expr) (factSide : Side)
   let original ← getLCtx
   let _ ← Meta.transform type (pre := fun e => do
     unless ← candidateHead e do return .continue e
-    let some (name, body) ← (try step? e catch _ => pure none) | return .continue e
+    let operation? ← match e.getAppFn with
+      | .const head _ => do
+        let some info ← getProjectionFnInfo? head | pure none
+        pure (if info.fromClass && e.getAppNumArgs > info.numParams then some head else none)
+      | _ => pure none
+    let some (name, body) ← (try step? e catch _ => pure none) | do
+      -- A class operation at an instance that does not reduce: once the fact
+      -- is instantiated, it meets the operation's concrete definitions.
+      if let some operation := operation? then
+        let usage := (← usages.get).getD operation {}
+        let inLocal := usage.inLocal || factSide == Side.local
+        let inPremise := usage.inPremise || factSide == Side.premise
+        usages.modify (·.insert operation { usage with generic := true, inLocal, inPremise })
+      return .continue e
     let usage := (← usages.get).getD name {}
+    let usage := if operation?.isSome && name != operation?.get! then { usage with via := operation? }
+      else usage
     let blocked ← pure usage.blocked <||> SourceNormalization.hasHigherOrderArgument e
     let rejected ← pure usage.rejected <||>
       pure (body.sizeWithoutSharing > e.sizeWithoutSharing + maxGrowth) <||>
@@ -230,7 +261,7 @@ private def scan (type : Expr) (factSide : Side)
       hasDependentProofLambda body original
     let inLocal := usage.inLocal || factSide == Side.local
     let inPremise := usage.inPremise || factSide == Side.premise
-    usages.modify (·.insert name { blocked, rejected, inLocal, inPremise })
+    usages.modify (·.insert name { usage with blocked, rejected, inLocal, inPremise })
     return .continue e)
 
 /-- The definitions to unfold in the problem `facts`, see the module comment.
@@ -249,7 +280,14 @@ def plan (facts : Array (Expr × Side)) (requested : Array Name := #[]) : MetaM 
     let usages ← IO.mkRef ({} : Std.HashMap Name Usage)
     for (type, factSide) in current do
       bounded (scan type factSide usages) ()
-    let usages := (← usages.get).toArray
+    let byName ← usages.get
+    let usages := byName.toArray.filter (!·.2.generic)
+    -- A definition reached through a class operation that some fact uses at
+    -- a generic instance is not one-sided: folded, it meets that fact once
+    -- the fact is instantiated, on whichever side it is.
+    let usages := usages.map fun (name, usage) =>
+      if (usage.via >>= byName.get?).isSome then (name, { usage with inLocal := true, inPremise := true })
+      else (name, usage)
     let newlyRejected := usages.filterMap fun (name, usage) =>
       if usage.rejected && !rejected.contains name then some name else none
     rejected := rejected ++ newlyRejected
@@ -287,8 +325,8 @@ def plan (facts : Array (Expr × Side)) (requested : Array Name := #[]) : MetaM 
 
 /-- Apply a plan to source facts, which keep their proofs (the expansion is
 definitional). Facts that become tautologies are dropped. -/
-def applyToLemmas (planned : Array Name) (lemmas : Array Auto.Lemma) :
-    MetaM (Array Auto.Lemma) := do
+def applyToLemmas (planned : Array Name) (lemmas : Array Lemma) :
+    MetaM (Array Lemma) := do
   if planned.isEmpty then return lemmas
   lemmas.filterMapM fun lemma => do
     let type ← applyBounded planned lemma.type
@@ -304,8 +342,8 @@ that the generic facts did not show (`s ≤ t` of an arbitrary order becomes
 `Set.Subset s t`). The same plan, recomputed on the instantiated facts, gives
 each fact still containing a planned definition its expanded copy; the
 monomorphization extension can only add facts. -/
-def expandInstantiated (facts : Array Auto.Lemma) (requested : Array Name) :
-    MetaM (Array Auto.Lemma) := do
+def expandInstantiated (facts : Array Lemma) (requested : Array Name) :
+    MetaM (Array Lemma) := do
   let facts := facts.filter (·.params.isEmpty)
   let planned ← plan (facts.map fun fact => (fact.type, side fact.deriv)) requested
   if planned.isEmpty then return #[]

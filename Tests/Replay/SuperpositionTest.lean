@@ -2,7 +2,7 @@ import VampireHammer
 
 set_option vampire.executable "Tests/testdata/scripts/local-vampire.sh"
 set_option trace.vampire.replay true
-set_option vampire.disableAvatar true
+set_option vampire.irOptions "--avatar off"
 
 theorem pel55
     {Person : Type}

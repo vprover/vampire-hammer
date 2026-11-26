@@ -89,7 +89,8 @@ def certifiedRewriting (input : RuleInput) (info : CertifiedRewriteInfo) : MetaM
   unless input.sourceProof?.isNone && input.parents.size == (if inner then 1 else 2) &&
       input.parents.all (·.clauseForm) do return none
   unless constrained || info.constraints.isEmpty do return none
-  let some substitutions := orderParentSubstitutions input.parents info.substitutions | return none
+  let some substitutions := orderParentSubstitutions input.parents info.substitutions | do
+    trace[vampire.replay] "certified rewriting declined: parent substitutions"; return none
   let some selected := info.rewrittenLiterals[0]? | return none
   let some mainIndex := input.parents.findIdx? (·.parent.name == selected.parent) | return none
   let sideIndex := if inner then mainIndex else 1 - mainIndex
@@ -97,8 +98,10 @@ def certifiedRewriting (input : RuleInput) (info : CertifiedRewriteInfo) : MetaM
   unless info.equality.parent == sideParent.parent.name &&
       info.rewrittenLiterals.all (·.parent == selected.parent) do return none
   underConclusionBinders input fun bindings _ => do
-    let some scope ← instantiationScope input substitutions bindings | return none
-    let some parents ← instantiateParentsIn input substitutions bindings scope | return none
+    let some scope ← instantiationScope input substitutions bindings | do
+      trace[vampire.replay] "certified rewriting declined: instantiation scope"; return none
+    let some parents ← instantiateParentsIn input substitutions bindings scope | do
+      trace[vampire.replay] "certified rewriting declined: parent instantiation"; return none
     let some main ← resolutionClauseView parents[mainIndex]!.1 parents[mainIndex]!.2 | return none
     let some side ← resolutionClauseView parents[sideIndex]!.1 parents[sideIndex]!.2 | return none
     let eqIndex := info.equality.index
@@ -111,7 +114,8 @@ def certifiedRewriting (input : RuleInput) (info : CertifiedRewriteInfo) : MetaM
     for raw in info.constraints do
       let .application "disequality" #[_, lhs, rhs] := raw | return none
       rawTerms := rawTerms.push lhs |>.push rhs
-    let some terms ← materializeTermsIn input bindings scope rawTerms | return none
+    let some terms ← materializeTermsIn input bindings scope rawTerms | do
+      trace[vampire.replay] "certified rewriting declined: certificate terms"; return none
     let sourceTerm := terms[0]!
     let to := terms[1]!
     unless ← isDefEq (← inferType sourceTerm) (← inferType to) do return none
@@ -165,7 +169,8 @@ def certifiedRewriting (input : RuleInput) (info : CertifiedRewriteInfo) : MetaM
             eliminateView side (fun i h => if i == eqIndex then rewriteMain h else contradict h) contradict
         let some contradiction := contradiction? | return none
         some <$> mkLambdaFVars #[noGoal] contradiction
-      let some proof := proof? | return none
+      let some proof := proof? | do
+        trace[vampire.replay] "certified rewriting declined: no rewrite proof (main literal {naturalMain})"; return none
       let proof ← mkAppOptM ``Classical.byContradiction #[goal, proof]
       let some target := targetClauseLiterals? input bindings | return none
       let (targetRegular, targetAvatar) := splitAClauseLiterals (avatarAtoms input) target

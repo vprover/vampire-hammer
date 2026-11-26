@@ -1,0 +1,184 @@
+import VampireHammer.IR
+
+/-! Translation, interpretation and TPTP rendering of the polymorphic IR,
+without running Vampire. -/
+
+open Lean Meta Elab VampireHammer.IR
+
+private def expect (condition : Bool) (message : String) : MetaM Unit :=
+  unless condition do throwError "IR test failed: {message}"
+
+private def contains (text part : String) : Bool := (text.splitOn part).length > 1
+
+private def ok (result : Except String α) : MetaM α :=
+  match result with
+  | .ok value => pure value
+  | .error e => throwError "IR test failed: {e}"
+
+private def fails (result : Except String α) (message : String) : MetaM Unit :=
+  match result with
+  | .ok _ => throwError "IR test failed: expected an error containing {message}"
+  | .error e => expect (contains e message) s!"expected {message}, got: {e}"
+
+/-- Translate closed statements given as terms. -/
+private def translateStatements (statements : Array (Name × Expr)) : MetaM Translation :=
+  translate (statements.map fun (name, statement) => { name, statement })
+
+theorem ir_append_nil {α : Type u} (xs : List α) : xs ++ [] = xs := List.append_nil xs
+
+/- A universe-polymorphic library lemma becomes a TF1 fact with a type
+parameter; its constants keep their type parameters and instance arguments. -/
+run_meta do
+  let t ← translate #[{ name := ``ir_append_nil, statement := (← getConstInfo ``ir_append_nil).type }]
+  expect t.rejected.isEmpty "the lemma was rejected"
+  let fact := t.problem.facts[0]!
+  expect (fact.tyParams.size == 1) "expected one type parameter"
+  let output ← ok t.problem.toTPTPAuto
+  expect (output.dialect == .tf1) s!"expected tf1, got {output.dialect}"
+  expect (contains output.text "c0_hAppend: !>[T0: $tType, T1: $tType, T2: $tType]") output.text
+  expect (contains output.text "(! [T0: $tType] : (! [X0: t0_List(T0)] :") output.text
+  fails (t.problem.toTPTP .tf0) "type parameters in a monomorphic dialect"
+
+  -- Interpreting the schematic body at `Nat` re-infers the universe level
+  -- `u := 0` and gives a well-typed instance of the lemma.
+  let instance_ ← t.problem.sig.interpTm #[mkConst ``Nat] #[] fact.body
+  Meta.check instance_
+  let expected ← instantiateForall (← getConstInfo ``ir_append_nil).type #[mkConst ``Nat]
+  let expected := expected.instantiateLevelParams [`u] [Level.zero]
+  expect (← isDefEq instance_ expected) "instantiation at Nat does not match the lemma"
+
+/- A type that depends on a bound term variable is atomized together with the
+smallest enclosing subformula that has an IR type. -/
+run_meta do
+  let statement ← Term.TermElabM.run' <| Term.elabTerm (← `(∀ n : Nat, ∀ x : Fin n, x.val < n)) none
+  let t ← translateStatements #[(`fin, ← instantiateMVars statement)]
+  expect t.rejected.isEmpty "dependent fact was rejected"
+  match t.problem.facts[0]!.body with
+  | .app (.builtin .all [_]) (.lam _ (.app (.const _ []) (.bvar 0))) => pure ()
+  | body => throwError "unexpected IR body {repr body}"
+
+/- Built-in connectives round-trip; `≠` is expressed as `¬ (· = ·)`. -/
+run_meta do
+  let statement ← Term.TermElabM.run' <|
+    Term.elabTerm (← `(∃ x : Nat, (x ≠ 0 ↔ True) ∧ ¬ False ∨ (x = 1 → False))) none
+  let t ← translateStatements #[(`connectives, ← instantiateMVars statement)]
+  expect t.rejected.isEmpty "connectives were rejected"
+  let output ← ok t.problem.toTPTPAuto
+  expect (output.dialect == .tf0) s!"expected tf0, got {output.dialect}"
+  expect (contains output.text "(? [X0: t0_Nat] : ((((~ (X0 = c0_ofNat)) <=> $true) & (~ $false)) | ((X0 = c1_ofNat) => $false))))") output.text
+
+/- Lambdas and function-typed quantifiers need THF. A conditional whose
+`Decidable` instance is synthesized again stays a built-in, which THF cannot
+express yet. -/
+run_meta do
+  let lam ← Term.TermElabM.run' <|
+    Term.elabTerm (← `(∀ f : Nat → Nat, (fun x => f x) = f)) none
+  let cond ← Term.TermElabM.run' <|
+    Term.elabTerm (← `((fun x : Nat => if x = 0 then 1 else x) = id)) none
+  let t ← translateStatements #[(`lam, ← instantiateMVars lam)]
+  let output ← ok t.problem.toTPTPAuto
+  expect (output.dialect == .th0) s!"expected th0, got {output.dialect}"
+  expect (contains output.text "(! [X0: (t0_Nat > t0_Nat)] : ((^ [X1: t0_Nat] : (X0 @ X1)) = X0))") output.text
+  fails (t.problem.toTPTP .tf0) "non-sort type"
+  let t ← translateStatements #[(`cond, ← instantiateMVars cond)]
+  expect t.rejected.isEmpty "conditional was rejected"
+  fails (t.problem.toTPTP .th0) "no conditional"
+
+/- `=` and `≠` keep their polarity under existential quantifiers. -/
+run_meta do
+  let statement ← Term.TermElabM.run' <|
+    Term.elabTerm (← `(∀ b : Nat, (∃ a : Nat, a + 1 = b) ∨ b ≠ 0)) none
+  let t ← translateStatements #[(`polarity, ← instantiateMVars statement)]
+  expect t.rejected.isEmpty "the statement was rejected"
+  let output ← ok t.problem.toTPTPAuto
+  expect (contains output.text "(? [X1: t0_Nat] : (c0_hAdd(") output.text
+  expect (contains output.text "(~ (X0 = c") output.text
+
+/- A conditional whose instance cannot be synthesized again round-trips as a
+built-in up to its `Decidable` instance, which replay bridges
+(`ite_eq_ite'`). -/
+run_meta do
+  withLocalDeclD `c (.sort .zero) fun c => do
+    -- `Decidable c` through `¬¬c`: not found by instance synthesis, and not
+    -- definitionally equal to `Classical.propDecidable c`.
+    let classical := mkApp (mkConst ``Classical.propDecidable) c
+    let notNot := mkApp2 (mkConst ``instDecidableNot) (mkNot c)
+      (mkApp2 (mkConst ``instDecidableNot) c classical)
+    let inst := mkApp4 (mkConst ``decidable_of_iff) c (mkNot (mkNot c))
+      (mkApp (mkConst ``Classical.not_not) c) notNot
+    Meta.check inst
+    let one := mkNatLit 1
+    let conditional := mkApp5 (mkConst ``ite [Level.one]) (mkConst ``Nat) c inst one (mkNatLit 2)
+    let statement ← mkEq conditional one
+    let t ← translateStatements #[(`opaque, statement)]
+    expect t.rejected.isEmpty "conditional was rejected"
+    let output ← ok (t.problem.toTPTP .tf0)
+    expect (contains output.text "$ite(c0_c, c1_ofNat, c2_ofNat)") output.text
+
+/- The checker rejects ill-typed terms. -/
+run_meta do
+  let sig : Signature := {
+    tycons := #[{ name := "s", arity := 0, interp := { value := mkConst ``Nat } }]
+    consts := #[{ name := "a", tyParams := 0, type := .con 0 [], interp := some { value := mkNatLit 0 } }] }
+  let bad : Tm := Tm.mkAppN (.builtin .and []) #[.const 0 [], .builtin .true []]
+  expect (sig.inferTm 0 [] bad matches .error _) "ill-typed conjunction was accepted"
+  let good : Tm := Tm.mkAppN (.builtin .eq [.con 0 []]) #[.const 0 [], .const 0 []]
+  expect ((← ok (sig.inferTm 0 [] good)) == .prop) "well-typed equation was rejected"
+
+/- TF1 type arguments must be sorts at every occurrence, not just the first:
+`List Prop` forces THF. -/
+run_meta do
+  let statement ← Term.TermElabM.run' <|
+    Term.elabTerm (← `(∀ (α : Type) (xs : List α) (ys : List Prop), xs = xs ∧ ys = ys)) none
+  let t ← translateStatements #[(`mixed, ← instantiateMVars statement)]
+  expect t.rejected.isEmpty "mixed fact was rejected"
+  fails (t.problem.toTPTP .tf1) "non-sort type"
+  let output ← ok t.problem.toTPTPAuto
+  expect (output.dialect == .th1) s!"expected th1, got {output.dialect}"
+  expect (contains output.text "(t0_List @ $o)") output.text
+
+
+/- FOOL: propositions as arguments and quantification over `Prop` stay in TF0. -/
+run_meta do
+  withLocalDeclD `f (← mkArrow (.sort .zero) (mkConst ``Nat)) fun f => do
+    let statement ← withLocalDeclD `x (.sort .zero) fun x => do
+      mkForallFVars #[x] (← mkEq (mkApp f x) (mkApp f (mkAnd x (mkConst ``True))))
+    let t ← translateStatements #[(`fool, statement)]
+    let output ← ok t.problem.toTPTPAuto
+    expect (output.dialect == .tf0) s!"expected tf0, got {output.dialect}"
+    expect (contains output.text "(! [X0: $o] : (c0_f(X0) = c0_f((X0 & $true))))") output.text
+
+
+/- Higher-order conditionals: THF has no `$ite`, so rendering falls back to an
+axiomatized `ite` constant (one ground pair of axioms per type in TH0), whose
+axioms carry their proofs. -/
+run_meta do
+  let cond ← Term.TermElabM.run' <|
+    Term.elabTerm (← `((fun x : Nat => if x = 0 then 1 else x) = id)) none
+  let t ← translateStatements #[(`cond, ← instantiateMVars cond)]
+  let (problem, output) ← renderProblem t.problem
+  expect (output.dialect == .th0) s!"expected th0, got {output.dialect}"
+  expect (contains output.text "_ite_0: ($o > (t0_Nat > (t0_Nat > t0_Nat)))") output.text
+  expect (contains output.text "f1_ite_true, axiom") output.text
+  expect (contains output.text "f2_ite_false, axiom") output.text
+  for fact in problem.facts.extract 1 3 do
+    let some proof := fact.proof? | throwError "IR test failed: {fact.name} has no proof"
+    expect (← isDefEq (← inferType proof) fact.statement) s!"{fact.name} has a wrong proof"
+
+/- A constant without a polymorphic signature (a structure projection with
+dependent parameters) shares one function symbol across its applications: the
+shortest prefix with an IR type (`@operation P Q`) becomes the atom. -/
+structure IRRecord (P Q : Nat → Prop) where
+  operation : Nat → Nat
+  transfer : ∀ n, P n → Q (operation n)
+
+run_meta do
+  let statement ← Term.TermElabM.run' <| Term.elabTerm (← `(∀ (P Q : Nat → Prop)
+      (r : IRRecord P Q) (n : Nat), Q (r.operation n) → ∀ m, Q (r.operation m))) none
+  let statement ← instantiateMVars statement
+  let t ← forallBoundedTelescope statement (some 4) fun xs body =>
+    translateStatements #[(`projection, body)]
+  let output ← ok t.problem.toTPTPAuto
+  expect (contains output.text "c1_operation: ((t1_IRRecord * t0_Nat) > t0_Nat)") output.text
+  expect (contains output.text "c1_operation(c2_2, c3_2)" && contains output.text "c1_operation(c2_2, X0)")
+    output.text

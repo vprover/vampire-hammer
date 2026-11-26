@@ -1,3 +1,4 @@
+import VampireHammer.Lemma
 import VampireHammer.SourceNormalization
 import VampireHammer.AttributeLemmas
 import Lean.Meta.Tactic.LibrarySearch
@@ -288,7 +289,7 @@ parameters to locals that have left the scope, which would poison later
 attempts — while the unification assignments are kept for the remaining
 sides. -/
 private def specialize (name : Name) (query : Expr)
-    (mod : Lean.Meta.LibrarySearch.DeclMod) : MetaM (Option Auto.Lemma) := do
+    (mod : Lean.Meta.LibrarySearch.DeclMod) : MetaM (Option Lemma) := do
   let saved ← saveState
   try
     let anchorMvars ← sortMvars (← getMVars query)
@@ -343,8 +344,8 @@ private def specialize (name : Name) (query : Expr)
           unless trivial do
             let proof ← mkLambdaFVars anchorLocals proof
             let type ← inferType proof
-            let lemma : Auto.Lemma := ⟨⟨proof, type, .leaf s!"{labelPrefix}{name}"⟩, #[]⟩
-            let lemma ← Auto.unfoldConstAndPreprocessLemma #[] lemma
+            let lemma : Lemma := ⟨⟨proof, type, .leaf s!"{labelPrefix}{name}"⟩, #[]⟩
+            let lemma ← lemma.preprocess
             let lemma ← SourceNormalization.normalizeLemma lemma
             return some lemma
         preClose.restore
@@ -376,8 +377,8 @@ partial def dependsOnTarget (proof : Expr) (target : Name)
   return false
 
 /-- The body of `collect`: the bounded selection loop. -/
-private def collectCore (lemmas : Array Auto.Lemma) (exclude? : Option Name)
-    (limit : Nat) : MetaM (Array Auto.Lemma) := do
+private def collectCore (lemmas : Array Lemma) (exclude? : Option Name)
+    (limit : Nat) : MetaM (Array Lemma) := do
   let mut knownDomains : Std.HashSet Name := {}
   for lemma in lemmas do
     for name in (← AttributeLemmas.domainHeads lemma.type).toArray do
@@ -478,8 +479,8 @@ exactly as it behaves without them. When the enclosing command has little
 headroom left, the collection is skipped up front: burning even the window
 would leave the export, the search and the replay short of the budget they
 need. -/
-def collect (lemmas : Array Auto.Lemma) (exclude? : Option Name := none) :
-    MetaM (Array Auto.Lemma) := do
+def collect (lemmas : Array Lemma) (exclude? : Option Name := none) :
+    MetaM (Array Lemma) := do
   let options ← getOptions
   unless vampire.siblingLemmas.get options do return #[]
   let limit := vampire.siblingLemmaLimit.get options

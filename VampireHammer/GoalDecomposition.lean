@@ -1,4 +1,4 @@
-import Auto.Tactic
+import VampireHammer.Lemma
 import Lean.Meta.Tactic.Ext
 
 /-! Bounded structural preparation using constructor/extensionality metadata
@@ -16,11 +16,6 @@ register_option vampire.decompositionGoalLimit : Nat := {
   descr := "Maximum generated subgoals in structural goal preparation"
 }
 
-register_option vampire.monoDecomposition : Bool := {
-  defValue := true
-  descr := "Try bounded constructor decomposition before the HO retry when the default/sliced FO monomorphization window expires"
-}
-
 namespace VampireHammer.GoalDecomposition
 
 def isCandidate (goal : MVarId) : MetaM Bool := goal.withContext do
@@ -33,9 +28,11 @@ def isCandidate (goal : MVarId) : MetaM Bool := goal.withContext do
   let some (.inductInfo info) := env.find? name | return false
   return (Lean.getStructureInfo? env name).isSome && info.ctors.length == 1 && info.numIndices == 0
 
-/-- Construct only records whose remaining fields are all propositions. Never
-choose an existential witness or a data field. Restore state on rejection. -/
-def split? (goal : MVarId) (limit : Nat) : MetaM (Option (Array MVarId)) := goal.withContext do
+/-- The constructor of the one-constructor, index-free structure `goal`
+states, applied: the goals of its fields. An instance-implicit field (a class
+extending another, `PosMulReflectLE α` with its parent
+`[ContravariantClass …]`) becomes a goal rather than an instance problem. -/
+private def construct? (goal : MVarId) : MetaM (Option (List MVarId)) := goal.withContext do
   let target ← withTransparency .default <| whnf (← goal.getType)
   let .const name _ := target.getAppFn | return none
   let env ← getEnv
@@ -45,24 +42,48 @@ def split? (goal : MVarId) (limit : Nat) : MetaM (Option (Array MVarId)) := goal
   let saved ← saveState
   try
     let goals ← goal.apply (← mkConstWithFreshMVarLevels info.ctors.head!)
-    if goals.length > limit then
-      saved.restore
-      return none
-    unless ← goals.allM (fun goal => goal.withContext do isProp (← goal.getType)) do
-      saved.restore
-      return none
-    return some goals.toArray
+      { allowSynthFailures := true }
+    return some goals
   catch _ =>
+    saved.restore
+    return none
+
+/-- Construct only records whose remaining fields are all propositions. Never
+choose an existential witness or a data field. A field that is again such a
+record (a parent class) is constructed too, up to depth 3, so that a class
+built from parents reaches its actual statements. Restore state on
+rejection. -/
+def split? (goal : MVarId) (limit : Nat) : MetaM (Option (Array MVarId)) := do
+  let saved ← saveState
+  let rec expand (goal : MVarId) (depth : Nat) : MetaM (Option (Array MVarId)) := do
+    let some goals ← construct? goal | return none
+    let mut result := #[]
+    for g in goals do
+      let isPropField ← g.withContext do isProp (← g.getType)
+      unless isPropField do return none
+      if depth > 0 then
+        if let some inner ← expand g (depth - 1) then
+          result := result ++ inner
+          continue
+      result := result.push g
+    return some result
+  match ← expand goal 2 with
+  | some goals =>
+    if goals.size > limit || goals.isEmpty then
+      saved.restore
+      return none
+    return some goals
+  | none =>
     saved.restore
     return none
 
 /-- Simplify the target with selected facts only. Original local declarations
 are retained, so explicit hints still resolve and unselected hypotheses cannot
 participate. A failed optional simplification restores its metavariable state. -/
-def simplify (goal : MVarId) (facts : Array Auto.Lemma) : MetaM (Option MVarId) := goal.withContext do
+def simplify (goal : MVarId) (facts : Array Lemma) : MetaM (Option MVarId) := goal.withContext do
   let saved ← saveState
   try
-    Auto.Meta.withMaxHeartbeats 8000 do
+    withMaxHeartbeats 8000 do
       let mut theorems : SimpTheoremsArray := #[]
       for fact in facts[:min facts.size 64] do
         unless fact.params.isEmpty do continue

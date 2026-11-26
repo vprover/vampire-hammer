@@ -30,7 +30,7 @@ elab "check_selected " source:term " using " declaration:ident : tactic => withM
   let expression ← instantiateMVars expression
   let expected ← realizeGlobalConstNoOverloadWithInfo declaration
   withLocalDeclD `testFact expression fun hypothesis => do
-    let fact : Auto.Lemma := ⟨⟨hypothesis, expression, .leaf "test"⟩, #[]⟩
+    let fact : VampireHammer.Lemma := ⟨⟨hypothesis, expression, .leaf "test"⟩, #[]⟩
     let selected ← VampireHammer.SiblingLemmas.collect #[fact]
     unless selected.all (fun fact => !fact.proof.hasMVar && !fact.type.hasMVar) do
       throwError "selected fact contains unresolved metavariables"
@@ -43,7 +43,7 @@ elab "check_absent " source:term " without " declaration:ident : tactic => withM
   let expression ← instantiateMVars expression
   let rejected ← realizeGlobalConstNoOverloadWithInfo declaration
   withLocalDeclD `testFact expression fun hypothesis => do
-    let fact : Auto.Lemma := ⟨⟨hypothesis, expression, .leaf "test"⟩, #[]⟩
+    let fact : VampireHammer.Lemma := ⟨⟨hypothesis, expression, .leaf "test"⟩, #[]⟩
     let selected ← VampireHammer.SiblingLemmas.collect #[fact]
     if selected.any (fun fact => (fact.proof.find? (·.isConstOf rejected)).isSome) then
       throwError "selected {rejected} for {expression} although its theory does not match"
@@ -54,7 +54,7 @@ elab "check_excluded " source:term " excluding " declaration:ident : tactic => w
   let expression ← instantiateMVars expression
   let excluded ← realizeGlobalConstNoOverloadWithInfo declaration
   withLocalDeclD `testFact expression fun hypothesis => do
-    let fact : Auto.Lemma := ⟨⟨hypothesis, expression, .leaf "test"⟩, #[]⟩
+    let fact : VampireHammer.Lemma := ⟨⟨hypothesis, expression, .leaf "test"⟩, #[]⟩
     let selected ← VampireHammer.SiblingLemmas.collect #[fact] (some excluded)
     if selected.any (fun fact => (fact.proof.find? (·.isConstOf excluded)).isSome) then
       throwError "selected the excluded theorem itself"
@@ -71,7 +71,7 @@ elab "check_no_clone " source:term " proving " target:ident " without " clone:id
   let proved ← realizeGlobalConstNoOverloadWithInfo target
   let cloneName ← realizeGlobalConstNoOverloadWithInfo clone
   withLocalDeclD `testFact expression fun hypothesis => do
-    let fact : Auto.Lemma := ⟨⟨hypothesis, expression, .leaf "test"⟩, #[]⟩
+    let fact : VampireHammer.Lemma := ⟨⟨hypothesis, expression, .leaf "test"⟩, #[]⟩
     let selected ← VampireHammer.SiblingLemmas.collect #[fact] (some proved)
     if selected.any (fun fact => (fact.proof.find? (·.isConstOf cloneName)).isSome) then
       throwError "selected {cloneName}, which is proved from the target {proved}"

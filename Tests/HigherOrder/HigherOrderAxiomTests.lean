@@ -1,7 +1,6 @@
 import VampireHammer.Backend.HigherOrderAxiom
 
 open Lean Meta Elab Tactic VampireHammer.Backend
-open Auto.Embedding.Lam
 
 private def lookup (name : String) : MetaM Expr := do
   for declaration in ← getLCtx do
@@ -11,14 +10,13 @@ private def lookup (name : String) : MetaM Expr := do
 private def axiomInput (target operator : Expr) : RuleInput := {
   step := {
     name := "extensionality"
-    formula := .base .trueE
     binders := #[
-      { name := "F", sort := .func (.base .nat) (.base .nat) },
-      { name := "G", sort := .func (.base .nat) (.base .nat) }]
+      { name := "F"},
+      { name := "G"}]
     parents := #[]
     sourceFact? := none
     inference? := none
-    clauseLiterals? := none }
+    clausePhase := false }
   target
   clauseLiterals? := none
   parents := #[]

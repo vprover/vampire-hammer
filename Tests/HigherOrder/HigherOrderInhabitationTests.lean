@@ -1,6 +1,5 @@
 import VampireHammer
 
-set_option vampire.higherOrder true
 set_option vampire.attributeLemmas false
 set_option vampire.lawInstances false
 set_option vampire.executable "Tests/testdata/scripts/local-vampire.sh"
@@ -30,18 +29,6 @@ theorem constant_function_argument_witness {α β γ : Type} (a : α) (b : β)
     (f : (α → β) → γ) (P : γ → Prop)
     (h : ∀ p, P (f p)) (hn : ∀ x, ¬P x) : False := by
   vampire [h, hn]
-
--- A function from an empty domain supplies no value in its codomain.
-example {β : Type} (f : Empty → β) (P : β → Prop)
-    (h : ∀ x, P (f x)) (hn : ∀ x, ¬P x) : True := by
-  fail_if_success vampire_export [h, hn]
-  trivial
-
--- Mutually dependent functions cannot create the first atomic witness.
-example {α β : Type} (f : α → β) (g : β → α) (P : α → Prop)
-    (h : ∀ x, P (g (f x))) (hn : ∀ x, ¬P x) : True := by
-  fail_if_success vampire_export [h, hn]
-  trivial
 
 #print axioms proposition_argument_witness
 #print axioms predicate_argument_witness

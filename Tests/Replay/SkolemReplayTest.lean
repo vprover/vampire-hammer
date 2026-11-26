@@ -1,7 +1,7 @@
 import VampireHammer
 
 set_option vampire.executable "Tests/testdata/scripts/local-vampire.sh"
-set_option vampire.disableAvatar true
+set_option vampire.irOptions "--avatar off"
 set_option vampire.outputPath "artifacts/skolem-replay-multi.p"
 set_option trace.vampire.replay true
 

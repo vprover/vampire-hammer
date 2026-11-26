@@ -45,7 +45,7 @@ elab "check_selected " source:term " using " declaration:ident : tactic => withM
   let expression ← instantiateMVars expression
   let expected ← realizeGlobalConstNoOverloadWithInfo declaration
   withLocalDeclD `testFact expression fun hypothesis => do
-    let fact : Auto.Lemma := ⟨⟨hypothesis, expression, .leaf "test"⟩, #[]⟩
+    let fact : VampireHammer.Lemma := ⟨⟨hypothesis, expression, .leaf "test"⟩, #[]⟩
     let selected ← VampireHammer.AttributeLemmas.collect #[fact]
     unless selected.all (fun fact => !fact.proof.hasMVar && !fact.type.hasMVar) do
       throwError "selected fact contains unresolved metavariables"
@@ -58,7 +58,7 @@ elab "check_excluded " source:term " excluding " declaration:ident : tactic => w
   let expression ← instantiateMVars expression
   let excluded ← realizeGlobalConstNoOverloadWithInfo declaration
   withLocalDeclD `testFact expression fun hypothesis => do
-    let fact : Auto.Lemma := ⟨⟨hypothesis, expression, .leaf "test"⟩, #[]⟩
+    let fact : VampireHammer.Lemma := ⟨⟨hypothesis, expression, .leaf "test"⟩, #[]⟩
     let selected ← VampireHammer.AttributeLemmas.collect #[fact] (some excluded)
     if selected.isEmpty || selected.any (fun fact =>
         (fact.proof.find? (·.isConstOf excluded)).isSome) then

@@ -29,17 +29,16 @@ private def clauseInput (proof target : Expr) (before after : Array String) : Me
   pure {
     step := {
       name := "ho"
-      formula := .base .trueE
-      binders := after.map fun name => { name, sort := .base .nat }
+      binders := after.map fun name => { name }
       parents := #[{ name := "parent" }]
       sourceFact? := none
       inference? := none
-      clauseLiterals? := none }
+      clausePhase := false }
     target
     clauseLiterals? := some targetLiterals
     parents := #[{
       parent := { name := "parent" }
-      binders := before.map fun name => { name, sort := .base .nat }
+      binders := before.map fun name => { name }
       existentialVariables := #[]
       componentBinders := #[]
       target := parentType

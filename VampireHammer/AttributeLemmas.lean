@@ -1,3 +1,4 @@
+import VampireHammer.Lemma
 import VampireHammer.SourceNormalization
 import Lean.Meta.Tactic.Grind.EMatchTheorem
 import Lean.Meta.Tactic.Grind.Attr
@@ -116,7 +117,7 @@ partial def closeParameters (parameters : Array Expr) (index : Nat)
 
 private def specialize (name : Name) (anchor : Expr) (simpInverse? : Option Bool)
     (grindPatterns : Array Expr) :
-    MetaM (Option Auto.Lemma) := do
+    MetaM (Option Lemma) := do
   let saved ← saveState
   try
     let proof ← mkConstWithFreshMVarLevels name
@@ -143,8 +144,8 @@ private def specialize (name : Name) (anchor : Expr) (simpInverse? : Option Bool
       if ← withTransparency .reducible <| isDefEq pattern anchor then
         if let some proof ← closeParameters parameters 0 proof then
           let type ← inferType proof
-          let lemma : Auto.Lemma := ⟨⟨proof, type, .leaf s!"{labelPrefix}{name}"⟩, #[]⟩
-          let lemma ← Auto.unfoldConstAndPreprocessLemma #[] lemma
+          let lemma : Lemma := ⟨⟨proof, type, .leaf s!"{labelPrefix}{name}"⟩, #[]⟩
+          let lemma ← lemma.preprocess
           let lemma ← SourceNormalization.normalizeLemma lemma
           saved.restore
           return some lemma
@@ -156,7 +157,7 @@ private def specialize (name : Name) (anchor : Expr) (simpInverse? : Option Bool
 
 /-- Consult attribute indexes without scanning the environment or loading
 whole namespaces. Instantiate a bounded set at existing source terms. -/
-def collect (lemmas : Array Auto.Lemma) (exclude? : Option Name := none) : MetaM (Array Auto.Lemma) := do
+def collect (lemmas : Array Lemma) (exclude? : Option Name := none) : MetaM (Array Lemma) := do
   let options ← getOptions
   unless vampire.attributeLemmas.get options do return #[]
   let limit := vampire.attributeLemmaLimit.get options

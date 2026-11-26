@@ -1,5 +1,6 @@
 import VampireHammer.Backend.Common
 import VampireHammer.Backend.Instantiation
+import VampireHammer.StrictTactic
 
 /-!
 Clause-level preprocessing that names subterms or subclauses with fresh
@@ -18,7 +19,6 @@ The handlers unfold those lets (`zetaDelta`) and return clause-form proofs.
 namespace VampireHammer.Backend
 
 open Lean Meta Elab Tactic
-open Auto.Embedding.Lam
 open VampireHammer.ClauseMeta
 open Internal
 
@@ -173,7 +173,7 @@ def equalityProxyAxiom (input : RuleInput) : MetaM (Option Expr) :=
       mkForallFVars hypotheses conclusion
     let .mvar goal ← mkFreshExprSyntheticOpaqueMVar implicationType | return none
     let implication? ← try
-      let (remaining, _) ← Lean.Elab.runTactic goal (← `(tactic|
+      let (remaining, _) ← VampireHammer.runTacticStrict goal (← `(tactic|
         (intros; subst_vars; first | rfl | assumption | contradiction)))
       if remaining.isEmpty then pure (some (← instantiateMVars (.mvar goal))) else pure none
     catch error =>

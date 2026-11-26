@@ -24,16 +24,16 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(all_files, certificates | real)
         self.assertFalse(certificates & real)
         self.assertEqual({p.name for p in real}, runner.REAL_PROVER_FILES)
-        self.assertIn(runner.PROJECT / "Tests/Export/TffExporterTests.lean", certificates)
+        self.assertIn(runner.PROJECT / "Tests/Backend/ClauseTests.lean", certificates)
         self.assertIn(runner.PROJECT / "Examples/CentralSquaresExample.lean", real)
         self.assertFalse(any("Exploratory" in p.parts for p in all_files))
         self.assertEqual(all_files, set((runner.PROJECT / "Tests").rglob("*.lean")) |
                          set((runner.PROJECT / "Examples").glob("*.lean")))
 
     def test_paths_and_unique_basenames_select_same_file(self):
-        expected = runner.PROJECT / "Tests/Parser/ParserNumberTests.lean"
-        self.assertEqual(runner.resolve_file("ParserNumberTests.lean"), expected)
-        self.assertEqual(runner.resolve_file("Tests/Parser/ParserNumberTests.lean"), expected)
+        expected = runner.PROJECT / "Tests/Parser/VampireSyntaxTests.lean"
+        self.assertEqual(runner.resolve_file("VampireSyntaxTests.lean"), expected)
+        self.assertEqual(runner.resolve_file("Tests/Parser/VampireSyntaxTests.lean"), expected)
         self.assertEqual(runner.resolve_file("CentralSquaresExample.lean"),
                          runner.PROJECT / "Examples/CentralSquaresExample.lean")
 
@@ -66,7 +66,7 @@ class RunnerTests(unittest.TestCase):
     def test_invocation_keeps_project_cwd_and_separate_logs(self):
         with tempfile.TemporaryDirectory() as temporary:
             output = Path(temporary)
-            path = runner.PROJECT / "Tests/Parser/ParserNumberTests.lean"
+            path = runner.PROJECT / "Tests/Parser/VampireSyntaxTests.lean"
             with patch.object(runner.subprocess, "Popen") as popen:
                 popen.return_value.wait.return_value = 0
                 result = runner.run_test(path, output, 10, None)
@@ -75,26 +75,26 @@ class RunnerTests(unittest.TestCase):
             # `lake lean` (native libraries), not `lake env lean` (interpreter).
             self.assertNotIn("env", command)
             self.assertIn("-KbuildVampire=false", command)
-            self.assertEqual(command[command.index("lean") + 1], "Tests/Parser/ParserNumberTests.lean")
+            self.assertEqual(command[command.index("lean") + 1], "Tests/Parser/VampireSyntaxTests.lean")
             self.assertEqual(command[command.index("lean") + 2], "--")
             self.assertEqual(kwargs["cwd"], runner.PROJECT)
-            self.assertEqual(result["file"], "Tests/Parser/ParserNumberTests.lean")
-            self.assertEqual(Path(result["log"]), output / "Tests/Parser/ParserNumberTests.log")
+            self.assertEqual(result["file"], "Tests/Parser/VampireSyntaxTests.lean")
+            self.assertEqual(Path(result["log"]), output / "Tests/Parser/VampireSyntaxTests.log")
             self.assertTrue(result["passed"])
 
     def test_certificate_suite_does_not_require_a_prover(self):
         with tempfile.TemporaryDirectory() as temporary:
-            argv = [str(SCRIPT), "ParserNumberTests.lean", "--vampire", "/missing/vampire",
+            argv = [str(SCRIPT), "VampireSyntaxTests.lean", "--vampire", "/missing/vampire",
                     "--output", temporary]
             with patch.object(sys, "argv", argv), patch.object(runner.shutil, "which", return_value=None), \
                  patch.object(runner, "run_test") as run, contextlib.redirect_stdout(io.StringIO()):
-                run.return_value = {"file": "Tests/Parser/ParserNumberTests.lean",
+                run.return_value = {"file": "Tests/Parser/VampireSyntaxTests.lean",
                                     "passed": True, "seconds": 0}
                 self.assertEqual(runner.main(), 0)
                 self.assertIsNone(run.call_args.args[-1])
 
     def test_benchmark_invocation_enables_optional_dependencies(self):
-        paths = [runner.PROJECT / "Tests/Frontend/MathlibBenchmarkTests.lean",
+        paths = [runner.PROJECT / "Tests/Frontend/MathlibHammerTests.lean",
                  runner.PROJECT / "Tests/Frontend/SourceNormalizationTests.lean"]
         with tempfile.TemporaryDirectory() as temporary:
             for path in paths:

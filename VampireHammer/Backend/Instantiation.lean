@@ -13,7 +13,6 @@ No rule-specific proof construction occurs here.
 namespace VampireHammer.Backend.Internal
 
 open Lean Meta Elab Tactic
-open Auto.Embedding.Lam
 
 /-- A resolution substitution after its raw TPTP terms have been interpreted
 in the local reconstruction signature. -/
@@ -95,50 +94,79 @@ private partial def inferUnifierVariableDomains (term : MetadataTerm) (expected 
     inferHigherOrderVariableDomains term expected symbols targetBindings inferred
   | .variable name =>
     if let some (_, value) := targetBindings.find? (fun binding => binding.1 == name) then
-      unless ← isDefEq (← inferType value) expected do return none
+      unless ← isDefEq (← inferType value) expected do
+        trace[vampire.replay] "certificate variable `{name}` has type {← inferType value}, expected {expected}"
+        return none
       return some inferred
     if let some domain := inferred.get? name then
       unless ← isDefEq domain expected do return none
       return some inferred
     pure (some (inferred.insert name expected))
   | .atom name =>
-    let some value := symbols.get? name | return none
-    unless ← isDefEq (← inferType value) expected do return none
+    let some value := symbols.get? name | do
+      trace[vampire.replay] "certificate symbol `{name}` is unknown"
+      return none
+    unless ← isDefEq (← inferType value) expected do
+      trace[vampire.replay] "certificate symbol `{name}` has type {← inferType value}, expected {expected}"
+      return none
     pure (some inferred)
   | .application name arguments =>
-    let some function := symbols.get? name | return none
+    let some function := symbols.get? name | do
+      trace[vampire.replay] "certificate symbol `{name}` is unknown"
+      return none
     let mut functionType ← inferType function
     let mut inferred := inferred
     for argument in arguments do
       functionType ← whnf functionType
-      unless functionType.isForall do return none
+      unless functionType.isForall do
+        trace[vampire.replay] "certificate symbol `{name}` of type {functionType} is applied to too many arguments"
+        return none
       let some next ← inferUnifierVariableDomains argument functionType.bindingDomain!
         symbols targetBindings inferred
         | return none
       inferred := next
-      -- TFF signatures do not have dependent argument types.  Keeping the
-      -- body without substituting the raw argument is therefore sufficient
-      -- and avoids materializing an auxiliary variable before it has a value.
-      functionType := functionType.bindingBody!
+      -- TF0 signatures do not have dependent argument types, so the body can
+      -- be kept without materializing the argument. A polymorphic (TF1/TH1)
+      -- symbol takes its type arguments as dependent leading arguments:
+      -- substitute the argument's value, or a metavariable that unification
+      -- with the expected types assigns when the value is not available yet.
+      let body := functionType.bindingBody!
+      functionType ← if body.hasLooseBVars then do
+          let value ← match ← materializeTerm argument symbols targetBindings with
+            | some value => pure value
+            | none => mkFreshExprMVar functionType.bindingDomain!
+          pure (body.instantiate1 value)
+        else pure body
     functionType ← whnf functionType
-    unless ← isDefEq functionType expected do return none
+    unless ← isDefEq functionType expected do
+      trace[vampire.replay] "certificate term `{name}(…)` has type {functionType}, expected {expected}"
+      return none
     pure (some inferred)
-  | _ => pure none
+  | other =>
+    trace[vampire.replay] "certificate term of unsupported shape: {repr other}"
+    pure none
 
 /-- Return the Lean domains of a parent's leading first-order binders.
 
 The decoded `FormulaBinder` stores the TPTP sort for diagnostics and decoding,
 but an omitted calculus variable needs the actual local Lean sort in order to
 choose a harmless representative. TF0 sorts are non-dependent, so walking the
-parent's leading `∀` telescope is sufficient here. -/
+parent's leading `∀` telescope is sufficient there. A polymorphic (TF1/TH1)
+parent starts with type binders on which later domains depend; a metavariable
+stands for each such value and is assigned by unification with the
+substitution's values. -/
 private def parentBinderDomains (parent : ParentProof) : MetaM (Option (Array Expr)) := do
   let mut type := parent.target
   let mut domains := #[]
   for _ in parent.binders do
     type ← whnf type
     unless type.isForall do return none
-    domains := domains.push type.bindingDomain!
-    type := type.bindingBody!
+    let domain := type.bindingDomain!
+    domains := domains.push domain
+    let body := type.bindingBody!
+    type ← if body.hasLooseBVars then
+        pure (body.instantiate1 (← mkFreshExprMVar domain))
+      else pure body
   pure (some domains)
 
 /-- Find the witness for a local TPTP sort introduced by `Replay`.
@@ -165,6 +193,11 @@ private partial def localTptpInhabitant? (candidates : Array Expr) (domain : Exp
   for candidate in candidates do
     if ← isDefEq (← inferType candidate) domain then
       return some candidate
+  -- Otherwise use any `Nonempty` instance, e.g. for a type variable of a
+  -- polymorphic (TF1/TH1) step, whose type is nonempty by construction.
+  if let .sort level ← whnf (← inferType domain) then
+    if let some inst ← synthInstance? (mkApp (mkConst ``Nonempty [level]) domain) then
+      return some (mkApp2 (mkConst ``Classical.choice [level]) domain inst)
   pure none
 
 /-- Replay's sort inhabitants: `RuleInput.inhabitants` when Replay supplied
@@ -261,7 +294,9 @@ private def seedErasedInstantiationVariables (parents : Array ParentProof)
       let some expected := domains[index]? | return none
       let some inferred ← inferUnifierVariableDomains rawValue expected symbols
         targetBindings rhsDomains
-        | return none
+        | do
+          trace[vampire.replay] "parent instantiation: the value {repr rawValue} of `{binderName}` does not have the binder's type {expected}"
+          return none
       rhsDomains := inferred
 
   -- A variable can occur only in a substitution right-hand side.  For
@@ -392,11 +427,15 @@ def instantiationScope (input : RuleInput) (substitutions : Array ParentSubstitu
   unless substitutions.size == input.parents.size do return none
   let mut parentDomains := #[]
   for parent in input.parents do
-    let some domains ← parentBinderDomains parent | return none
+    let some domains ← parentBinderDomains parent | do
+      trace[vampire.replay] "instantiation scope: no binder domains for parent {parent.parent.name}"
+      return none
     parentDomains := parentDomains.push domains
   let inhabitants ← inhabitantCandidates input
   let some shared ← seedErasedInstantiationVariables input.parents parentDomains substitutions
-    input.symbols targetBindings inhabitants | return none
+    input.symbols targetBindings inhabitants | do
+      trace[vampire.replay] "instantiation scope: erased variables could not be seeded"
+      return none
   pure (some { shared, parentDomains, inhabitants })
 
 /-- Materialize and apply all parent substitutions in their reported parent

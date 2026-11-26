@@ -1,4 +1,4 @@
-import Auto.Tactic
+import VampireHammer.Lemma
 
 /-! Defining equations for structure projections of definitions whose body is
 a structure literal, such as `PartialEquiv.symm e := { toFun := e.invFun, … }`.
@@ -84,7 +84,7 @@ partial def unfoldProjections (expression : Expr) (fuel : Nat := 16) : MetaM Exp
 
 /-- `∀ args ys, S.f (c args) ys = field ys`, or `↔` for proposition-valued
 fields, when unfolding `c args` gives a structure literal. -/
-private def definitionLaw? (projection definition : Name) : MetaM (Option Auto.Lemma) := do
+private def definitionLaw? (projection definition : Name) : MetaM (Option Lemma) := do
   let some info ← getProjectionFnInfo? projection | return none
   let .defnInfo constant ← getConstInfo definition | return none
   let levels := constant.levelParams.map Level.param
@@ -117,7 +117,7 @@ private def definitionLaw? (projection definition : Name) : MetaM (Option Auto.L
 occurrence reduced by one step. The last follows a chain such as
 `⇑e.symm y` → `EquivLike.coe (Equiv.symm e) y` → `(Equiv.symm e).toFun y` →
 `e.invFun y`, one equation per step. At most sixteen equations are added. -/
-def collect (sources : Array Auto.Lemma) : MetaM (Array Auto.Lemma) := do
+def collect (sources : Array Lemma) : MetaM (Array Lemma) := do
   unless vampire.projectionDefinitions.get (← getOptions) do return #[]
   let mut pending : Array (Expr × Bool) := sources.map (·.type, false)
   let mut seen : Array (Name × Name) := #[]

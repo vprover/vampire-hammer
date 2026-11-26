@@ -1,4 +1,11 @@
 %{
+/* Lean compiles nullary constructors of enumeration types to `uint8_t`
+ * globals. Keep such a value in a semantic value as a small integer: the
+ * constructors that consume it read its low byte, and the destructor must not
+ * treat it as a heap object. */
+#define TPTP_ENUM(x) ((lean_object *)(uintptr_t)(x))
+#define TPTP_ENUM_MAX 255
+
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -431,7 +438,8 @@ lean_object * parse_real(const char *s_input) {
 %type <data> file_name
 
 %destructor { free($$); } <raw>
-%destructor { lean_dec($$); } <data>
+/* Enumeration values (`TPTP_ENUM`) are not heap objects. */
+%destructor { if ((uintptr_t)$$ > TPTP_ENUM_MAX) lean_dec($$); } <data>
 
 %start start
 
@@ -1099,10 +1107,10 @@ ntf_index:
   ;
 
 ntf_short_connective:
-  "[.]" { $$ = Tptp_mk_NtfShortConnective_bracket; }
-  | LESS_SIGN "." ARROW { $$ = Tptp_mk_NtfShortConnective_angle; }
-  | "{.}" { $$ = Tptp_mk_NtfShortConnective_brace; }
-  | "(.)" { $$ = Tptp_mk_NtfShortConnective_parens; }
+  "[.]" { $$ = TPTP_ENUM(Tptp_mk_NtfShortConnective_bracket); }
+  | LESS_SIGN "." ARROW { $$ = TPTP_ENUM(Tptp_mk_NtfShortConnective_angle); }
+  | "{.}" { $$ = TPTP_ENUM(Tptp_mk_NtfShortConnective_brace); }
+  | "(.)" { $$ = TPTP_ENUM(Tptp_mk_NtfShortConnective_parens); }
   ;
 
 tcf_formula:
@@ -1302,14 +1310,14 @@ thf_unary_connective:
   ;
 
 th0_quantifier:
-  "^" { $$ = Tptp_mk_Th0Quantifier_caret; }
-  | "@+" { $$ = Tptp_mk_Th0Quantifier_atPlus; }
-  | "@-" { $$ = Tptp_mk_Th0Quantifier_atMinus; }
+  "^" { $$ = TPTP_ENUM(Tptp_mk_Th0Quantifier_caret); }
+  | "@+" { $$ = TPTP_ENUM(Tptp_mk_Th0Quantifier_atPlus); }
+  | "@-" { $$ = TPTP_ENUM(Tptp_mk_Th0Quantifier_atMinus); }
   ;
 
 type_quantifier:
-  "!>" { $$ = Tptp_mk_TypeQuantifier_exclamationArrow; }
-  | "?*" { $$ = Tptp_mk_TypeQuantifier_questionStar; }
+  "!>" { $$ = TPTP_ENUM(Tptp_mk_TypeQuantifier_exclamationArrow); }
+  | "?*" { $$ = TPTP_ENUM(Tptp_mk_TypeQuantifier_questionStar); }
   ;
 
 subtype_sign:
@@ -1327,22 +1335,22 @@ tff_quantifier:
   ;
 
 fof_quantifier:
-  "!" { $$ = Tptp_mk_FofQuantifier_exclamation; }
-  | "?" { $$ = Tptp_mk_FofQuantifier_question; }
+  "!" { $$ = TPTP_ENUM(Tptp_mk_FofQuantifier_exclamation); }
+  | "?" { $$ = TPTP_ENUM(Tptp_mk_FofQuantifier_question); }
   ;
 
 nonassoc_connective:
-  "<=>" { $$ = Tptp_mk_NonassocConnective_iff; }
-  | "=>" { $$ = Tptp_mk_NonassocConnective_fi; }
-  | "<=" { $$ = Tptp_mk_NonassocConnective_if; }
-  | "<~>" { $$ = Tptp_mk_NonassocConnective_xor; }
-  | "~" VLINE { $$ = Tptp_mk_NonassocConnective_nor; }
-  | "~&" { $$ = Tptp_mk_NonassocConnective_nand; }
+  "<=>" { $$ = TPTP_ENUM(Tptp_mk_NonassocConnective_iff); }
+  | "=>" { $$ = TPTP_ENUM(Tptp_mk_NonassocConnective_fi); }
+  | "<=" { $$ = TPTP_ENUM(Tptp_mk_NonassocConnective_if); }
+  | "<~>" { $$ = TPTP_ENUM(Tptp_mk_NonassocConnective_xor); }
+  | "~" VLINE { $$ = TPTP_ENUM(Tptp_mk_NonassocConnective_nor); }
+  | "~&" { $$ = TPTP_ENUM(Tptp_mk_NonassocConnective_nand); }
   ;
 
 assoc_connective:
-  VLINE { $$ = Tptp_mk_AssocConnective_or; }
-  | "&" { $$ = Tptp_mk_AssocConnective_and; }
+  VLINE { $$ = TPTP_ENUM(Tptp_mk_AssocConnective_or); }
+  | "&" { $$ = TPTP_ENUM(Tptp_mk_AssocConnective_and); }
   ;
 
 unary_connective:
@@ -1425,11 +1433,11 @@ def_or_sys_constant:
   ;
 
 th1_defined_term:
-  "!!" { $$ = Tptp_mk_Th1DefinedTerm_doubleExclamation; }
-  | "??" { $$ = Tptp_mk_Th1DefinedTerm_doubleQuestion; }
-  | "@@+" { $$ = Tptp_mk_Th1DefinedTerm_doubleAtPlus; }
-  | "@@-" { $$ = Tptp_mk_Th1DefinedTerm_doubleAtMinus; }
-  | "@=" { $$ = Tptp_mk_Th1DefinedTerm_atEquals; }
+  "!!" { $$ = TPTP_ENUM(Tptp_mk_Th1DefinedTerm_doubleExclamation); }
+  | "??" { $$ = TPTP_ENUM(Tptp_mk_Th1DefinedTerm_doubleQuestion); }
+  | "@@+" { $$ = TPTP_ENUM(Tptp_mk_Th1DefinedTerm_doubleAtPlus); }
+  | "@@-" { $$ = TPTP_ENUM(Tptp_mk_Th1DefinedTerm_doubleAtMinus); }
+  | "@=" { $$ = TPTP_ENUM(Tptp_mk_Th1DefinedTerm_atEquals); }
   ;
 
 distinct_object:
@@ -1588,6 +1596,13 @@ general_data:
   | number { $$ = Tptp_mk_GeneralData_number($1); }
   | distinct_object { $$ = Tptp_mk_GeneralData_distinctObject($1); }
   | formula_data { $$ = Tptp_mk_GeneralData_formulaData($1); }
+  /* Vampire prints FOOL's `$true`/`$false` bare in certificate terms, e.g.
+     `b(X0,$false)`. Read them as `$fot($true)`. Temporary, until Vampire
+     wraps them. */
+  | defined_constant { $$ = Tptp_mk_GeneralData_formulaData(Tptp_mk_FormulaData_fofTerm(
+      Tptp_mk_FofTerm_fofFunctionTerm(Tptp_mk_FofFunctionTerm_fofDefinedTerm(
+        Tptp_mk_FofDefinedTerm_fofDefinedAtomicTerm(Tptp_mk_FofDefinedAtomicTerm_mk(
+          Tptp_mk_FofDefinedPlainTerm_definedConstant($1))))))); }
   ;
 
 general_function:

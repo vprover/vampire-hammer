@@ -16,9 +16,9 @@ refutation uses checked propagation, LRAT reflection or `bv_decide`.
 | Implementation | Purpose |
 | --- | --- |
 | [Clause.lean](../VampireHammer/Clause.lean) | Clause interfaces and transport |
-| [Replay/Decode/](../VampireHammer/Replay/Decode/) | Certificate decoding |
+| [IR/Proof/Decode.lean](../VampireHammer/IR/Proof/Decode.lean) | Certificate decoding |
 | [Backend/Avatar.lean](../VampireHammer/Backend/Avatar.lean) | Component and split rules |
 | [Backend/Sat.lean](../VampireHammer/Backend/Sat.lean) | SAT conversion and refutation |
 
-Use `(disableAvatar := true)` to request a first-order proof without AVATAR.
+Use `(irOptions := "--avatar off")` to request a first-order proof without AVATAR.
 SAT replay limits are listed in the [option reference](TACTIC_OPTIONS.md).

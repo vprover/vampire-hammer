@@ -15,7 +15,6 @@ Importing this module preserves the existing `VampireHammer.Backend` API.
 namespace VampireHammer.Backend
 
 open Lean Meta Elab Tactic
-open Auto.Embedding.Lam
 open VampireHammer.ClauseMeta
 open Internal
 
@@ -24,7 +23,7 @@ open Internal
 The local reconstruction context contains one readable hypothesis named
 `factN` for each exported input. No inference is needed for an input node:
 `isDefEq` checks the parsed formula against that hypothesis and returns it.
-The actual lean-auto source proof is supplied only after the completed local
+The actual source proof is supplied only after the completed local
 refutation has been built. -/
 
 private def reconstructSource (input : RuleInput) : MetaM Expr := do

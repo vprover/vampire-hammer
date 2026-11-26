@@ -25,37 +25,6 @@ theorem unsupported_explicit_hint_replay [OptionalDependentLaw] (P : Prop)
 
 #print axioms unsupported_explicit_hint_replay
 
--- Unsupported required formulas must produce an export error. In particular,
--- silently dropping the negated goal over an unsupported domain would send an
--- empty SAT query.
-open Lean Elab Tactic in
-elab "expect_export_error " invocation:tactic : tactic => do
-  let saved ← saveState
-  let message ← try
-    evalTactic invocation
-    pure "unexpected success"
-  catch error => error.toMessageData.toString
-  saved.restore
-  unless message.contains "TFF export:" && message.contains "unsupported domain" do
-    throwError "expected an unsupported domain export diagnostic, got: {message}"
-
--- Function objects remain unsupported when their checked encoding is disabled.
--- Check required goals and explicit hints separately, without a direct proof
--- bypassing the export path or parallel native HO search proving the goal.
-private opaque acceptsFunction : (Nat → Nat) → Prop
-
-set_option vampire.parallel false in
-set_option vampire.routedSlices false in
-set_option vampire.higherOrderEncoding false in
-set_option vampire.directProof false in
-example (f : Nat → Nat) (h : acceptsFunction f) : acceptsFunction f := by
-  expect_export_error vampire [h]
-  exact h
-
-set_option vampire.higherOrderEncoding false in
-example (f : Nat → Nat) (h : acceptsFunction f) (P : Prop) (p : P) : P := by
-  expect_export_error vampire_export [h, p]
-  exact p
 
 
 class UsableAutomaticLaw (P Q : Nat → Prop) : Prop where

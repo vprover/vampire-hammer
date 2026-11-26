@@ -12,16 +12,16 @@ private def checkParentLocalNames (left right a sk : Expr) : MetaM Unit := do
   let makeParent (name : String) (proof : Expr) : MetaM ParentProof := do
     pure {
       parent := { name }
-      binders := #[{ name := "X0", sort := .base .prop }]
+      binders := #[{ name := "X0" }]
       existentialVariables := #[], componentBinders := #[]
       target := ← inferType proof, clauseForm := false, clauseLiterals? := none
       cnfCandidates := pure none, proof }
   let parents ← #[makeParent "left" left, makeParent "right" right].mapM id
   let input : RuleInput := {
     step := {
-      name := "resolution", formula := .base .falseE, binders := #[]
+      name := "resolution", binders := #[]
       parents := parents.map (·.parent), sourceFact? := none, inference? := none
-      clauseLiterals? := none }
+      clausePhase := false }
     target := mkConst ``False, clauseLiterals? := none, parents
     sourceProof? := none, sourceFVars := #[]
     symbols := ({} : Std.HashMap String Expr).insert "a" a |>.insert "sk" sk }

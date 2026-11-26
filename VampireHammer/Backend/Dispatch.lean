@@ -19,6 +19,7 @@ import VampireHammer.Backend.HigherOrderQuantifier
 import VampireHammer.Backend.HigherOrderChoice
 import VampireHammer.Backend.HigherOrderAxiom
 import VampireHammer.Backend.PredicateElimination
+import VampireHammer.Backend.Datatypes
 
 /-!
 The explicit mapping from Vampire rule names to reconstruction handlers.
@@ -32,7 +33,6 @@ the local theorem over parent hypotheses.
 namespace VampireHammer.Backend
 
 open Lean Meta Elab Tactic
-open Auto.Embedding.Lam
 open VampireHammer.ClauseMeta
 open Internal
 
@@ -154,7 +154,8 @@ private def dispatchDefinition (input : RuleInput) (inference : Inference) :
     let some info := inference.predicateDefinition? | return none
     return (← predicateDefinition input info).map ("predicate definition", ·)
   | "function_definition" | "fool_ite_definition" | "general_splitting_component_introduction"
-  | "inequality_splitting_name_introduction" | "equality_proxy_definition" =>
+  | "inequality_splitting_name_introduction" | "equality_proxy_definition"
+  | "fool_formula_definition" =>
     let some info := inference.predicateDefinition? | return none
     return (← symbolDefinition input info).map (inference.rule, ·)
   | "unused_predicate_definition_removal" =>
@@ -266,7 +267,16 @@ def dispatch (input : RuleInput) (inference : Inference) :
     return (← foolDistinctness input).map ("FOOL distinctness", ·)
   | "theory_tautology_sat_conflict" =>
     return (← theoryTautologySatConflict input).map ("EUF conflict", ·)
+  | "structural_induction_formula" =>
+    return (← structuralInductionFormula input).map ("structural induction", ·)
+  | "induction_hyperresolution" =>
+    let some substitutions := inference.inductionHyperresolution? | return none
+    return (← inductionHyperresolution input substitutions).map ("induction hyperresolution", ·)
   | _ =>
+    if rule.startsWith "term_algebras_" then
+      return (← termAlgebraInference input inference).map (rule, ·)
+    if let some info := inference.newCnfSkolemization? then
+      return (← newCnfSkolemized input inference info).map ("NewCNF Skolemization", ·)
     if let some result ← dispatchDefinition input inference then
       return some result
     if let some result ← dispatchSimplification input inference then

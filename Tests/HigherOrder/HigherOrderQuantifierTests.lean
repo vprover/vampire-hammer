@@ -29,19 +29,18 @@ private def quantifierInput (target : Expr) (before after : Array String) (sigma
   let sourceLiterals := literals (← stripBinders source before.size)
   let some proof ← toClauseForm h source before.size (some sourceLiterals) false #[]
     | throwError "parent conversion failed"
-  let binder (name : String) : FormulaBinder := { name, sort := .base .nat }
+  let binder (name : String) : FormulaBinder := { name }
   let symbols ← if sigma then
     pure (({} : Std.HashMap String Expr).insert "w" (← lookup "w"))
     else pure {}
   pure {
     step := {
       name := "quantifier"
-      formula := .base .trueE
       binders := after.map binder
       parents := #[{ name := "parent" }]
       sourceFact? := none
       inference? := none
-      clauseLiterals? := none }
+      clausePhase := false }
     target
     clauseLiterals? := some (literals (← stripBinders target after.size))
     parents := #[{

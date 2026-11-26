@@ -1,3 +1,4 @@
+import VampireHammer.Lemma
 import VampireHammer.HeterogeneousEquality
 import VampireHammer.SubtypeRelativization
 
@@ -20,6 +21,10 @@ register_option vampire.unfoldingPlan : Bool := {
   defValue := true
   descr := "Decide once per problem which definitions to unfold and unfold them in every fact \
     (see `VampireHammer.UnfoldingPlan`), instead of within each fact separately"
+}
+register_option vampire.opaqueSets : Bool := {
+  defValue := false
+  descr := "Internal (set by vampire): a `Set α` argument is first-order data, not a predicate, so its applications are not unfolded"
 }
 register_option vampire.alignNestedDefinitions : Bool := {
   defValue := true
@@ -52,7 +57,7 @@ def normalizeSyntax (expression : Expr) : MetaM Expr := do
       return .visit (body.instantiate1 value)
     if expression.isHeadBetaTarget then
       return .visit expression.headBeta
-    return .continue (← Auto.unfoldProj expression))
+    return .continue (← unfoldProj expression))
 
 /-- Resolve typeclass operation projections through their actual instances.
 This rule uses declaration metadata, not names of mathematical domains. -/
@@ -105,17 +110,6 @@ def normalizeProofArguments (type : Expr) : MetaM Expr := do
       return .done expression
     budget.set (remaining - 1)
     return .done reduced)
-
-/-- Rewrites and specialization introduce proof-carrying wrappers after the
-initial source normalization too. Restore both invariants at the final
-monomorphization boundary; the existing proof checks against the definitionally
-equal type. Genuine transports and opaque proof-dependent operations remain. -/
-def prepareForMonomorphization (lemmas : Array Auto.Lemma) : MetaM (Array Auto.Lemma) := do
-  let lemmas ← Auto.rewriteIteCondDecide lemmas
-  lemmas.mapM fun lemma => do
-    let type ← normalizeSyntax lemma.type
-    let type ← normalizeProofArguments type
-    return { lemma with type := ← normalizeSyntax type }
 
 /-- Some higher-order definitions expand into quotient lifts or other
 operations with proof arguments depending on quantified variables. Such an
@@ -177,7 +171,9 @@ def hasHigherOrderArgument (expression : Expr) : MetaM Bool := do
     let .forallE _ _ body binder ← whnf functionType | return false
     functionType := body.instantiate1 argument
     if binder == .instImplicit then continue
-    let type ← withTransparency .default <| whnf (← inferType argument)
+    let declared ← instantiateMVars (← inferType argument)
+    if vampire.opaqueSets.get (← getOptions) && declared.isAppOf `Set then continue
+    let type ← withTransparency .default <| whnf declared
     if type == mkSort .zero then return true
     unless ← isProp type do
       if type.isForall then
@@ -232,7 +228,7 @@ def unfoldForFirstOrder (type : Expr) : MetaM Expr := do
 
 /-- Normalize source syntax and expose higher-order definition applications.
 No mathematical theorem or domain-specific rewrite is built into this pass. -/
-def normalizeLemma (lemma : Auto.Lemma) : MetaM Auto.Lemma := do
+def normalizeLemma (lemma : Lemma) : MetaM Lemma := do
   let ⟨fact, parameters⟩ := lemma
   let type ← normalizeType fact.type
   let type ← normalizeProofArguments type

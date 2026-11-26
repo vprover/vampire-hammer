@@ -1,7 +1,5 @@
 import VampireHammer
 
-set_option vampire.higherOrder false
-set_option vampire.higherOrderFallback false
 set_option vampire.attributeLemmas false
 set_option vampire.lawInstances false
 set_option vampire.executable "Tests/testdata/scripts/local-vampire.sh"

@@ -1,4 +1,4 @@
-import Auto.Tactic
+import VampireHammer.Lemma
 import VampireHammer.Export.ProjectionDefinitions
 
 /-! Facts relating coerced bundled maps to the plain functions of a problem,
@@ -69,7 +69,7 @@ private def coercion? (value : Expr) : MetaM (Option Expr) := do
 private def definitionallyEqual (left right : Expr) : MetaM Bool := do
   let saved ← saveState
   let result ← tryCatchRuntimeEx
-    (withNewMCtxDepth <| Auto.Meta.withMaxHeartbeats 2000 do
+    (withNewMCtxDepth <| withMaxHeartbeats 2000 do
       (isDefEq (← inferType left) (← inferType right)) <&&> isDefEq left right)
     (fun _ => pure false)
   saved.restore
@@ -78,8 +78,8 @@ private def definitionallyEqual (left right : Expr) : MetaM Bool := do
 /-- Bridges for closed bundled maps given as hints, `(value, label, params)`.
 The coercion is equated with a function applied in `facts` when both unfold
 to the same term; otherwise with its projection-reduced form, if that differs. -/
-def hintBridges (values : Array (Expr × String × Array Name)) (facts : Array Auto.Lemma) :
-    MetaM (Array Auto.Lemma) := do
+def hintBridges (values : Array (Expr × String × Array Name)) (facts : Array Lemma) :
+    MetaM (Array Lemma) := do
   unless vampire.coercionBridges.get (← getOptions) do return #[]
   if values.isEmpty then return #[]
   let functions ← appliedFunctions (facts.map (·.type))
@@ -144,14 +144,14 @@ private partial def appliedConstants (expression : Expr) (found : NameSet := {})
   | .mdata _ inner | .proj _ _ inner => appliedConstants inner found
   | _ => found
 
-/-- lean-auto labels local hypotheses, including the negated goal, `lctxLem`. -/
-private partial def fromLocalContext : Auto.DTr → Bool
+/-- Local hypotheses, including the negated goal, are labelled `lctxLem`. -/
+private partial def fromLocalContext : DTr → Bool
   | .leaf label => label.startsWith "lctxLem"
   | .node _ premises => premises.any fromLocalContext
 
 /-- `@[simp]` bridges `⇑B = f` for the functions `f` of `facts`, when some
 fact is a generic law about coerced maps. At most four are added. -/
-def collect (facts : Array Auto.Lemma) : MetaM (Array Auto.Lemma) := do
+def collect (facts : Array Lemma) : MetaM (Array Lemma) := do
   unless vampire.coercionBridges.get (← getOptions) do return #[]
   unless facts.any (hasGenericCoercion ·.type) do return #[]
   -- Target functions are applied in the goal or a local hypothesis; class
@@ -180,7 +180,7 @@ def collect (facts : Array Auto.Lemma) : MetaM (Array Auto.Lemma) := do
     if laws.size >= 4 then break
     let saved ← saveState
     try
-      let ⟨⟨proof, type, _⟩, params⟩ ← Auto.Lemma.ofConst name (.leaf "")
+      let ⟨⟨proof, type, _⟩, params⟩ ← Lemma.ofConst name (.leaf "")
       let (proof, law) ← pointwise proof type
       trace[vampire.premises] "Added the coercion bridge {name}: {law}"
       laws := laws.push ⟨⟨proof, law, .leaf s!"{labelPrefix}{name}"⟩, params⟩

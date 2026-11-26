@@ -1,4 +1,4 @@
-import Auto.Tactic
+import VampireHammer.Lemma
 import VampireHammer.Export.SearchBudget
 
 /-! Instantiate data arguments of premises with available values.
@@ -165,12 +165,12 @@ private def complete (arguments : Array Expr) (conclusion : Expr)
   close
 
 /-- Close the instantiated premise over its open metavariables. -/
-private def abstract (proof type : Expr) (label : String) : MetaM Auto.Lemma := do
+private def abstract (proof type : Expr) (label : String) : MetaM Lemma := do
   let proof ← instantiateMVars proof
   let type ← instantiateMVars type
-  let (proof, s) := Auto.AbstractMVars.abstractExprMVars proof
-    { mctx := (← getMCtx), lctx := (← getLCtx), ngen := (← getNGen) }
-  let (type, s) := Auto.AbstractMVars.abstractExprMVars type s
+  let (proof, s) := Lean.Meta.AbstractMVars.abstractExprMVars proof
+    { mctx := (← getMCtx), lctx := (← getLCtx), ngen := (← getNGen), abstractLevels := true }
+  let (type, s) := Lean.Meta.AbstractMVars.abstractExprMVars type s
   setNGen s.ngen
   setMCtx s.mctx
   -- Open instances stay instance-implicit, so monomorphization synthesizes
@@ -214,7 +214,7 @@ private def undetermined (argument binderType conclusion : Expr) : MetaM Bool :=
 if the candidate fits. -/
 private def attempt (argument binderType : Expr) (variableType : Bool) (candidate : Expr)
     (arguments : Array Expr) (conclusion : Expr) (propositions : Array Expr) (proof : Expr)
-    (label : String) : MetaM (Option Auto.Lemma) := do
+    (label : String) : MetaM (Option Lemma) := do
   let candidateType ← inferType candidate
   if variableType && !(← isBundled candidateType) then return none
   -- For a type variable, its classes must hold for the witness.
@@ -230,8 +230,8 @@ private def attempt (argument binderType : Expr) (variableType : Bool) (candidat
   return some (← abstract instantiated conclusion label)
 
 /-- Premises instantiated at witnesses, see the module comment. -/
-def instantiate (premises : Array Auto.Lemma) (witnesses : Array Witness)
-    (propositions : Array Expr) : MetaM (Array Auto.Lemma) := do
+def instantiate (premises : Array Lemma) (witnesses : Array Witness)
+    (propositions : Array Expr) : MetaM (Array Lemma) := do
   unless vampire.dataWitnesses.get (← getOptions) do return #[]
   let budget ← SearchBudget.create (vampire.dataWitnessHeartbeats.get (← getOptions))
   let some (locals, localWitnesses) ← budget.run (do

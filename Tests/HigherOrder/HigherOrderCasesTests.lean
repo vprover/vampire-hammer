@@ -26,19 +26,18 @@ private def caseInput (target : Expr) (names : Array String) : MetaM RuleInput :
   let sourceLiterals := literals (← stripBinders source names.size)
   let some stored ← toClauseForm proof source names.size (some sourceLiterals) false #[]
     | throwError "parent clause conversion failed"
-  let binders := names.map fun name => { name, sort := .base .prop : FormulaBinder }
+  let binders := names.map fun name => { name : FormulaBinder }
   let symbols ← if names.isEmpty then
     pure (({} : Std.HashMap String Expr).insert "p" (← lookup "p"))
     else pure {}
   pure {
     step := {
       name := "case"
-      formula := .base .trueE
       binders
       parents := #[{ name := "parent" }]
       sourceFact? := none
       inference? := none
-      clauseLiterals? := none }
+      clausePhase := false }
     target
     clauseLiterals? := some (literals (← stripBinders target names.size))
     parents := #[{

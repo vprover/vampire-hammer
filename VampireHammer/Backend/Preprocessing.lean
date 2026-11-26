@@ -14,7 +14,6 @@ and supply parent proofs, cached CNF clauses, binder names, and certificates.
 namespace VampireHammer.Backend
 
 open Lean Meta Elab Tactic
-open Auto.Embedding.Lam
 open VampireHammer.ClauseMeta
 open Internal
 

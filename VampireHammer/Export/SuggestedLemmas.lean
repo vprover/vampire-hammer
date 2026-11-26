@@ -1,3 +1,4 @@
+import VampireHammer.Lemma
 import VampireHammer.Export.SiblingLemmas
 import Lean.LibrarySuggestions.Default
 
@@ -79,8 +80,8 @@ private def dependsOn (env : Environment) (downstream : Std.HashSet Nat) (target
         pending := pending ++ value.getUsedConstants
   return false
 
-private def collectCore (lemmas : Array Auto.Lemma) (target : Expr) (exclude? : Option Name)
-    (limit : Nat) : MetaM (Array Auto.Lemma) := do
+private def collectCore (lemmas : Array Lemma) (target : Expr) (exclude? : Option Name)
+    (limit : Nat) : MetaM (Array Lemma) := do
   let mut knownDomains : Std.HashSet Name := {}
   for lemma in lemmas do
     for name in (← AttributeLemmas.domainHeads lemma.type).toArray do
@@ -102,8 +103,8 @@ private def collectCore (lemmas : Array Auto.Lemma) (target : Expr) (exclude? : 
     let name := suggestion.name
     let some (.thmInfo _) := (← getEnv).find? name | continue
     let lemma? ← SiblingLemmas.attempt 2_000_000 do
-      let lemma ← Auto.Lemma.ofConst name (.leaf s!"{labelPrefix}{name}")
-      Auto.unfoldConstAndPreprocessLemma #[] lemma
+      let lemma ← Lemma.ofConst name (.leaf s!"{labelPrefix}{name}")
+      lemma.preprocess
     let some lemma := lemma? | continue
     -- Theorems of modules importing the target's module are refused, so only
     -- premises available before the target are used. A declaration of the
@@ -128,8 +129,8 @@ private def collectCore (lemmas : Array Auto.Lemma) (target : Expr) (exclude? : 
 /-- Select up to `vampire.suggestedLemmas` theorems relevant to `target` in the
 current local context. `lemmas` are the requested facts; their datatypes bound
 the datatypes a suggestion may introduce. -/
-def collect (lemmas : Array Auto.Lemma) (target : Expr) (exclude? : Option Name := none) :
-    MetaM (Array Auto.Lemma) := do
+def collect (lemmas : Array Lemma) (target : Expr) (exclude? : Option Name := none) :
+    MetaM (Array Lemma) := do
   let limit := vampire.suggestedLemmas.get (← getOptions)
   if limit == 0 then return #[]
   let coreCtx ← readThe Core.Context

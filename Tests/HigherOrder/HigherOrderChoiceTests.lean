@@ -10,19 +10,15 @@ private def lookup (name : String) : MetaM Expr := do
 private def choiceInput (target operator : Expr) (general : Bool) : MetaM RuleInput := do
   let symbols := ({} : Std.HashMap String Expr).insert "c" operator
   let symbols ← if general then pure symbols else pure (symbols.insert "P" (← lookup "P"))
-  let domain := Auto.Embedding.Lam.LamSort.base .nat
-  let names : Array FormulaBinder := if general then #[
-    { name := "P", sort := .func domain (.base .prop) }, { name := "X", sort := domain }]
-    else #[{ name := "X", sort := domain }]
+  let names : Array FormulaBinder := if general then #[{ name := "P" }, { name := "X" }]
+    else #[{ name := "X" }]
   pure {
     step := {
       name := "choice"
-      formula := .base .trueE
       binders := names
       parents := #[]
       sourceFact? := none
-      inference? := none
-      clauseLiterals? := none }
+      inference? := none }
     target
     clauseLiterals? := none
     parents := #[]

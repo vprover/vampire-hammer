@@ -10,7 +10,7 @@ private def clauseShape (type : Expr) : MetaM (Array FormulaBinder × Array Expr
   let mut binders := #[]
   while body.isForall do
     if ← isProp body.bindingDomain! then break
-    binders := binders.push ({ name := body.bindingName!.toString, sort := .atom 0 } : FormulaBinder)
+    binders := binders.push ({ name := body.bindingName!.toString } : FormulaBinder)
     body := body.bindingBody!
   let some view ← resolutionClauseView (mkConst ``True.intro) body
     | throwError "expected stored clause"
@@ -36,9 +36,9 @@ elab_rules : tactic
       if decl.userName.toString.startsWith "spl" then symbols := symbols.insert decl.userName.toString decl.toExpr
     let input : RuleInput := {
       step := {
-        name := "test", formula := .base .falseE, binders := binders,
+        name := "test", binders := binders,
         parents := parents.map (·.parent), sourceFact? := none,
-        inference? := some inference, clauseLiterals? := some #[] },
+        inference? := some inference, clausePhase := true },
       target := target, clauseLiterals? := some literals, parents := parents, sourceProof? := none,
       sourceFVars := #[], symbols := symbols }
     let some (_, proof) ← dispatch input inference | throwError "dedicated handler declined"

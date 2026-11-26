@@ -1,5 +1,6 @@
 import VampireHammer.Backend.Common
-import VampLean
+import VampireHammer.VampLean
+import VampireHammer.StrictTactic
 
 /-! Checked EUF consequences using Lean's existing congruence closure.
 Vampire conflict labels are never accepted as axioms. -/
@@ -65,7 +66,7 @@ def eufConsequence (parents : Array GroundClause) (target : Array Expr) :
   let goal ← theoremProof.mvarId!.clearAllExcept
     (Lean.collectFVars {} theoremType).fvarIds
   let proof? ← try
-    let (remaining, _) ← Lean.Elab.runTactic goal (← `(tactic| intros; grind only))
+    let (remaining, _) ← VampireHammer.runTacticStrict goal (← `(tactic| intros; grind only))
     if !remaining.isEmpty then pure none else
       pure (some (← instantiateMVars theoremProof))
   catch _ => pure none

@@ -67,6 +67,82 @@ def withNonemptyWitnesses (goal : MVarId) : MetaM (Option MVarId) := goal.withCo
     goal := next
   return some goal
 
+/-- The maximal λ-subterms of `e` without loose bound variables. -/
+private partial def closedLambdas (e : Expr) (acc : Array Expr := #[]) : Array Expr :=
+  if e.isLambda && !e.hasLooseBVars then
+    if acc.contains e then acc else acc.push e
+  else match e with
+    | .app f a => closedLambdas a (closedLambdas f acc)
+    | .lam _ d b _ | .forallE _ d b _ => closedLambdas b (closedLambdas d acc)
+    | .letE _ t v b _ => closedLambdas b (closedLambdas v (closedLambdas t acc))
+    | .mdata _ b | .proj _ _ b => closedLambdas b acc
+    | _ => acc
+
+/-- `fool_elimination` may replace a λ-term by one that is equal only up to
+the order of conjunctions and the orientation of equations
+(`λ x y. ∃ a b, f b = y ∧ f a = x ∧ p a b` by
+`λ x y. ∃ a b, (p a b ∧ f a = x) ∧ f b = y`). Normalizing each side with
+permutation lemmas is not canonical there: the two sides' binders are opened
+as different free variables. Instead, under the target's leading universal
+variables, instantiate the parents at them and replace each of their
+λ-subterms by an equal one of the target (`funext`, `propext`, `grind`, with
+shared variables). The goal with the rewritten parents, or `none`. -/
+private def alignLambdas (goal : MVarId) (parents : Array Expr) : MetaM (Option MVarId) := do
+  let mut goal := goal
+  let target ← goal.withContext do whnfR (← instantiateMVars (← goal.getType))
+  -- `p = True` or `True = p` to `p`.
+  if let some (_, a, b) := target.eq? then
+    if a.isConstOf ``True || b.isConstOf ``True then
+      let p := if b.isConstOf ``True then a else b
+      let inner ← goal.withContext do mkFreshExprSyntheticOpaqueMVar p
+      let proof ← goal.withContext do
+        let eq ← mkAppM ``eq_true #[inner]
+        if b.isConstOf ``True then pure eq else mkEqSymm eq
+      goal.assign proof
+      goal := inner.mvarId!
+  let (xs, inner) ← goal.intros
+  inner.withContext do
+    let mut goal := inner
+    let targetLambdas := closedLambdas (← instantiateMVars (← goal.getType))
+    if targetLambdas.isEmpty then return none
+    let mut changed := false
+    for parent in parents do
+      let some spec ← (try some <$> mkAppM' parent (xs.map mkFVar) catch _ => pure none)
+        | continue
+      let mut type ← instantiateMVars (← inferType spec)
+      let mut proof := spec
+      let mut rewritten := false
+      for m in closedLambdas type do
+        for l in targetLambdas do
+          if m == l then continue
+          unless ← isDefEq (← inferType m) (← inferType l) do continue
+          let some eq ← proveLambdaEq m l | continue
+          let motive ← withLocalDeclD `z (← inferType m) fun z =>
+            mkLambdaFVars #[z] (type.replace fun e => if e == m then some z else none)
+          proof ← mkEqMP (← mkCongrArg motive eq) proof
+          type := type.replace fun e => if e == m then some l else none
+          rewritten := true
+          break
+      if rewritten then
+        let (_, next) ← (← goal.assert `vampireAlignedParent type proof).intro1P
+        goal := next
+        changed := true
+    return if changed then some goal else none
+where
+  /-- `m = l` for λ-terms equal up to the order of conjunctions. -/
+  proveLambdaEq (m l : Expr) : MetaM (Option Expr) := do
+    let saved ← saveState
+    let mvar ← mkFreshExprSyntheticOpaqueMVar (← mkEq m l)
+    let tactic ← `(tactic| (funext; first | rfl | (apply propext; grind) | grind))
+    tryCatchRuntimeEx (do
+        let (remaining, _) ← VampireHammer.runTacticStrict mvar.mvarId! tactic
+        unless remaining.isEmpty do saved.restore; return none
+        return some (← instantiateMVars mvar))
+      fun error => do
+        if error.isInterrupt then throw error
+        saved.restore
+        return none
+
 /-- Prove a fallback rule over temporary ordinary-formula parents.
 
 Before CNF, parents already use their raw parser formulas. After a
@@ -81,7 +157,7 @@ def fallbackToGrind (input : RuleInput) : MetaM Expr := do
   trace[vampire.replay] "fallback to `grind` for {input.target}"
   unless input.sourceProof?.isNone do
     throwError "internal error: attempted to reconstruct the input step `{input.step.name}` with `grind`"
-  withFormulaParents input.parents 0 #[] fun _formulaParents => do
+  withFormulaParents input.parents 0 #[] fun formulaParents => do
     -- Hide the source facts (a proof-local Skolem `let` depending on one keeps
     -- it visible) and the canonical clause-form parents, which must not be
     -- visible to `grind` alongside their ordinary formula counterparts.
@@ -95,10 +171,13 @@ def fallbackToGrind (input : RuleInput) : MetaM Expr := do
     -- Vampire normalizes the orientation of equations, also under binders
     -- (`fool_elimination` turns `P (λx. x = c)` into `P (λy. c = y) = $true`),
     -- which `grind` does not see through. `eq_comm` is a permutation lemma, so
-    -- `simp` orients both sides the same way.
+    -- `simp` orients both sides the same way. It also orders conjunctions and
+    -- disjunctions, also under binders (`fool_elimination` turns
+    -- `{x | p x ∧ q x}` into `{y | q y ∧ p y}`), with the AC lemmas of `∧`/`∨`.
     let orientation := do
       VampireHammer.runTacticStrict goalExpr
-        (← `(tactic| (simp_all only [eq_comm, eq_iff_iff, iff_true, true_iff]; try grind)))
+        (← `(tactic| (simp_all only [eq_comm, eq_iff_iff, iff_true, true_iff, and_comm, and_left_comm,
+          and_assoc, or_comm, or_left_comm, or_assoc]; try grind)))
     -- If `grind` fails, retry with witnesses of the nonempty sorts, then with
     -- equations oriented uniformly.
     -- Each attempt may exhaust the step's heartbeats, which `try` does not
@@ -122,6 +201,16 @@ def fallbackToGrind (input : RuleInput) : MetaM Expr := do
           return (remaining, state))
           fun _ => do
             saved.restore
+            -- FOOL elimination: λ-terms equal up to the order of conjunctions.
+            if input.step.inference?.map (·.rule) == some "fool_elimination" then
+              let aligned ← attempt (alignLambdas goalExpr formulaParents) fun _ => do
+                saved.restore; pure none
+              if let some goal := aligned then
+                trace[vampire.replay] "retrying `grind` with the parents' λ-terms aligned"
+                if let some result ← attempt (some <$> grindOn goal) fun _ => do
+                    saved.restore; pure none then
+                  return result
+                saved.restore
             -- A failed attempt's traces are rolled back: name the step here.
             throwError "`grind` fallback failed for step `{input.step.name}` ({input.step.inference?.map (·.rule) |>.getD "?"}) proving{indentExpr input.target}\n{error.toMessageData}"
     let (remaining, _) ← if limit == 0 then grind else do

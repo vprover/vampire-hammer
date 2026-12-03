@@ -17,12 +17,14 @@ private instance [BEq ε] [BEq α] : BEq (Except ε α) where
 
 open Lean Meta Elab Tactic
 
-/-- CNF occurrence indices refer to the printed parent; swaps refer to the
+/-- CNF occurrence indices refer to the projected parent; swaps refer to the
 conclusion. Binder names are local to their respective formulas. -/
 structure CnfCertificate where
   binders : Array (String × String)
   permutation : Array Nat
   swapped : Array Nat
+  /-- The selected leaf of each conjunction, in left-to-right traversal order. -/
+  projection : Array Nat := #[]
   deriving Inhabited, Repr
 
 /-- The useful part of TPTP's generic annotation language.

@@ -41,15 +41,25 @@ private def candidate? (chained : Bool) (expression : Expr) :
   if !info.fromClass && (← isInstance definition) then return none
   return some (projection, definition)
 
-/-- The structure literal `c args` unfolds to, if any. -/
-def structureLiteral? (major : Expr) : MetaM (Option (Expr × ConstructorVal)) := do
+/-- The structure literal `c args` unfolds to, if any, through at most
+`fuel` further definitions other than instances (`OrderDual.toDual :=
+Equiv.refl _`, whose body is the literal). Chains are only followed for
+structure projections: through class instances they reach implementations
+(`One.one Real.instOne` and the private `Real.one`). -/
+partial def structureLiteral? (major : Expr) (fuel : Nat := 0) :
+    MetaM (Option (Expr × ConstructorVal)) := do
   let some body ← unfoldDefinition? major | return none
   let body ← whnfCore body
   -- Instances are often defined through other instances.
   let body ← if body.getAppFn.isConst then pure body else withReducibleAndInstances <| whnf body
   let .const constructor _ := body.getAppFn | return none
-  let some (.ctorInfo info) := (← getEnv).find? constructor | return none
-  return some (body, info)
+  match (← getEnv).find? constructor with
+  | some (.ctorInfo info) => return some (body, info)
+  | some (.defnInfo _) =>
+    if fuel == 0 || (← getProjectionFnInfo? constructor).isSome || (← isInstance constructor) then
+      return none
+    structureLiteral? body (fuel - 1)
+  | _ => return none
 
 /-- The field selected by the projection, applied to the remaining arguments. -/
 private def reduceOnce? (expression : Expr) : MetaM (Option Expr) := do
@@ -57,7 +67,7 @@ private def reduceOnce? (expression : Expr) : MetaM (Option Expr) := do
   let some info ← getProjectionFnInfo? projection | return none
   let args := expression.getAppArgs
   let some major := args[info.numParams]? | return none
-  let some (body, constructor) ← structureLiteral? major | return none
+  let some (body, constructor) ← structureLiteral? major (if info.fromClass then 0 else 3) | return none
   let some field := body.getAppArgs[constructor.numParams + info.i]? | return none
   return some (mkAppN field (args.extract (info.numParams + 1) args.size)).headBeta
 
@@ -90,7 +100,8 @@ private def definitionLaw? (projection definition : Name) : MetaM (Option Lemma)
   let levels := constant.levelParams.map Level.param
   forallTelescope constant.type fun arguments _ => do
     let major := mkAppN (.const definition levels) arguments
-    let some (body, constructor) ← structureLiteral? major | return none
+    let some (body, constructor) ← structureLiteral? major (if info.fromClass then 0 else 3)
+      | return none
     let some field := body.getAppArgs[constructor.numParams + info.i]? | return none
     -- The structure is the first argument after the parameters; for a class
     -- projection it is instance-implicit, so it is passed positionally.

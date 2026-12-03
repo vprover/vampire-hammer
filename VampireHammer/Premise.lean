@@ -35,6 +35,7 @@ inductive Origin where
   | hypothesis (name : Name)
   /-- An explicit hint, with its source text. -/
   | hint (text : String)
+  | specialized (label : String) (discovered : Bool)
   /-- Equation `index` of a definition requested with `defeq`. -/
   | equation (decl : Name) (index : Nat)
   deriving Inhabited, BEq
@@ -171,6 +172,18 @@ private def inhabitantOf? (proof type : Expr) : MetaM (Option (Expr × Expr)) :=
     let some (α, value) := witness? | return none
     return some (← mkLambdaFVars xs value, ← mkForallFVars xs α)
 
+/-- Universe parameters for a premise, renamed so that they cannot clash
+with the declaration's own: a theorem stated over `u_1` would otherwise share
+it with a goal over `Type*`, and monomorphization would treat it as fixed. -/
+def freshLevelNames (params : List Name) : Array Name :=
+  params.toArray.mapIdx fun i _ => Name.mkNum `_vampire_u i
+
+/-- A constant's proof and statement over `freshLevelNames`. -/
+def constantPremise (info : ConstantInfo) : Expr × Expr × Array Name :=
+  let fresh := freshLevelNames info.levelParams
+  let levels := fresh.toList.map Level.param
+  (.const info.name levels, info.type.instantiateLevelParams info.levelParams levels, fresh)
+
 /-- Elaborate a hint to a closed term with its type and abstracted universe
 parameters. A global theorem is taken as its polymorphic constant. -/
 def elabHint (term : Term) : TacticM (Expr × Expr × Array Name) := do
@@ -178,15 +191,14 @@ def elabHint (term : Term) : TacticM (Expr × Expr × Array Name) := do
     if let some name ← (try some <$> realizeGlobalConstNoOverloadWithInfo term catch _ => pure none) then
       let info ← getConstInfo name
       if ← isProp info.type then
-        let params := info.levelParams
-        return (.const name (params.map .param), info.type, params.toArray)
+        return constantPremise info
   Term.withoutModifyingElabMetaStateWithInfo <| withRef term <| Term.withoutErrToSorry do
     let e ← Term.elabTerm term none
     Term.synthesizeSyntheticMVars (postpone := .no) (ignoreStuckTC := true)
     let result ← abstractMVars (← instantiateMVars e)
     -- Rename the abstracted universe parameters so that they cannot clash
     -- with the declaration's own.
-    let fresh := result.paramNames.mapIdx fun i _ => Name.mkNum `_vampire_u i
+    let fresh := freshLevelNames result.paramNames.toList
     let expr := result.expr.instantiateLevelParams result.paramNames.toList (fresh.toList.map .param)
     return (expr, ← inferType expr, fresh)
 
@@ -255,12 +267,9 @@ def collect (request : Request) (negatedGoal : FVarId) : TacticM Collection := d
         | some equation => pure #[equation]
         | none => throwError "vampire: {name} has no definitional equations"
     for (equation, index) in equations.zipIdx do
-      let info ← getConstInfo equation
+      let (proof, type, levelParams) := constantPremise (← getConstInfo equation)
       let premise : Premise :=
-        { proof := .const equation (info.levelParams.map .param)
-          statement := ← prepare info.type
-          levelParams := info.levelParams.toArray
-          origin := .equation name index }
+        { proof, statement := ← prepare type, levelParams, origin := .equation name index }
       collection := { collection with premises := collection.premises.push premise }
   return collection
 

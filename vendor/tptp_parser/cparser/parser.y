@@ -18,6 +18,15 @@
 #define YYMAXDEPTH 1000000
 
 /* Lean's C conversion accepts a minus sign but not TPTP's optional plus. */
+/* An application formula as a parenthesized unit formula. */
+static lean_object *thf_apply_unit(lean_object *apply) {
+  return Tptp_mk_ThfUnitFormula_thfUnitaryFormula(
+    Tptp_mk_ThfUnitaryFormula_thfLogicFormula(
+      Tptp_mk_ThfLogicFormula_thfBinaryFormula(
+        Tptp_mk_ThfBinaryFormula_thfBinaryAssoc(
+          Tptp_mk_ThfBinaryAssoc_thfApplyFormula(apply)))));
+}
+
 static lean_object *parse_integer(const char *text) {
   return lean_cstr_to_int(text + (text[0] == '+'));
 }
@@ -533,6 +542,11 @@ thf_binary_formula:
 
 thf_binary_nonassoc:
   thf_unit_formula nonassoc_connective thf_unit_formula { $$ = Tptp_mk_ThfBinaryNonassoc_mk($1, $2, $3); }
+  /* Vampire omits the parentheses of an application operand, as in
+   * p @ X => q. Build the same tree as (p @ X) => q. */
+  | thf_apply_formula nonassoc_connective thf_unit_formula { $$ = Tptp_mk_ThfBinaryNonassoc_mk(thf_apply_unit($1), $2, $3); }
+  | thf_unit_formula nonassoc_connective thf_apply_formula { $$ = Tptp_mk_ThfBinaryNonassoc_mk($1, $2, thf_apply_unit($3)); }
+  | thf_apply_formula nonassoc_connective thf_apply_formula { $$ = Tptp_mk_ThfBinaryNonassoc_mk(thf_apply_unit($1), $2, thf_apply_unit($3)); }
   ;
 
 thf_binary_assoc:
@@ -598,6 +612,10 @@ thf_unitary_formula:
 
 thf_quantified_formula:
   thf_quantification thf_unit_formula { $$ = Tptp_mk_ThfQuantifiedFormula_mk($1, $2); }
+  /* Vampire omits the parentheses of an application body, as in
+   * ! [X : $tType] : p @ X, which is ! [X : $tType] : (p @ X): an
+   * application binds tighter than a quantifier, a binary connective not. */
+  | thf_quantification thf_apply_formula { $$ = Tptp_mk_ThfQuantifiedFormula_mk($1, thf_apply_unit($2)); }
   ;
 
 thf_quantification:

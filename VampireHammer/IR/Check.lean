@@ -26,6 +26,15 @@ def checkTy (sig : Signature) (tyParams : Nat) : Ty → Except String Unit
     checkTy sig tyParams d
     checkTy sig tyParams c
 
+/-- A type for diagnostics, with type constructors by their name hints. -/
+partial def showTy (sig : Signature) : Ty → String
+  | .var i => s!"?{i}"
+  | .prop => "Prop"
+  | .con c args =>
+    let name := (sig.tycons[c]?.map (·.name)).getD s!"#{c}"
+    if args.isEmpty then name else s!"({name} {" ".intercalate (args.map sig.showTy)})"
+  | .arrow d c => s!"({sig.showTy d} → {sig.showTy c})"
+
 /-- Infer the type of a term. `bound` lists the types of the bound variables,
 innermost first. -/
 def inferTm (sig : Signature) (tyParams : Nat) (bound : List Ty) : Tm → Except String Ty
@@ -49,9 +58,14 @@ def inferTm (sig : Signature) (tyParams : Nat) (bound : List Ty) : Tm → Except
     match fTy with
     | .arrow d c =>
       unless d == aTy do
-        throw s!"argument type mismatch: expected {repr d}, got {repr aTy}"
+        let rec head : Tm → String
+          | .app g _ => head g
+          | .const c _ => (sig.consts[c]?.map (·.name)).getD s!"#{c}"
+          | .bvar i => s!"bound variable {i}"
+          | _ => "a term"
+        throw s!"argument type mismatch: expected {sig.showTy d}, got {sig.showTy aTy} (applying {head f})"
       pure c
-    | _ => throw s!"application of a non-function of type {repr fTy}"
+    | _ => throw s!"application of a non-function of type {sig.showTy fTy}"
   | .lam ty body => do
     checkTy sig tyParams ty
     pure (.arrow ty (← inferTm sig tyParams (ty :: bound) body))

@@ -79,6 +79,48 @@ partial def localDomainWitness (type : Expr) (candidates : Array Expr)
     saved.restore
   return none
 
+/-- Witness functions that a proof `proof` provides through unfolding: for
+`proof : ∀ x̄, P x̄` with `P x̄` unfolding to `Nonempty τ` or `∃ y : τ, _`, the
+function `fun x̄ => choice (proof x̄) : ∀ x̄, τ`; conjunctions and fields of
+proposition-valued structures are followed (`h : G.Connected` gives
+`fun u v => Classical.choice (h.preconnected u v) : ∀ u v, G.Walk u v`, as
+`G.Reachable u v` is `Nonempty (G.Walk u v)`). At most `limit` results. -/
+partial def unfoldedWitnesses (proof : Expr) (depth : Nat := 2) (limit : Nat := 16) :
+    MetaM (Array Expr) := do
+  let found ← IO.mkRef (#[] : Array Expr)
+  let rec go (proof : Expr) (depth : Nat) : MetaM Unit := do
+    if (← found.get).size ≥ limit then return
+    let type ← instantiateMVars (← inferType proof)
+    forallTelescopeReducing type fun xs body => do
+      if xs.size > 4 then return
+      let body ← whnfD body
+      let applied ← mkExpectedTypeHint (mkAppN proof xs) body
+      match body.getAppFn, body.getAppArgs with
+      | .const ``Nonempty [u], #[α] =>
+        found.modify (·.push (← mkLambdaFVars xs (mkApp2 (.const ``Classical.choice [u]) α applied)))
+      | .const ``Exists _, _ =>
+        found.modify (·.push (← mkLambdaFVars xs (← mkAppM ``Classical.choose #[applied])))
+      | .const ``And _, _ =>
+        if depth > 0 then
+          for part in [``And.left, ``And.right] do
+            go (← mkLambdaFVars xs (← mkAppM part #[applied])) (depth - 1)
+      | .const name _, _ =>
+        if depth == 0 then return
+        let env ← getEnv
+        unless (getStructureInfo? env name).isSome do return
+        for field in getStructureFieldsFlattened env name false do
+          let saved ← saveState
+          try
+            let value ← mkProjection applied field
+            if ← isProp (← inferType value) then
+              go (← mkLambdaFVars xs value) (depth - 1)
+          catch error =>
+            saved.restore
+            if error.isInterrupt || error.isRuntime then throw error
+      | _, _ => pure ()
+  try go proof depth catch error => if error.isInterrupt || error.isRuntime then throw error
+  found.get
+
 /-- Values that local declarations make available, as candidates for domain
 witnesses: the locals themselves, `Classical.choose` of local existentials,
 the values of local `Nonempty`/`Inhabited` instances, and the data fields of
@@ -98,6 +140,11 @@ def localWitnessCandidates : MetaM (Array Expr) := do
       if type.isAppOf ``Exists then
         let witness ← mkAppM ``Classical.choose #[mkFVar decl.fvarId]
         localWitnesses := localWitnesses.push witness
+      -- Propositions that give witnesses only after unfolding, under
+      -- binders or inside structures (`G.Connected`).
+      if ← isProp decl.type then
+        if !type.isAppOf ``Exists && !type.isAppOf ``Nonempty then
+          localWitnesses := localWitnesses ++ (← unfoldedWitnesses (mkFVar decl.fvarId))
       match type.getAppFn, type.getAppArgs with
       | .const ``Nonempty [u], #[α] =>
         localWitnesses := localWitnesses.push

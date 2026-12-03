@@ -126,14 +126,60 @@ def normalizeFacts (facts : Array Lemma) : MetaM (Array Lemma) := do
       copies := copies.push copy
   return copies
 
+/-- The coercion of a bundled type: `@SetLike.coe A B i` for a set-like
+`A`, `@DFunLike.coe F α (fun _ => β) i` for maps with a constant codomain;
+`none` for other types or without Mathlib. -/
+private def bundledCoercion? (type : Expr) : MetaM (Option Expr) := do
+  let env ← getEnv
+  let type ← whnfR type
+  unless type.getAppFn.isConst do return none
+  try withNewMCtxDepth do
+    let level ← getLevel type
+    if env.contains `SetLike.coe then
+      let u ← decLevel level
+      let v ← mkFreshLevelMVar
+      let element ← mkFreshExprMVar (mkSort (.succ v))
+      if let some inst ← synthInstance? (mkApp2 (mkConst `SetLike [u, v]) type element) then
+        let coercion ← instantiateMVars (mkApp3 (mkConst `SetLike.coe [u, ← instantiateLevelMVars v])
+          type element inst)
+        unless coercion.hasMVar do return some coercion
+    if env.contains `DFunLike.coe then
+      let (v, w) := (← mkFreshLevelMVar, ← mkFreshLevelMVar)
+      let domain ← mkFreshExprMVar (mkSort v)
+      let codomain ← mkFreshExprMVar (← mkArrow domain (mkSort w))
+      let cls := mkApp3 (mkConst `DFunLike [level, v, w]) type domain codomain
+      if let some inst ← synthInstance? cls then
+        let codomain ← instantiateMVars codomain
+        let .lam _ _ body _ := codomain | return none
+        if body.hasLooseBVars then return none
+        let coercion ← instantiateMVars (mkApp4 (mkConst `DFunLike.coe
+          [level, ← instantiateLevelMVars v, ← instantiateLevelMVars w]) type
+          (← instantiateMVars domain) codomain inst)
+        unless coercion.hasMVar do return some coercion
+    return none
+  catch _ => return none
+
 /-- Closed coercions applied in the facts, as the partial applications
 `@DFunLike.coe F α (fun _ => β) i` (with a constant codomain) and
 `@SetLike.coe A B i`. -/
 private def coercions (facts : Array Lemma) : MetaM (Array Expr) := do
   let original ← getLCtx
   let found ← IO.mkRef (#[] : Array Expr)
+  let add (coercion : Expr) : MetaM Unit :=
+    found.modify fun found =>
+      if found.contains coercion || found.size >= maxCoercions then found else found.push coercion
+  -- Types already looked at for an equation between bundled values.
+  let equated ← IO.mkRef (#[] : Array Expr)
   for fact in facts do
     let _ ← Meta.transform fact.type (pre := fun e => do
+      -- An equation between bundled values that need not be coerced
+      -- anywhere (`mker f = prod ⊥ ⊤`): its coercion, for extensionality.
+      if e.isAppOfArity ``Eq 3 then
+        let type := e.getAppArgs[0]!
+        if !type.hasLooseBVars && !type.hasMVar &&
+            !type.hasAnyFVar (fun id => !original.contains id) && !(← equated.get).contains type then
+          equated.modify (·.push type)
+          if let some coercion ← bundledCoercion? type then add coercion
       let arity := if e.isAppOf `DFunLike.coe then 4 else if e.isAppOf `SetLike.coe then 3 else 0
       if arity == 0 || e.getAppNumArgs < arity then return .continue e
       let coercion := mkAppN e.getAppFn (e.getAppArgs.extract 0 arity)
@@ -142,8 +188,7 @@ private def coercions (facts : Array Lemma) : MetaM (Array Expr) := do
       if arity == 4 then
         let .lam _ _ codomain _ := e.getAppArgs[2]! | return .continue e
         if codomain.hasLooseBVars then return .continue e
-      found.modify fun found =>
-        if found.contains coercion || found.size >= maxCoercions then found else found.push coercion
+      add coercion
       return .continue e)
   found.get
 

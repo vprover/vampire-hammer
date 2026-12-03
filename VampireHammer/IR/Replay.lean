@@ -114,6 +114,17 @@ private def SortLocal.apply (entry : SortLocal) (args : Array Expr) : Expr :=
   let applied := mkAppN entry.local_ args
   if entry.nonempty then mkApp (mkConst ``NonemptyType.type [entry.level]) applied else applied
 
+/-- Evidence that the local context makes a type nonempty, used for sorts
+without an instance: local values, existential hypotheses, local
+`Nonempty`/`Inhabited` instances and fields of local structures, also through
+local functions (`Export.Internal.localWitnessCandidates`). -/
+structure Inhabitants where
+  /-- Inhabitants supplied by hints. -/
+  hints : Array Expr := #[]
+  /-- Candidate values from the local context. -/
+  candidates : Array Expr := #[]
+  budget : IO.Ref Nat
+
 /-- Fixed inputs of one replay. -/
 private structure Context where
   proof : DecodedProof
@@ -130,6 +141,10 @@ private structure Context where
   /-- The first `consistent_polarity_flipping` step and the predicates it
   flips, keyed like `consts` (see `polarityFlips`). -/
   flips : Option (String × Array (Nat × List Ty)) := none
+  /-- Inhabitants stated over the rendered sorts (the problem's constants and
+  the sorts' elements), for type arguments in polymorphic dialects: with a
+  possibly empty `α`, `t0__ → t1__` is inhabited only by a constant such as `f`. -/
+  evidence? : Option Inhabitants := none
 
 private structure State where
   index : Nat := 0
@@ -158,16 +173,22 @@ private def universeOf? (τ : Expr) : MetaM (Option Level) := do
   let .sort level ← whnfD (← inferType τ) | return none
   return level.dec
 
-/-- Evidence that the local context makes a type nonempty, used for sorts
-without an instance: local values, existential hypotheses, local
-`Nonempty`/`Inhabited` instances and fields of local structures, also through
-local functions (`Export.Internal.localWitnessCandidates`). -/
-structure Inhabitants where
-  /-- Inhabitants supplied by hints. -/
-  hints : Array Expr := #[]
-  /-- Candidate values from the local context. -/
-  candidates : Array Expr := #[]
-  budget : IO.Ref Nat
+/-- A subtype such as a subgroup carrier can be printed in its reduced form,
+which hides the coercion used to index its `One` instance. Try that spelling
+from the local values occurring in the type. -/
+private def identityWitness? (type : Expr) (u : Level) : MetaM (Option Expr) := do
+  let one (α : Expr) : MetaM (Option Expr) := do
+    let .some inst ← trySynthInstance (mkApp (mkConst ``One [u]) α) | return none
+    return some (mkApp2 (mkConst ``One.one [u]) α inst)
+  if let some value ← one type then return some value
+  unless (← whnfD type).isAppOfArity ``Subtype 2 do return none
+  for id in (collectFVars {} type).fvarIds do
+    let saved ← saveState
+    if let some carrier ← coerceToSort? (.fvar id) then
+      if ← isDefEq carrier type then
+        if let some value ← one carrier then return some value
+    saved.restore
+  return none
 
 /-- A `Nonempty τ` instance: by instance synthesis, from a hint, or from a
 value the local context provides (possibly through local functions). -/
@@ -176,6 +197,15 @@ private def inhabitant? (type : Expr) (evidence? : Option Inhabitants := none) :
   let .sort level ← whnfD (← inferType type) | return none
   let nonempty := mkApp (mkConst ``Nonempty [level]) type
   if let some inst ← synthInstance? nonempty then return some inst
+  -- A class such as `Invertible 1` is inhabited by its instance
+  -- (`invertibleOne`), which no `Nonempty` instance reaches.
+  if (← isClass? type).isSome then
+    if let .some inst ← trySynthInstance type then
+      return some (mkApp2 (mkConst ``Nonempty.intro [level]) type inst)
+  if let some u := level.dec then
+    if let some value ← identityWitness? type u then
+      trace[vampire.routes] "Lean synthesized an identity witness for {type}"
+      return some (mkApp2 (mkConst ``Nonempty.intro [level]) type value)
   let some evidence := evidence? | return none
   -- Each type gets the whole search budget: a type without evidence must not
   -- exhaust it for the next one.
@@ -238,11 +268,36 @@ private def localIte (α c a b : Expr) : MetaM Expr := do
 /-- Rewrite every conditional `@ite α c inst a b` in `e` to `ite' c a b`:
 the normalized term and, if anything changed, a proof `e = normalized`. -/
 private def iteToLocal (e : Expr) : MetaM (Expr × Option Expr) := do
-  unless (e.find? (·.isConstOf ``ite)).isSome do return (e, none)
-  let thms ← ({} : SimpTheorems).addConst ``ite_eq_ite'
-  let ctx ← Simp.mkContext (simpTheorems := #[thms]) (congrTheorems := ← getSimpCongrTheorems)
-  let (result, _) ← simp e ctx
-  return (result.expr, result.proof?)
+  -- Abstract the constant `ite.{u}` and rewrite with `Bool.ite_simp` by
+  -- `congrArg`, at each universe in turn. No unification is involved, so a
+  -- conditional whose type and branches agree only up to unfolding
+  -- (`@ite ℕ c h x (1 : Multiplicative ℕ)`) is rewritten too.
+  let mut current := e
+  let mut proof? : Option Expr := none
+  for u in iteLevels e #[] do
+    let ite := mkConst ``ite [u]
+    let iteType ← inferType ite
+    let motive ← withLocalDeclD `ite iteType fun f =>
+      mkLambdaFVars #[f] (current.replace fun x => if x == ite then some f else none)
+    -- `current = motive (fun α p _ => ite' p)`, beta-reduced.
+    let step ← mkCongrArg motive (mkConst ``VampireHammer.Bool.ite_simp [u])
+    let rewritten ← Core.betaReduce ((← inferType step).appArg!)
+    let step ← mkExpectedTypeHint step (← mkEq current rewritten)
+    proof? ← match proof? with
+      | some p => some <$> mkEqTrans p step
+      | none => pure (some step)
+    current := rewritten
+  pure (current, proof?)
+where
+  /-- The universe levels of the `ite` constants in `e`. -/
+  iteLevels (e : Expr) (acc : Array Level) : Array Level :=
+    match e with
+    | .const ``ite [u] => if acc.contains u then acc else acc.push u
+    | .app f a => iteLevels a (iteLevels f acc)
+    | .lam _ d b _ | .forallE _ d b _ => iteLevels b (iteLevels d acc)
+    | .letE _ t v b _ => iteLevels b (iteLevels v (iteLevels t acc))
+    | .mdata _ b | .proj _ _ b => iteLevels b acc
+    | _ => acc
 
 private def Context.resolver (ctx : Context) (proofLocals : Std.HashMap Nat Expr)
     (flipped : Std.HashMap (Nat × List Ty) Expr := {}) : Resolver where
@@ -251,14 +306,15 @@ private def Context.resolver (ctx : Context) (proofLocals : Std.HashMap Nat Expr
   tycon c args argExprs := do
     let key := if ctx.polymorphic then (c, []) else (c, args)
     let some entry := ctx.tycons[key]? | throwError "IR replay: sort {c} was not rendered"
-    if ctx.polymorphic then return entry.apply (← argExprs.mapM toNonempty)
+    if ctx.polymorphic then return entry.apply (← argExprs.mapM (toNonempty · ctx.evidence?))
     return entry.apply #[]
   const c tys tyExprs := do
-    if let some local_ := proofLocals[c]? then return mkAppN local_ (← tyExprs.mapM toNonempty)
+    if let some local_ := proofLocals[c]? then
+      return mkAppN local_ (← tyExprs.mapM (toNonempty · ctx.evidence?))
     let key := if ctx.polymorphic then (c, []) else (c, tys)
     let some local_ := flipped[key]? <|> ctx.consts[key]?
       | throwError "IR replay: constant {ctx.proof.sig.consts[c]?.map (·.name) |>.getD "?"} has no local"
-    if ctx.polymorphic then return mkAppN local_ (← tyExprs.mapM toNonempty)
+    if ctx.polymorphic then return mkAppN local_ (← tyExprs.mapM (toNonempty · ctx.evidence?))
     return local_
 
 /-- Run `k` with local nonempty types `names[i] : NonemptyType`. -/
@@ -280,6 +336,21 @@ private def renameLeading : Expr → List String → Expr
   | .forallE _ d b bi, name :: rest => .forallE (Name.mkSimple name) d (renameLeading b rest) bi
   | e, _ => e
 
+/-- Preserve the names that OldCNF uses below conjunctions and disjunctions. -/
+private partial def renameCnfBinders (formula : Expr) (names : List String) :
+    Expr × List String :=
+  match formula, names with
+  | .forallE _ domain body binderInfo, name :: rest =>
+    let (body, rest) := renameCnfBinders body rest
+    (.forallE (Name.mkSimple name) domain body binderInfo, rest)
+  | .app (.app (.const op _) left) right, _ =>
+    if op == ``And || op == ``Or then
+      let (left, rest) := renameCnfBinders left names
+      let (right, rest) := renameCnfBinders right rest
+      (mkApp2 formula.getAppFn left right, rest)
+    else (formula, names)
+  | _, _ => (formula, names)
+
 /-- Strip `n` leading universal quantifiers off an IR formula. -/
 private def stripAll : Nat → Tm → Option Tm
   | 0, t => some t
@@ -293,16 +364,31 @@ private partial def literals (t : Tm) : Array Tm :=
   | (.builtin .false _, #[]) => #[]
   | _ => #[t]
 
+/-- The Lean proposition of a split component that quantifies over types
+(`Proof.Step.avatarComponent?`): `∀ ᾱ : NonemptyType, component`. -/
+private def avatarComponentProp (r : Resolver) (step : Proof.Step) (component : Tm) : MetaM Expr :=
+  withNamedTypes step.componentTyParams fun params => do
+    let body ← Interpret.interpTm r (params.map typeOf) #[] component
+    let names := step.componentTyParams.toList ++ step.componentBinders.toList.map (·.1)
+    return renameLeading (← mkForallFVars params body) names
+
 /-- The Lean statement of a step, and its clause literals in the clause phase.
 Literals have loose bound variables for all leading binders, type parameters
 included, like the target. -/
 private def translateStep (r : Resolver) (step : Proof.Step) :
-    MetaM (Expr × Option (Array Expr)) :=
+    MetaM (Expr × Option (Array Expr)) := do
+  -- `spl ↔ ∀ ᾱ, component`: a singleton clause without binders.
+  if let some component := step.avatarComponent? then
+    let atom ← Interpret.interpTm r #[] #[] step.formula
+    let target := mkIff atom (← avatarComponentProp r step component)
+    return (target, if step.clausePhase then some #[target] else none)
   withNamedTypes step.tyParams fun params => do
     let αs := params.map typeOf
     let body ← Interpret.interpTm r αs #[] step.formula
-    let target := renameLeading (← mkForallFVars params body)
-      (step.tyParams.toList ++ step.binders.toList.map (·.1))
+    let target ← mkForallFVars params body
+    let names := step.tyParams.toList ++ step.binders.toList.map (·.1)
+    let target := if step.nestedCnfBinders.isEmpty then renameLeading target names
+      else (renameCnfBinders target (names ++ step.nestedCnfBinders.toList)).1
     if !step.clausePhase then return (target, none)
     let some inner := stripAll step.binders.size step.formula
       | throwError "IR replay: clause {step.name} lost its binders"
@@ -321,7 +407,8 @@ private def backendStep (step : Proof.Step) (factName? : Option String) : Backen
   { name := step.name
     binders := (step.tyParams ++ step.binders.map (·.1)).map fun name => { name }
     existentialVariables := step.existentials
-    componentBinders := step.componentBinders.map fun (name, _) => { name }
+    componentBinders := (step.componentTyParams ++ step.componentBinders.map (·.1)).map fun name =>
+      { name }
     parents := step.parents.map fun name => { name }
     sourceFact? := factName?
     inference? := step.inference?
@@ -420,14 +507,53 @@ private def declaredType (ctx : Context) (proofLocals : Std.HashMap Nat Expr) (d
   withTypeParams decl.tyParams fun params => do
     mkForallFVars params (← Interpret.interpTy (ctx.resolver proofLocals) (params.map typeOf) decl.type)
 
+/-- The binder levels (outermost `0`) of the arguments of the first
+application of constant `c` to bound variables in `t`, under `depth` binders. -/
+private partial def skolemArgLevels? (c : Nat) (t : Tm) (depth : Nat := 0) : Option (Array Nat) :=
+  let (head, args) := t.getAppFnArgs
+  let direct : Option (Array Nat) := match head with
+    | .const c' _ =>
+      if c' != c then none else
+      args.mapM fun
+        | .bvar i => if i < depth then some (depth - 1 - i) else none
+        | _ => none
+    | _ => none
+  match direct with
+  | some levels => some levels
+  | none =>
+    let inHead := match head with
+      | .lam _ body => skolemArgLevels? c body (depth + 1)
+      | _ => none
+    inHead <|> args.findSome? (skolemArgLevels? c · depth)
+
+/-- The witness `value : ∀ x₀ … xₙ₋₁, τ` over the enclosing universals in
+prenex (outermost-first) order, re-abstracted in the order in which the step's
+formula applies the Skolem symbol. Vampire's higher-order output can apply
+`sK1 @ X1 @ X0` while its certificate reads `sK1(X0,X1)`. -/
+private def permuteSkolemArgs (value : Expr) (levels : Array Nat) : MetaM Expr := do
+  let sorted := levels.qsort (· < ·)
+  unless sorted.toList.eraseDups.length == levels.size && sorted != levels do return value
+  -- Formula argument `j` is the prenex argument at rank `rank j`.
+  let rank (j : Nat) : Nat := sorted.idxOf levels[j]!
+  forallBoundedTelescope (← inferType value) levels.size fun xs _ => do
+    unless xs.size == levels.size do return value
+    -- New binder `j` stands for prenex argument `rank j`.
+    let order := (Array.range levels.size).map rank
+    let ys ← order.mapIdxM fun _ r => pure xs[r]!
+    mkLambdaFVars ys (mkAppN value xs)
+
 /-- Bind the Skolem functions of one `skolemize` step, in witness order. -/
 private partial def withSkolemLets (ctx : Context) (bindings : Array SkolemBinding) (i : Nat)
-    (prenexed : Expr) (state : State) (k : State → MetaM Expr) : MetaM Expr := do
+    (prenexed : Expr) (state : State) (k : State → MetaM Expr) (formula? : Option Tm := none) :
+    MetaM Expr := do
   let some binding := bindings[i]? | k state
   let some symbol := ctx.proof.symbols.find? (·.name == binding.symbol)
     | throwError "IR replay: Skolem {binding.symbol} is not declared in the proof"
   let some (value, residual) ← BackendSkolemization.chooseWitness prenexed
     | throwError "IR replay: no existential witness left for Skolem {binding.symbol}"
+  let value ← match formula? >>= skolemArgLevels? symbol.const with
+    | some levels => permuteSkolemArgs value levels
+    | none => pure value
   -- The witness fixes the Skolem function's type: its arguments are the
   -- enclosing universal variables and its codomain the existential's type.
   let type ← instantiateMVars (← inferType value)
@@ -439,7 +565,7 @@ private partial def withSkolemLets (ctx : Context) (bindings : Array SkolemBindi
     withSkolemLets ctx bindings (i + 1) residual
       { state with proofLocals := state.proofLocals.insert symbol.const x
                    symbols := state.symbols.insert binding.symbol x
-                   folded := state.folded.insert x.fvarId! } k
+                   folded := state.folded.insert x.fvarId! } k formula?
 
 /-! ### Named formulas -/
 
@@ -525,15 +651,18 @@ private def definitionShape? (c : Nat) (body : Tm) : Option (Tm × Tm) := do
     if isApplicationOf c l then return (l, r)
     if isApplicationOf c r then return (r, l)
     none
+  -- A literal `sP(x̄)`, or in higher-order output `sP(x̄) = $true`.
+  let atom? (l : Tm) : Option Tm :=
+    if isApplicationOf c l then some l else trueEquation? c l
   let lits := literals body
-  let i ← lits.findIdx? fun l => isApplicationOf c l || (negated? l).any (isApplicationOf c)
+  let i ← lits.findIdx? fun l => (atom? l).isSome || ((negated? l).bind atom?).isSome
   let others := lits.eraseIdx! i
   let rest := if h : others.size > 0 then
       (others.pop.foldr (fun l acc => Tm.mkAppN (.builtin .or []) #[l, acc]) others.back)
     else .builtin .false []
-  match negated? lits[i]! with
+  match (negated? lits[i]!).bind atom? with
   | some inner => return (inner, rest)
-  | none => return (lits[i]!, mkNotTm rest)
+  | none => return ((atom? lits[i]!).get!, mkNotTm rest)
 
 /-- The Lean value that a definition step gives its symbol `c`: the named
 formula abstracted over the symbol's type and term arguments. The arguments
@@ -640,7 +769,10 @@ private def withAvatarLet (ctx : Context) (state : State) (step : Proof.Step)
     | throwError "IR replay: AVATAR atom {symbolName} is not declared in the proof"
   unless step.tyParams.isEmpty && step.binders.isEmpty do
     throwError "IR replay: AVATAR definition {step.name} has binders"
-  let value ← definitionValue ctx state step symbol.const symbolName
+  let value ← match step.avatarComponent? with
+    | some component =>
+      avatarComponentProp (ctx.resolver state.proofLocals state.flipped) step component
+    | none => definitionValue ctx state step symbol.const symbolName
   unless ← isProp value do
     throwError "IR replay: AVATAR component of {symbolName} is not a proposition"
   trace[vampire.replay] "IR AVATAR let {symbolName} := {value}"
@@ -686,8 +818,18 @@ private def withDifferenceWitnessLet (ctx : Context) (state : State) (step : Pro
     let .forallE _ domain range _ ← whnf (← inferType left)
       | throwError "IR replay: difference witness requires function operands"
     if range.hasLooseBVars then throwError "IR replay: dependent extensionality is unsupported"
-    let value ← mkAppOptM ``Backend.differenceWitness
-      #[domain, range, ← nonemptyInstance domain, left, right]
+    -- Without other evidence, a parent that is the disequality itself shows
+    -- the domain nonempty (`Backend.nonempty_of_ne_functions`).
+    let inst ← try nonemptyInstance domain catch error => do
+      unless literals.size == 1 && scope.isEmpty do throw error
+      let some proof ← (do
+          let disequality ← mkAppM ``Ne #[left, right]
+          if ← isDefEq (← inferType parent.proof) disequality then
+            return some (← mkExpectedTypeHint parent.proof disequality)
+          else return none)
+        | throw error
+      mkAppM ``Backend.nonempty_of_ne_functions #[proof]
+    let value ← mkAppOptM ``Backend.differenceWitness #[domain, range, inst, left, right]
     let type ← inferType value
     for (argument, index) in args.zipIdx do
       if !dependencies.contains index &&
@@ -905,7 +1047,7 @@ private def introduceSymbols? (ctx : Context) (state : State) (step : Proof.Step
     | throwError "IR replay: Skolemization {step.name} could not prenex its parent{indentExpr parent.target}\nover {parent.step.existentialVariables}"
   let some bindings := orderedBindings? prenexed.variables info
     | throwError "IR replay: Skolemization {step.name} does not match the witness order {prenexed.variables}"
-  return some (← withSkolemLets ctx bindings 0 prenexed.proof state resume)
+  return some (← withSkolemLets ctx bindings 0 prenexed.proof state resume step.formula)
 
 private partial def replayFrom (ctx : Context) (state : State) : MetaM Expr := do
   let mut state := state
@@ -1092,9 +1234,13 @@ def missingSorts (problem : Problem) (output : Output) (inhabitants : Array Expr
     let some decl := problem.sig.tycons[c]? | continue
     if output.dialect.polymorphic && decl.arity > 0 then continue
     let real ← Interpret.interpTy problem.sig.resolver #[] (.con c args)
-    if (← universeOf? real).isNone then continue
+    -- Only propositions are skipped: `ι : Sort u` has no `universeOf?` but
+    -- can be empty (`iInf` over `ι`).
+    let .sort level ← whnfD (← inferType real) | continue
+    if (← isLevelDefEq level .zero) then continue
     if real.hasLooseBVars || real.hasMVar then continue
     if (← inhabitant? real evidence).isNone && !(← missing.anyM (isDefEq · real)) then
+      trace[vampire.routes] "No Lean witness found for {real}. This domain may be empty."
       missing := missing.push real
   return missing
 
@@ -1159,7 +1305,7 @@ def replay (problem : Problem) (output : Output) (proof : DecodedProof)
       tycon := fun c args argExprs => do
         let key := if polymorphic then (c, []) else (c, args)
         let some entry := tycons[key]? | throwError "IR replay: sort {c} was not rendered"
-        if polymorphic then return entry.apply (← argExprs.mapM toNonempty)
+        if polymorphic then return entry.apply (← argExprs.mapM (toNonempty · evidence))
         return entry.apply #[]
       const := fun _ _ _ => throwError "IR replay: internal error: constant in a type" }
     withSymbols problem output sortResolver 0 {} {} {} fun consts names symbolBoundary => do
@@ -1167,7 +1313,12 @@ def replay (problem : Problem) (output : Output) (proof : DecodedProof)
         let flips ← match polarityFlips proof polymorphic with
           | .ok flips => pure flips
           | .error e => throwError "IR replay: {e}"
-        let base : Context := { proof, polymorphic, tycons, consts, facts := {}, cnfCache, flips }
+        let evidence? := if polymorphic then
+            some { evidence with
+              candidates := consts.fold (fun acc _ v => acc.push v) #[] ++ sortBoundary.locals }
+          else none
+        let base : Context := { proof, polymorphic, tycons, consts, facts := {}, cnfCache, flips,
+                                evidence? }
         let local_ := base.resolver {}
         -- Sort names by their entries: the sort boundary also holds the
         -- sorts' `vampireInhabitant_*` elements, so it does not line up with

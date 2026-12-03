@@ -76,7 +76,7 @@ tff(f10,plain,(
   inference(cnf_transformation,[],[f8])).
 tff(f11,plain,(
   ( ! [X2 : t0_List(t1_Nat),X1 : t1_Nat] : (c1_cons(t1_Nat,X1,X2) != sK2) )),
-  inference(cnf_transformation,[],[f8])).
+  inference(cnf_transformation,[cnf_projection([0]),binder_mapping([b(X1,X1),b(X2,X2)]),literal_permutation([0]),swapped_equalities([])],[f8])).
 tff(f12,plain,(
   ( ! [X0 : t0_List(t1_Nat)] : (sK2 != X0 | c0_nil(t1_Nat) = X0) )),
   inference(superposition,[unifier([subs(f11,[b(X2,sK1(t1_Nat,X0)),b(X1,sK0(t1_Nat,X0))]),subs(f9,[b(X0,t1_Nat),b(X1,X0)])]),rewrite([equality(literal(f9,0)),from(c1_cons(t1_Nat,sK0(t1_Nat,X0),sK1(t1_Nat,X0))),to(X0)]),rewritten_literal(literal(f11,0))],[f11,f9])).
@@ -596,3 +596,58 @@ run_meta do
   let value ← instantiateMVars value
   expect (!value.hasSorry) "the FOOL replay contains sorry"
   addDecl (.thmDecl { name := `irReplayFool, levelParams := [], type := statement, value })
+
+theorem ir_length_nil {α : Type u} : ([] : List α).length = 0 := rfl
+
+/-- Vampire's TH1 proof for `ir_length_nil` used at `Nat`. Its THF printer
+flattens a polymorphic constant applied only to types when it is an argument:
+`c0_length @ X0 @ c1_nil @ X0` for `(c0_length @ X0) @ (c1_nil @ X0)`. -/
+private def th1FlatProof : String := r#"
+% SZS output start Proof for unknown
+thf(type_def_5, type, t1_List: $tType > $tType).
+thf(type_def_6, type, t0_Nat: $tType).
+thf(func_def_0, type, c0_length: !>[X0: $tType]:(((t1_List @ X0) > t0_Nat))).
+thf(func_def_1, type, c1_nil: !>[X0: $tType]:((t1_List @ X0))).
+thf(func_def_2, type, c2_ofNat: t0_Nat).
+thf(f1,axiom,(
+  ! [X0 : $tType] : (((c0_length @ X0 @ c1_nil @ X0)) = c2_ofNat)),
+  file('<stdin>','f0_ir_length_nil')).
+thf(f2,negated_conjecture,(
+  ~ (((c0_length @ t0_Nat @ c1_nil @ t0_Nat)) = c2_ofNat)),
+  file('<stdin>','f1_goal')).
+thf(f3,plain,(
+  (c2_ofNat != ((c0_length @ t0_Nat @ c1_nil @ t0_Nat)))),
+  inference(flattening,[],[f2])).
+thf(f4,plain,(
+  ( ! [X0 : $tType] : ((((c0_length @ X0 @ c1_nil @ X0)) = c2_ofNat)) )),
+  inference(cnf_transformation,[binder_mapping([b(X0,X0)]),literal_permutation([0]),swapped_equalities([])],[f1])).
+thf(f5,plain,(
+  (c2_ofNat != ((c0_length @ t0_Nat @ c1_nil @ t0_Nat)))),
+  inference(cnf_transformation,[binder_mapping([]),literal_permutation([0]),swapped_equalities([])],[f3])).
+thf(f6,plain,(
+  (c2_ofNat != c2_ofNat)),
+  inference(constrained_superposition,[unifier([subs(f5,[]),subs(f4,[b(X0,$thf(t0_Nat))])]),constraints([]),rewrite([equality(literal(f4,0)),from($thf((c0_length @ t0_Nat @ c1_nil @ t0_Nat))),to($thf(c2_ofNat))]),rewritten_literal(literal(f5,0))],[f5,f4])).
+thf(f7,plain,(
+  $false),
+  inference(trivial_inequality_removal,[],[f6])).
+% SZS output end Proof for unknown
+"#
+
+/- TH1: a type-applied constant flattened into an argument spine decodes as
+its parenthesized form, and the proof validates. -/
+run_meta do
+  let goal ← elabProp `(([] : List Nat).length = 0)
+  let t ← translate #[{ name := ``ir_length_nil, statement := (← getConstInfo ``ir_length_nil).type },
+    { name := `goal, role := .negatedConjecture, statement := mkNot goal }]
+  expect t.rejected.isEmpty "a source was rejected"
+  let output ← ok (t.problem.toTPTP .th1)
+  let flat ← ok (← decodeProof t.problem output th1FlatProof)
+  flat.validate t.problem
+  let nested := th1FlatProof.replace "c0_length @ t0_Nat @ c1_nil @ t0_Nat"
+    "(c0_length @ t0_Nat) @ (c1_nil @ t0_Nat)" |>.replace "c0_length @ X0 @ c1_nil @ X0"
+    "(c0_length @ X0) @ (c1_nil @ X0)"
+  let nested ← ok (← decodeProof t.problem output nested)
+  for name in ["f1", "f2", "f4", "f5"] do
+    let a := (flat.steps.find? (·.name == name)).get!
+    let b := (nested.steps.find? (·.name == name)).get!
+    expect (a.formula == b.formula) s!"{name} decodes differently when flattened"

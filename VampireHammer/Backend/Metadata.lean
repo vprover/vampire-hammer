@@ -738,7 +738,8 @@ def Inference.associativityCommutativity? (inference : Inference) : Option (Arra
 silently fall back to searching for a different derivation. -/
 def Inference.hasCnfCertificate (inference : Inference) : Bool :=
   inference.info.any fun
-    | .application name _ => #["binder_mapping", "literal_permutation", "swapped_equalities"].contains name
+    | .application name _ =>
+      #["binder_mapping", "literal_permutation", "swapped_equalities", "cnf_projection"].contains name
     | _ => false
 
 def Inference.cnfCertificate? (inference : Inference) : Option CnfCertificate := do
@@ -761,6 +762,9 @@ def Inference.cnfCertificate? (inference : Inference) : Option CnfCertificate :=
       | _ => none
   let permutation ← indices "literal_permutation"
   let swapped ← indices "swapped_equalities"
-  pure { binders, permutation, swapped }
+  let projection ← if inference.info.any (fun
+      | .application "cnf_projection" _ => true
+      | _ => false) then indices "cnf_projection" else pure #[]
+  pure { binders, permutation, swapped, projection }
 
 end VampireHammer.Backend

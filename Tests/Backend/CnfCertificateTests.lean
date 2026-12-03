@@ -56,18 +56,29 @@ elab_rules : tactic
     let tag := variant.getString
     let (parents, targets, binders) := if tag == "rename" then
       (#["X0", "X1"], #["Y1", "Y0"], #[("X0", "Y0"), ("X1", "Y1")])
+      else if tag == "nested-binder" || tag == "nested-unprojected" then
+        (#[], #["Y0"], #[("X0", "Y0")])
       else (#[], #[], #[])
     let permutation := match tag with
       | "rename" | "reverse" | "bad-literal" => #[1, 0]
       | "duplicates" => #[0, 2, 1]
-      | "swap" | "negative-swap" | "bad-swap" | "ground" => #[0]
+      | "swap" | "negative-swap" | "bad-swap" | "ground" | "unused-binder" => #[0]
       | "duplicate-index" => #[0, 0]
       | "out-of-range" => #[0, 2]
       | "empty" => #[]
       | _ => #[0, 1]
     let swaps := if #["swap", "negative-swap", "bad-swap"].contains tag then #[0] else #[]
+    let projection := match tag with
+      | "project" => #[2, 1]
+      | "wrong-conjunct" => #[0, 1]
+      | "missing-choice" => #[2]
+      | "extra-choice" => #[2, 1, 0]
+      | "invalid-choice" => #[3, 1]
+      | "unused-binder" => #[1]
+      | "nested-binder" => #[0]
+      | _ => #[]
     let some result ← certifiedCnf proof (← goal.getType) targets parents
-        { binders, permutation, swapped := swaps }
+        { binders, permutation, swapped := swaps, projection }
       | throwError "CNF certificate rejected"
     goal.assign result
     replaceMainGoal []
@@ -94,6 +105,28 @@ example (P : Prop) (h : P) : P := by
 example (h : False) : False := by
   cnf_certificate "empty" using h
 
+example (P Q R S T : Prop) (h : ((P ∧ Q) ∧ R) ∨ (S ∧ T)) : R ∨ T := by
+  fail_if_success cnf_certificate "wrong-conjunct" using h
+  fail_if_success cnf_certificate "missing-choice" using h
+  fail_if_success cnf_certificate "extra-choice" using h
+  fail_if_success cnf_certificate "invalid-choice" using h
+  cnf_certificate "project" using h
+
+example {α : Type} [Nonempty α] (P : α → Prop) (Q : Prop) (h : ∀ x, P x ∧ Q) : Q := by
+  cnf_certificate "unused-binder" using h
+
+example {α : Type} (a : α) (P : α → Prop) (h : ∀ x, P x ∧ P x) : P a := by
+  fail_if_success cnf_certificate "unused-binder" using h
+  exact (h a).2
+
+example {α : Type} (P : α → Prop) (Q R : Prop) (h : (∀ X0, P X0 ∧ Q) ∨ R) :
+    ∀ y, P y ∨ R := by
+  cnf_certificate "nested-binder" using h
+
+example {α : Type} (P : α → Prop) (Q : Prop) (h : (∀ X0, P X0) ∨ Q) :
+    ∀ y, P y ∨ Q := by
+  cnf_certificate "nested-unprojected" using h
+
 example (P Q : Prop) (h : P ∨ Q) : P ∨ Q := by
   fail_if_success cnf_certificate "duplicate-index" using h
   fail_if_success cnf_certificate "out-of-range" using h
@@ -117,3 +150,9 @@ run_meta do
     throwError "partial annotation was not rejected"
   let malformed := { good with info := good.info.set! 1 (.application "literal_permutation" #[.list #[.number "-1"]]) }
   if malformed.cnfCertificate?.isSome then throwError "negative index accepted"
+  let projection : MetadataTerm := .application "cnf_projection" #[.list #[.number "1"]]
+  let projected := { good with info := good.info.push projection }
+  unless projected.cnfCertificate?.map (·.projection) == some #[1] do
+    throwError "CNF projection was lost"
+  if { projected with info := projected.info.push projection }.cnfCertificate?.isSome then
+    throwError "duplicate CNF projection accepted"

@@ -35,6 +35,8 @@ structure Input where
   even when the child prints the same binders in another order. -/
   parentBinders : Array String
   parentProof : Expr
+  /-- The parser's formula, retaining binder names erased by elaboration. -/
+  parentType? : Option Expr := none
   cnfCertificate? : Option VampireHammer.Backend.CnfCertificate := none
   /-- Proofs of the conjuncts in the parent's CNF result, computed on demand
   as a fallback for `directCnf`.  `Replay` runs `cnfify` and splits the result
@@ -699,15 +701,103 @@ private partial def transportCnf (body : Expr) (targets : Array Expr)
       | throwError "CNF certificate literal changed during transport"
     injectOccurrence body index converted
 
-/-- Replay already-clausal CNF using the certified binder map and occurrence
+private partial def conjunctCount (formula : Expr) : Nat :=
+  match (headBetaAll formula).and? with
+  | some (left, right) => conjunctCount left + conjunctCount right
+  | none => 1
+
+/-- Select an occurrence in a flattened conjunction, keeping its proof. -/
+private partial def projectConjunct (formula proof : Expr) (index : Nat) :
+    Option (Expr × Expr) :=
+  match (headBetaAll formula).and? with
+  | some (left, right) =>
+    let count := conjunctCount left
+    if index < count then
+      projectConjunct left (mkApp3 (mkConst ``And.left) left right proof) index
+    else
+      projectConjunct right (mkApp3 (mkConst ``And.right) left right proof) (index - count)
+  | none => if index == 0 then some (formula, proof) else none
+
+private def cnfWitness? (domain : Expr) : MetaM (Option Expr) := do
+  for decl in ← getLCtx do
+    if !decl.isImplementationDetail && (← isDefEq decl.type domain) then
+      return some decl.toExpr
+  let some instanceProof ← synthInstance? (← mkAppM ``Nonempty #[domain]) | return none
+  some <$> mkAppM ``Classical.choice #[instanceProof]
+
+/-- Extract the certified clause in the parent's occurrence order. An omitted
+binder is only allowed when the projected clause is independent of it. -/
+private partial def projectCnf (source proof : Expr) (leading : List String)
+    (bindings : Array (String × Expr)) (choices : Array Nat) :
+    MetaM (Option (Expr × Expr)) := do
+  let next ← IO.mkRef 0
+  let used ← IO.mkRef (#[] : Array String)
+  let rec visit (formula proof : Expr) (leading : List String) : MetaM (Option (Expr × Expr)) := do
+    let formula := headBetaAll formula
+    if let some (left, right) := formula.app2? ``Or then
+      let branch (side : Expr) : MetaM (Option (Expr × Expr)) :=
+        withLocalDeclD `vampireCnfBranch side fun hypothesis => do
+          let some (clause, result) ← visit side hypothesis [] | return none
+          return some (clause, ← mkLambdaFVars #[hypothesis] result)
+      let some (leftClause, leftProof) ← branch left | return none
+      let some (rightClause, rightProof) ← branch right | return none
+      return some (mkOr leftClause rightClause, ← mkAppM ``Or.imp #[leftProof, rightProof, proof])
+    if formula.and?.isSome then
+      let i ← next.get
+      let some choice := choices[i]? | return none
+      let some (conjunct, projected) := projectConjunct formula proof choice | return none
+      next.set (i + 1)
+      return ← visit conjunct projected []
+    if let .forallE name domain inner _ := formula then
+      let name := leading.headD name.toString
+      if let some (_, argument) := bindings.find? (·.1 == name) then
+        if (← used.get).contains name then return none
+        unless ← isDefEq domain (← inferType argument) do return none
+        used.modify (·.push name)
+        return ← visit (inner.instantiate1 argument) (mkApp proof argument) leading.tail
+      -- Keep the omitted variable fresh while checking that projection erases
+      -- it. A witness coinciding with a target variable cannot hide dependence.
+      let projected ← withLocalDeclD `vampireCnfUnused domain fun x => do
+        let some (clause, result) ← visit (inner.instantiate1 x) (mkApp proof x) leading.tail
+          | return none
+        if (clause.find? (· == x)).isSome then return none
+        return some (clause, ← mkLambdaFVars #[x] result)
+      let some (clause, result) := projected | return none
+      let some witness ← cnfWitness? domain | return none
+      return some (clause, mkApp result witness)
+    return some (formula, proof)
+  let result ← visit source proof leading
+  unless (← next.get) == choices.size && (← used.get).size == bindings.size do return none
+  return result
+
+private def transportCertifiedCnf (source proof body : Expr)
+    (certificate : VampireHammer.Backend.CnfCertificate) : MetaM (Option Expr) := do
+  let literals ← flattenClause source
+  let targets ← flattenClause body
+  let permutation := certificate.permutation
+  unless literals.size == targets.size && permutation.size == literals.size do return none
+  unless permutation.toList.eraseDups.length == permutation.size &&
+      permutation.all (· < literals.size) do return none
+  unless certificate.swapped.toList.eraseDups.length == certificate.swapped.size &&
+      certificate.swapped.all (· < targets.size) do return none
+  -- Validate every occurrence even if the resulting clause is unchanged.
+  for i in [:targets.size] do
+    let literal := literals[permutation[i]!]!
+    let valid ← withLocalDeclD `vampireCnfLiteral literal fun hypothesis =>
+      certifiedLiteral literal targets[i]! hypothesis (certificate.swapped.contains i)
+    if valid.isNone then return none
+  if ← isDefEq source body then return some proof
+  some <$> transportCnf body targets certificate source proof 0
+
+/-- Replay CNF using the certified projection, binder map and occurrence
 permutation. No variable-assignment or literal-matching search is performed. -/
 def certifiedCnf (parentProof target : Expr) (targetBinders parentBinders : Array String)
-    (certificate : VampireHammer.Backend.CnfCertificate) : MetaM (Option Expr) := do
-  unless certificate.binders.size == parentBinders.size do return none
+    (certificate : VampireHammer.Backend.CnfCertificate)
+    (parentType? : Option Expr := none) : MetaM (Option Expr) := do
   unless parentBinders.toList.eraseDups.length == parentBinders.size &&
       targetBinders.toList.eraseDups.length == targetBinders.size do return none
-  for name in parentBinders do
-    unless (certificate.binders.filter (·.1 == name)).size == 1 do return none
+  unless (certificate.binders.map Prod.fst).toList.eraseDups.length == certificate.binders.size do
+    return none
   for (_, name) in certificate.binders do
     unless targetBinders.contains name do return none
   let rec openTarget (body : Expr) (variables : Array Expr) : MetaM (Option Expr) := do
@@ -718,35 +808,28 @@ def certifiedCnf (parentProof target : Expr) (targetBinders parentBinders : Arra
           | return none
         some <$> mkLambdaFVars #[argument] proof
     else
-      let mut source ← inferType parentProof
-      let mut proof := parentProof
-      for name in parentBinders do
-        let some (_, targetName) := certificate.binders.find? (·.1 == name) | return none
-        let some index := targetBinders.toList.idxOf? targetName | return none
-        let argument := variables[index]!
-        let .forallE _ domain inner _ ← whnf source | return none
-        -- A binder over a proposition (a proof-typed sort such as `True`)
-        -- is a variable here, not an antecedent: the binder count comes from
-        -- the certificate, and the argument must have exactly its type.
-        unless ← isDefEq domain (← inferType argument) do return none
-        source := inner.instantiate1 argument
-        proof := mkApp proof argument
-      let literals ← flattenClause source
-      let targets ← flattenClause body
-      let permutation := certificate.permutation
-      unless literals.size == targets.size && permutation.size == literals.size do return none
-      unless permutation.toList.eraseDups.length == permutation.size &&
-          permutation.all (· < literals.size) do return none
-      unless certificate.swapped.toList.eraseDups.length == certificate.swapped.size &&
-          certificate.swapped.all (· < targets.size) do return none
-      -- Validate every occurrence even if the resulting clause is unchanged.
-      for i in [:targets.size] do
-        let literal := literals[permutation[i]!]!
-        let valid ← withLocalDeclD `vampireCnfLiteral literal fun hypothesis =>
-          certifiedLiteral literal targets[i]! hypothesis (certificate.swapped.contains i)
-        if valid.isNone then return none
-      if ← isDefEq source body then return some proof
-      some <$> transportCnf body targets certificate source proof 0
+      let source ← match parentType? with
+        | some formula => pure formula
+        | none => inferType parentProof
+      let bindings := certificate.binders.map fun (name, targetName) =>
+        (name, variables[(targetBinders.toList.idxOf? targetName).getD 0]!)
+      if certificate.projection.isEmpty && certificate.binders.size == parentBinders.size &&
+          parentBinders.all (fun name => bindings.any (·.1 == name)) then
+        -- The common clausal case needs only prefix instantiation.
+        let mut source := source
+        let mut proof := parentProof
+        for name in parentBinders do
+          let some (_, argument) := bindings.find? (·.1 == name) | return none
+          let .forallE _ domain inner _ ← whnf source | return none
+          unless ← isDefEq domain (← inferType argument) do return none
+          source := inner.instantiate1 argument
+          proof := mkApp proof argument
+        if let some result ← transportCertifiedCnf source proof body certificate then
+          return some result
+      let some (source, proof) ←
+          projectCnf source parentProof parentBinders.toList bindings certificate.projection
+        | return none
+      transportCertifiedCnf source proof body certificate
   let some proof ← openTarget target #[] | return none
   unless ← isDefEq (← inferType proof) target do return none
   pure (some (← mkExpectedTypeHint proof target))
@@ -785,7 +868,7 @@ def reconstruct (input : Input) : MetaM (Option Expr) :=
     if input.rule == "cnf_transformation" then
       if let some certificate := input.cnfCertificate? then
         let some proof ← certifiedCnf input.parentProof input.target
-            input.targetBinders input.parentBinders certificate
+            input.targetBinders input.parentBinders certificate input.parentType?
           | throwError "invalid CNF certificate for {input.stepName}"
         trace[vampire.replay] "CNF {input.stepName}: certified clause transport"
         return some proof

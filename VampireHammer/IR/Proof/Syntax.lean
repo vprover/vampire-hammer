@@ -378,9 +378,39 @@ partial def unary : ThfUnaryFormula → Except String Raw
   | .thfPrefixUnary p => prefixUnary p
   | .thfInfixUnary (.mk l _ r) => .neq <$> unitaryTerm l <*> unitaryTerm r
 
-partial def application : ThfApplyFormula → Except String Raw
-  | .thfUnitFormulaThfUnitFormula f a => do pure (Raw.mkApp (← unit f) [← unit a])
-  | .thfApplyFormulaThfUnitFormula f a => do pure (Raw.mkApp (← application f) [← unit a])
+/-- The operands of an application chain `u₀ @ u₁ @ … @ uₙ`. -/
+partial def operands : ThfApplyFormula → List ThfUnitFormula
+  | .thfUnitFormulaThfUnitFormula f a => [f, a]
+  | .thfApplyFormulaThfUnitFormula f a => operands f ++ [a]
+
+/-- An application chain. Vampire prints an equation between applications
+without parentheses (`c @ X = d @ Y`), which the grammar reads as
+`c @ (X = d) @ Y`: an operand that is a bare infix equation `l = r` (a
+parenthesized one is a unitary formula) splits the chain into
+`(… @ l) = (r @ …)`, as `=` binds weakest. -/
+partial def application (a : ThfApplyFormula) : Except String Raw := do
+  let units := operands a
+  let split? := units.findIdx? fun
+    | .thfDefinedInfix _ => true
+    | _ => false
+  match split? with
+  | some i =>
+    let some (ThfUnitFormula.thfDefinedInfix (.mk l _ r)) := units[i]?
+      | throw "internal error: equation operand"
+    let before ← (units.take i).mapM unit
+    let after ← (units.drop (i + 1)).mapM unit
+    let left ← unitaryTerm l
+    let right ← unitaryTerm r
+    let left := match before with
+      | [] => left
+      | head :: args => Raw.mkApp head (args ++ [left])
+    let right := if after.isEmpty then right else Raw.mkApp right after
+    pure (.eq left right)
+  | none =>
+    let raws ← units.mapM unit
+    match raws with
+    | head :: args => pure (Raw.mkApp head args)
+    | [] => throw "empty application"
 
 partial def conjuncts : ThfAndFormula → Except String (List Raw)
   | .thfUnitFormulaThfUnitFormula l r => do pure [← unit l, ← unit r]

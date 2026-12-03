@@ -298,7 +298,10 @@ def definitionalInverses (facts : Array Lemma) : MetaM (Array Lemma) := do
       let saved ← saveState
       let inverse ← tryCatchRuntimeEx
         (withMaxHeartbeats 2000 <| withNewMCtxDepth <| withTransparency .default do
-          unless ← isDefEq codomain domain' <&&> isDefEq codomain' domain do return none
+          -- The types must agree without unfolding: `Set.ofPred ∘ Set.ofPred`
+          -- typechecks only because `Set α` unfolds to `α → Prop`.
+          unless ← withTransparency .instances (isDefEq codomain domain' <&&> isDefEq codomain' domain) do
+            return none
           withLocalDeclD `x domain fun x => do
             let composite := mkApp g (mkApp f x)
             unless ← isDefEq composite x do return none

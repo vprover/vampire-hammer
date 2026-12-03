@@ -325,6 +325,17 @@ private def simplifyEmpty (goal : MVarId) (type empty : Expr)
 def closeEmpty (goal : MVarId) (type : Expr) (h : FVarId)
     (budget? : Option Export.SearchAllowance := none) : MetaM (Option MVarId) :=
   goal.withContext do
+    -- A value of `type` from the local context (`f.toFun default` for
+    -- `f : V ↪ W` and an inhabited `V`) refutes the assumption directly.
+    let saved ← saveState
+    let budget ← IO.mkRef 64
+    if let some value ← Export.Internal.localDomainWitness type
+        (← Export.Internal.localWitnessCandidates) budget 3 then
+      let contradiction := mkApp (mkFVar h) (← mkAppM ``Nonempty.intro #[value])
+      if ← isDefEq (← inferType contradiction) (mkConst ``False) then
+        goal.assign (← mkFalseElim (← goal.getType) contradiction)
+        return none
+    saved.restore
     let empty ← withLocalDeclD `x type fun x => do
       mkLambdaFVars #[x] (mkApp (mkFVar h) (← mkAppM ``Nonempty.intro #[x]))
     let some remaining ← simplifyEmpty goal type empty budget? | return none

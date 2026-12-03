@@ -59,8 +59,18 @@ register_option vampire.irEncodingFirst : Bool := {
 }
 
 register_option vampire.irInstanceMode : String := {
-  defValue := "equations"
-  descr := "vampire with irInstances: \"equations\" keeps facts polymorphic and exports the definitional equalities between instance terms (proved by rfl); \"monomorphize\" instantiates facts with instance arguments where they meet the problem and specializes constants to their ground instances"
+  defValue := "monomorphize"
+  descr := "vampire with irInstances: \"monomorphize\" instantiates facts with instance arguments where they meet the problem and specializes constants to their ground instances; \"equations\" keeps facts polymorphic and exports the definitional equalities between instance terms (proved by rfl)"
+}
+
+register_option vampire.irEquationsAttempt : Bool := {
+  defValue := true
+  descr := "vampire with irInstanceMode \"monomorphize\": also search the \"equations\" export of the goal, racing the other renderings in parallel mode and after they fail otherwise"
+}
+
+register_option vampire.irEquationsShare : Nat := {
+  defValue := 30
+  descr := "vampire with irEquationsAttempt in sequential mode: percentage of the search budget the other renderings leave for the \"equations\" export"
 }
 
 register_option vampire.irSetsAsPredicates : Bool := {
@@ -91,7 +101,7 @@ register_option vampire.irOptions : String := {
 /-- Use a portfolio when no encoded strategy is supplied. -/
 register_option vampire.use_portfolio : Bool := {
   defValue := true
-  descr := "Use Vampire portfolio mode for first-order problems"
+  descr := "Use Vampire portfolio mode (first- and higher-order problems)"
 }
 
 register_option vampire.portfolioCores : Nat := {
@@ -104,6 +114,32 @@ register_option vampire.parallel : Bool := {
   descr := "Race native HO and checked FO search after shared monomorphization, and concurrently try goal decomposition when enabled; overrides routedSlices"
 }
 
+/-- The time-sliced schedule of sequential search (`IR.SearchClock`). -/
+register_option vampire.routedSlices : Bool := {
+  defValue := true
+  descr := "In sequential search, time-slice the renderings of a problem that has both: native HO gets its share first, FO then gets its share plus any time HO left unspent, and HO searches again with the alternate strategy only if FO ended early (a finite model, GaveUp or another failure, not a timeout); requires a finite timeLimit"
+}
+
+register_option vampire.sliceHoFirst : Nat := {
+  defValue := 20
+  descr := "Percentage of the search budget for the first native HO slice of routedSlices"
+}
+
+register_option vampire.sliceFo : Nat := {
+  defValue := 80
+  descr := "Percentage of the search budget for the FO slice of routedSlices (plus unspent time of the first HO slice)"
+}
+
+register_option vampire.decompositionProcessors : Nat := {
+  defValue := 50
+  descr := "With parallel, percentage of the processors (rounded up, leaving at least one) given first to the goal decomposition that races the main attempt when the goal is one it can split"
+}
+
+register_option vampire.decompositionReserve : Nat := {
+  defValue := 30
+  descr := "In sequential search with a finite timeLimit, percentage of the search budget held back from the main attempt for goal decomposition when the goal is one it can split; unspent main time is returned to it"
+}
+
 /-- Collect algebraic laws from `Std` law instances for the binary operations
 occurring in the requested source facts. -/
 register_option vampire.lawInstances : Bool := {
@@ -114,7 +150,12 @@ register_option vampire.lawInstances : Bool := {
 /-- Maximum number of seconds Vampire may spend searching for a proof. -/
 register_option vampire.timeLimit : Nat := {
   defValue := 10
-  descr := "External proof-search allowance in seconds, per attempt in parallel mode and shared in sequential mode (0 means unlimited; sequential routedSlices requires a positive budget)"
+  descr := "External proof-search allowance in seconds, per attempt in parallel mode and shared by all searches of a call in sequential mode (0 means unlimited; routedSlices and decompositionReserve require a positive budget)"
+}
+
+register_option vampire.focusedSearch : Bool := {
+  defValue := true
+  descr := "Try local and specialized premises with a one-second search before widening the premise set"
 }
 
 register_option vampire.deferInhabitants : Bool := {
@@ -125,6 +166,7 @@ register_option vampire.deferInhabitants : Bool := {
 namespace VampireHammer
 
 initialize registerTraceClass `vampire
+initialize registerTraceClass `vampire.routes
 
 end VampireHammer
 

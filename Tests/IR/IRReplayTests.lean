@@ -368,13 +368,14 @@ theorem inh5 {α : Type} (xs : List α) (q : Prop) (h : ∀ ys : List α, ys ++ 
 
 /-! ## Instances
 
-By default (`irInstanceMode "equations"`) a polymorphic fact with instance
-arguments stays polymorphic, and the definitional equalities between its
-instance terms where it meets the problem and the problem's own are exported
-as equations proved by `rfl` (`ins2`: `instHAdd(toAdd(I)) = instHAdd(instAddNat)`
-for the synthesized `IRComm ℕ` instance `I`). In the `"monomorphize"` mode the
-fact is instantiated instead and constants are specialized to their ground
-instances. The two exports below show both forms. -/
+By default (`irInstanceMode "monomorphize"`) a polymorphic fact with instance
+arguments is instantiated where it meets the problem, and constants are
+specialized to their ground instances. In the `"equations"` mode (also tried
+as an alternative attempt, `irEquationsAttempt`) the fact stays polymorphic,
+and the definitional equalities between its instance terms where it meets the
+problem and the problem's own are exported as equations proved by `rfl`
+(`ins2`: `instHAdd(toAdd(I)) = instHAdd(instAddNat)` for the synthesized
+`IRComm ℕ` instance `I`). The two exports below show both forms. -/
 
 theorem ins1 {α : Type} (xs ys zs : List α) : xs ++ ys ++ zs = xs ++ (ys ++ zs) := by
   vampire [List.append_assoc]
@@ -422,6 +423,7 @@ tff(f2_instance_eq_0, axiom, (c1_instHAdd(t0_Nat, c5_toAdd(t0_Nat, c6_instIRComm
 tff(f3_instance_eq_1, axiom, (c5_toAdd(t0_Nat, c6_instIRCommNat) = c2_instAddNat)).
 -/
 #guard_msgs (info) in
+set_option vampire.irInstanceMode "equations" in
 set_option vampire.lawInstances false in
 example (a b : Nat) : a + b = b + a := by
   vampire_export [ir_add_comm]
@@ -757,3 +759,19 @@ run_meta do
       ``rp1, ``rp2, ``rp3, ``qw1, ``ch1, ``eqp1, ``hoc1, ``emp1, ``ori1, ``eta1, ``dec1, ``fam1, ``syn1, ``prf1, ``intro1, ``emp2, ``gen1, ``hoist1, ``fib1, ``fib2, ``emp3, ``num1, ``mot1] do
     if (← collectAxioms theorem_).contains ``sorryAx then
       throwError "{theorem_} depends on sorryAx"
+
+/-! AVATAR in a polymorphic dialect. Vampire splits `∀ α x, PA α x ∨ qA` into
+the components `qA` and `∀ α x, PA α x`; the second quantifies over a type,
+which the decoder keeps out of the IR and the replay binds as a Lean `Prop`. -/
+
+opaque ir_avatar_P : (α : Type) → α → Prop
+opaque ir_avatar_q : Prop
+opaque ir_avatar_r : Prop
+
+-- No instances, so the problem stays polymorphic; no portfolio, so the
+-- default strategy (with AVATAR) runs.
+set_option vampire.irInstances false in
+set_option vampire.use_portfolio false in
+theorem t_polymorphic_avatar (h₁ : ∀ (α : Type) (x : α), ir_avatar_P α x ∨ ir_avatar_q)
+    (h₂ : ir_avatar_q → ir_avatar_r) (h₃ : ¬ ir_avatar_P Nat 0) : ir_avatar_r := by
+  vampire [h₁, h₂, h₃]

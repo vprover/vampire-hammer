@@ -248,7 +248,7 @@ instances of one class at differently spelled types are also compared at
 default transparency, within a small budget: an instance transported along a
 type synonym (`Colex.instAdd α inst` and `inst`).
 
-* **`"equations"` (default).** The fact stays polymorphic, with its instances
+* **`"equations"`** (an alternative attempt by default, `vampire.irEquationsAttempt`). The fact stays polymorphic, with its instances
   as variables of class sorts (`! [X0: IRComm(T0)] : …`). At each match, the
   fact is instantiated in Lean only to read off its ground instance prefixes.
   For every instance argument that differs from the problem's, the equation
@@ -267,7 +267,7 @@ type synonym (`Colex.instAdd α inst` and `inst`).
   ground atom that instantiates an existing parametric atom (the lemma's
   numeral family at `ℤ`) is reified as that atom applied
   (`Reify.atomFamilyInstance?`) rather than merged with a defeq ground atom.
-* **`"monomorphize"`.** The fact is instantiated at each match (its proof
+* **`"monomorphize"` (default).** The fact is instantiated at each match (its proof
   applied accordingly; at most 8 per fact) and a ground instance prefix
   becomes one symbol (`c0_hAdd : ℕ × ℕ > ℕ`), so no class types become sorts.
   Prefixes that mention type variables are not specialized, since a key on

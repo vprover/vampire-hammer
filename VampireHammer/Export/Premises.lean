@@ -355,7 +355,7 @@ instances, coercion bridges, `Bool` and `decide` facts, and definition
 alignment. `constructorProjections` adds the projection laws of structure
 constructors. -/
 def enrichFacts (base : BaseFacts) (negHyp : FVarId) (exposedDefinitions : Array Name := #[])
-    (constructorProjections : Bool := false) :
+    (constructorProjections : Bool := false) (focused : Bool := false) :
     TacticM (Array Lemma × Array Lemma) := do
   let nestedDefinitions ← liftMetaM <|
     SourceNormalization.collectLogicalDefinitions (← negHyp.getType)
@@ -364,9 +364,9 @@ def enrichFacts (base : BaseFacts) (negHyp : FVarId) (exposedDefinitions : Array
   let witnesses := base.witnesses
   let inhs := base.inhabitants
   let lemmas ← liftMetaM <| base.lemmas.mapM lowerDefeqNatCastsInLemma
-  if vampire.onlyFacts.get (← getOptions) then
-    -- Keep only requested propositions (and the refutation hypothesis).
-    -- In particular, do not project instance laws or add datatype/Bool facts.
+  if focused || vampire.onlyFacts.get (← getOptions) then
+    -- The focused and only modes use the base facts without projecting
+    -- instance laws or adding datatype and Bool facts here.
     let selected := (lemmas ++ hintInhabitants).foldl (fun ids lemma =>
       collectFVars ids lemma.proof) {}
     let inhs ← inhs.filterM fun fact => do
@@ -485,7 +485,7 @@ def enrichFacts (base : BaseFacts) (negHyp : FVarId) (exposedDefinitions : Array
         expression.isConst && exposedDefinitions.contains expression.constName!).isSome do
       continue
     let copy ← liftMetaM do
-      let type ← UnfoldingPlan.apply exposedDefinitions (← instantiateMVars lemma.type)
+      let type ← UnfoldingPlan.apply exposedDefinitions (← instantiateMVars lemma.type) (constructors := false)
       SourceNormalization.normalizeLemma { lemma with type }
     if copy.type == lemma.type || copy.type.sizeWithoutSharing > lemma.type.sizeWithoutSharing + 4096 then
       continue

@@ -13,7 +13,9 @@ are resolved against the reverse name tables of the rendered problem
 
 * every step formula becomes a closed, well-typed IR formula of type `Prop`;
 * leading `$tType` binders become the step's type parameters (rank 1, as
-  everywhere in the IR); a type quantifier anywhere else is rejected;
+  everywhere in the IR); a type quantifier anywhere else is rejected, except
+  in the component of an AVATAR split, which is decoded as a sentence of its
+  own (`Step.avatarComponent?`);
 * symbols that Vampire declares itself (Skolem functions, definitions, AVATAR
   components, …) become constants without a Lean interpretation, recorded in
   `DecodedProof.symbols`. Replay binds them;
@@ -51,6 +53,8 @@ structure Step where
   /-- Leading universal term binders after the type parameters, outermost
   first, with their printed names. Unifiers in certificates refer to them. -/
   binders : Array (String × Ty) := #[]
+  /-- Names below the leading prefix, in CNF traversal order. -/
+  nestedCnfBinders : Array String := #[]
   /-- The step's formula. Closed apart from the type parameters; the leading
   `binders` are still quantifiers in it. -/
   formula : Tm
@@ -67,6 +71,15 @@ structure Step where
   binders of the component. `avatar_split_clause` certificates refer to them
   as `arg(definition, variable)`. -/
   componentBinders : Array (String × Ty) := #[]
+  /-- For an `avatar_definition` step whose component quantifies over types,
+  the component's type binders, in front of `componentBinders`. -/
+  componentTyParams : Array String := #[]
+  /-- For an `avatar_definition` step whose component quantifies over types:
+  the component as a sentence of its own, over `componentTyParams` type
+  variables. A type quantifier under `<=>` is outside the rank-1 IR, so
+  `formula` is then just the split atom; replay builds `spl ↔ ∀ ᾱ, component`
+  in Lean, where it is an ordinary proposition. -/
+  avatarComponent? : Option Tm := none
   /-- For the `avatar_sat_refutation` step, the collapsed SAT trail. Its
   parents are then the trail's boundary clauses. -/
   satTrail? : Option SatTrail := none
@@ -245,9 +258,69 @@ private partial def applySymbol (name : String) (args : List Raw) : ResolveM (Tm
   let k := if env.dialect.polymorphic then decl.tyParams else 0
   unless args.length ≥ k do
     fail s!"`{name}` expects {k} type arguments, got {args.length} arguments"
+  -- Vampire prints `c @ τ` unparenthesized, so `c @ τ != s` parses as
+  -- `c @ (τ != s)`: an equation in the last type position is one between
+  -- `c @ τ` and `s`.
+  if env.dialect.polymorphic && k > 0 && args.length == k then
+    let equation? : Option (Raw × Raw × Bool) := match args.getLast? with
+      | some (.eq τ s) => some (τ, s, false)
+      | some (.neq τ s) => some (τ, s, true)
+      | _ => none
+    if let some (τ, s, negated) := equation? then
+      if ← isTypeArgument τ then
+        return ← equation (.app (.sym name) (args.dropLast ++ [τ])) s negated
   let tys ← if env.dialect.polymorphic then (args.take k).mapM resolveTy else pure fixed
-  let rest ← (args.drop k).mapM resolve
+  let rest ← (← regroupTypeArguments (args.drop k)).mapM resolve
   applyTyped (.const c tys) (decl.type.subst tys.toArray) rest
+
+/-- The number of type parameters of a polymorphic symbol, or 0. -/
+private partial def symbolTyParams (name : String) : ResolveM Nat := do
+  let env ← read
+  unless env.dialect.polymorphic do return 0
+  let some (c, _) := env.symbols[name]? | return 0
+  return (env.sig.consts[c]?.map (·.tyParams)).getD 0
+
+/-- Whether `raw`, in argument position, can only be a type. -/
+private partial def isTypeArgument (raw : Raw) : ResolveM Bool := do
+  let env ← read
+  match raw with
+  | .prop | .arrow .. => return true
+  | .var n => return env.tyVars.contains n && !env.bound.any (·.1 == n)
+  | .sym n | .app (.sym n) _ => return env.sorts.contains n && !env.symbols.contains n
+  | _ => return false
+
+/-- Vampire's THF proof output flattens a polymorphic constant applied only to
+types when it is an argument: `f @ c @ τ @ x` for `f @ (c @ τ) @ x`. A rank-1
+term argument is never a type, so a type after a constant that lacks type
+arguments is one of that constant's: give each such constant the types that
+follow it. Arguments that decode as they are stay unchanged. -/
+private partial def regroupTypeArguments (args : List Raw) : ResolveM (List Raw) := do
+  match args with
+  | [] => return []
+  | arg :: rest =>
+    let (head, given) := match arg with
+      | .sym n => (some n, [])
+      | .app (.sym n) given => (some n, given)
+      | _ => (none, [])
+    let some name := head | return arg :: (← regroupTypeArguments rest)
+    let k ← symbolTyParams name
+    -- Only complete a prefix of type arguments.
+    unless ← given.allM isTypeArgument do return arg :: (← regroupTypeArguments rest)
+    let mut missing := k - min k given.length
+    let mut taken : Array Raw := #[]
+    let mut remaining := rest
+    while missing > 0 do
+      match remaining with
+      | next :: more =>
+        if ← isTypeArgument next then
+          taken := taken.push next
+          remaining := more
+          missing := missing - 1
+        else break
+      | [] => break
+    if taken.isEmpty then return arg :: (← regroupTypeArguments rest)
+    let regrouped := Raw.app (.sym name) (given ++ taken.toList)
+    return regrouped :: (← regroupTypeArguments remaining)
 
 private partial def resolveApp (head : Raw) (args : List Raw) : ResolveM (Tm × Ty) := do
   match head, args with
@@ -266,7 +339,7 @@ private partial def resolveApp (head : Raw) (args : List Raw) : ResolveM (Tm × 
     return (.app (.builtin b [τ]) p, .prop)
   | _, _ =>
     let (fn, fnTy) ← resolve head
-    applyTyped fn fnTy (← args.mapM resolve)
+    applyTyped fn fnTy (← (← regroupTypeArguments args).mapM resolve)
 
 /-- Bind `binders` (outermost first) as term variables and run `k`. -/
 private partial def withBinders (binders : List (String × Raw))
@@ -312,26 +385,33 @@ partial def inferDeclaration (name : String) (raw : Raw) : ResolveM (Option Ty) 
     for r in raws do
       if let some ty ← inferDeclaration name r then return some ty
     return none
+  -- In formula position the symbol is a predicate: a naming definition's
+  -- `φ | ~ sP2` (TF0/TF1, where Vampire does not declare `sP2`).
+  let formulas (raws : List Raw) : ResolveM (Option Ty) := do
+    for r in raws do
+      if let some ty ← site r (pure .prop) then return some ty
+      if let some ty ← inferDeclaration name r then return some ty
+    return none
   match raw with
   | .quant .tyAll .. => return none
-  | .quant _ binders body =>
+  | .quant q binders body =>
     let mut bound := (← read).bound
     for (n, t) in binders do
       if t matches .tType then return none
       bound := (n, ← resolveTy t) :: bound
-    withReader (fun e => { e with bound }) (inferDeclaration name body)
-  | .conn .iff a b =>
-    if let some ty ← site a (pure .prop) then return some ty
-    if let some ty ← site b (pure .prop) then return some ty
-    firstOf [a, b]
+    withReader (fun e => { e with bound })
+      (if q == .lam then inferDeclaration name body else formulas [body])
+  | .conn _ a b => formulas [a, b]
   | .eq a b | .neq a b =>
     if let some ty ← site a (do return (← resolve b).2) then return some ty
     if let some ty ← site b (do return (← resolve a).2) then return some ty
     firstOf [a, b]
-  | .conn _ a b => firstOf [a, b]
-  | .chain _ members => firstOf members
-  | .not a => inferDeclaration name a
-  | .ite c a b => firstOf [c, a, b]
+  | .chain _ members => formulas members
+  | .not a => formulas [a]
+  | .ite c a b =>
+    -- The branches may be terms.
+    if let some ty ← formulas [c] then return some ty
+    firstOf [a, b]
   | _ => return none
 
 /-- Split the `$tType` binders of the leading universal prefix off a formula.
@@ -365,6 +445,18 @@ private partial def leadingBinders (raw : Raw) : ResolveM (Array (String × Ty))
     let here ← binders.toArray.mapM fun (name, ty) => return (name, ← resolveTy ty)
     return here ++ (← leadingBinders body)
   | _ => return #[]
+
+/-- Names of the universal binders OldCNF can visit while extracting a clause.
+Leave quantifiers under other connectives alone. -/
+private partial def cnfBinderNames : Raw → Array String
+  | .quant .all binders body => (binders.map Prod.fst).toArray ++ cnfBinderNames body
+  | .conn op left right =>
+    if op == .and || op == .or then cnfBinderNames left ++ cnfBinderNames right else #[]
+  | .chain op members =>
+    if op == .and || op == .or then
+      members.foldl (fun names member => names ++ cnfBinderNames member) #[]
+    else #[]
+  | _ => #[]
 
 /-- Decode a step formula: type parameters, leading binders and the formula. -/
 def formula (raw : Raw) : ResolveM (Array String × Array (String × Ty) × Tm) := do
@@ -592,15 +684,34 @@ def decodeItems (problem : Problem) (output : Output) (items : Array Item) :
     if late then lateFormulas := lateFormulas.insert name
     let stepClausePhase := clausePhase && !late
     let raw := normalizeAClause avatar raw
-    let (tyParams, binders, formula) ← (Decode.formula raw).run { env with clausePhase := stepClausePhase }
-      |>.mapError (s!"step `{name}`: " ++ ·)
-    let componentBinders ← if ann.inference?.any (·.rule == "avatar_definition") then
+    let stepEnv := { env with clausePhase := stepClausePhase }
+    -- A split component over a type variable: `spl <=> ! [X : $tType, …] : C`.
+    let polymorphicComponent? := if ann.inference?.any (·.rule == "avatar_definition") then
         match raw with
-        | .conn .iff _ component =>
-          (withReader (fun e => { e with tyVars := tyParams }) (leadingBinders component)).run env
-            |>.mapError (s!"step `{name}`: " ++ ·)
-        | _ => pure #[]
-      else pure #[]
+        | .conn .iff atom@(.sym _) component =>
+          if (peelTypeParams component).1.isEmpty then none else some (atom, component)
+        | _ => none
+      else none
+    let (tyParams, binders, formula, componentTyParams, componentBinders, avatarComponent?) ←
+      match polymorphicComponent? with
+      | some (atom, component) =>
+        let (atom, _) ← (resolve atom).run stepEnv |>.mapError (s!"step `{name}`: " ++ ·)
+        let (componentTyParams, componentBinders, tm) ← (Decode.formula component).run stepEnv
+          |>.mapError (s!"step `{name}`: component: " ++ ·)
+        if let .error e := sig.inferTm componentTyParams.size [] tm then
+          throw s!"step `{name}`: the split component is ill-typed: {e}"
+        pure (#[], #[], atom, componentTyParams, componentBinders, some tm)
+      | none =>
+        let (tyParams, binders, formula) ← (Decode.formula raw).run stepEnv
+          |>.mapError (s!"step `{name}`: " ++ ·)
+        let componentBinders ← if ann.inference?.any (·.rule == "avatar_definition") then
+            match raw with
+            | .conn .iff _ component =>
+              (withReader (fun e => { e with tyVars := tyParams }) (leadingBinders component)).run env
+                |>.mapError (s!"step `{name}`: " ++ ·)
+            | _ => pure #[]
+          else pure #[]
+        pure (tyParams, binders, formula, #[], componentBinders, none)
     if let .error e := sig.inferTm tyParams.size [] formula then
       throw s!"step `{name}` is ill-typed: {e}"
     let fact? ← match ann.source? with
@@ -608,10 +719,13 @@ def decodeItems (problem : Problem) (output : Output) (items : Array Item) :
         | some i => pure (some i)
         | none => throw s!"step `{name}` cites unknown input `{source}`"
       | none => pure none
-    steps := steps.push { name, role, tyParams, binders, formula, parents := ann.parents, fact?,
+    let nestedCnfBinders := if stepClausePhase then #[] else
+      let names := Decode.cnfBinderNames (Decode.peelTypeParams raw).2
+      names.extract binders.size names.size
+    steps := steps.push { name, role, tyParams, binders, nestedCnfBinders, formula, parents := ann.parents, fact?,
                           inference? := ann.inference?, clausePhase := stepClausePhase
                           existentials := raw.existentials
-                          componentBinders }
+                          componentBinders, componentTyParams, avatarComponent? }
   return { sig, symbols := proofSymbols, steps := ← parentsFirst (collapseSatTrail steps) }
 
 end VampireHammer.IR.Proof

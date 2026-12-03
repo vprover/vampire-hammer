@@ -35,22 +35,31 @@ namespace VampireHammer.IR.Datatypes
 
 open Lean Meta
 
-/-- The inductive type `name`, if it is a datatype (see the module comment). -/
-def datatype? (name : Name) : MetaM (Option InductiveVal) := do
+/-- The inductive type `name`, if it is a datatype (see the module comment).
+With `recursive := false`, instead a non-recursive one of the same shape (a
+sum such as `Option α`, or an enumeration), whose constructor facts are
+ordinary axioms (`sumFacts`). -/
+def datatype? (name : Name) (recursive : Bool := true) : MetaM (Option InductiveVal) := do
   let env ← getEnv
   let some (.inductInfo info) := env.find? name | return none
-  unless info.isRec && info.numIndices == 0 && info.all == [name] && info.numNested == 0 &&
-      !info.isUnsafe do
+  unless info.isRec == recursive && info.numIndices == 0 && info.all == [name] &&
+      info.numNested == 0 && !info.isUnsafe do
     return none
+  if !recursive && info.ctors.length < 2 then return none
   if isStructure env name || isClass env name then return none
-  unless 0 < info.ctors.length && info.ctors.length ≤ 8 do return none
+  -- A sum or enumeration gets its pairwise distinctness as facts (at most
+  -- 120 for 16 constructors), each a small clause.
+  unless 0 < info.ctors.length && info.ctors.length ≤ (if recursive then 8 else 16) do return none
   let levels := info.levelParams.map Level.param
   forallTelescopeReducing info.type fun params result => do
     unless params.size == info.numParams do return none
-    -- Parameters and the type itself live in `Type _`.
-    let .sort (.succ _) := result | return none
+    -- Parameters and the type itself live in `Type _` (`Sum.{u, v}` in
+    -- `Sort (max (u+1) (v+1))`).
+    let .sort level := result | return none
+    unless level.isNeverZero do return none
     for p in params do
-      let .sort (.succ _) ← whnfD (← inferType p) | return none
+      let .sort level ← whnfD (← inferType p) | return none
+      unless level.isNeverZero do return none
     let self := mkAppN (mkConst name levels) params
     let mut baseCase := false
     for ctor in info.ctors do
@@ -144,20 +153,127 @@ private def natBridges : MetaM (Array Source) := do
   return result
 
 /-- The datatypes that the statements and the local context mention. -/
-private def mentioned (statements : Array Expr) (limit : Nat) : MetaM (Array InductiveVal) := do
+private def mentioned (statements : Array Expr) (limit : Nat) (recursive : Bool := true) :
+    MetaM (Array InductiveVal) := do
   let found ← IO.mkRef (#[] : Array InductiveVal)
   let seen ← IO.mkRef (#[] : Array Name)
   let consider (e : Expr) : MetaM Unit := do
     let .const name _ := e | return
     if (← seen.get).contains name || (← found.get).size ≥ limit then return
     seen.modify (·.push name)
-    if let some info ← (try datatype? name catch _ => pure none) then found.modify (·.push info)
+    if let some info ← (try datatype? name recursive catch _ => pure none) then
+      found.modify (·.push info)
+      return
+    -- A type synonym (`WithTop α := Option α`) stands for its datatype, which
+    -- reification uses in its place.
+    let some (.defnInfo defn) := (← getEnv).find? name | return
+    let target? ← try
+        forallTelescopeReducing defn.type fun params result => do
+          unless result.isSort do return none
+          let head := mkAppN (mkConst name (defn.levelParams.map Level.param)) params
+          return (← whnfD head).getAppFn.constName?
+      catch _ => pure none
+    let some target := target? | return
+    if (← seen.get).contains target then return
+    seen.modify (·.push target)
+    if let some info ← (try datatype? target recursive catch _ => pure none) then
+      found.modify (·.push info)
   for decl in ← getLCtx do
     unless decl.isImplementationDetail do
       Meta.forEachExpr (← instantiateMVars decl.type) consider
   for statement in statements do
     Meta.forEachExpr statement consider
   found.get
+
+/-- `∃ x̄, body` over the free variables `xs`. -/
+private def mkExistsFVars (xs : Array Expr) (body : Expr) : MetaM Expr := do
+  let mut result := body
+  for x in xs.reverse do
+    result ← mkAppM ``Exists #[← mkLambdaFVars #[x] result]
+  return result
+
+/-- A proof of `target`, an existential `∃ z̄, value = c z̄`, with the
+witnesses `ws`: `Exists.intro` against the target's own predicate, then
+`rfl`. -/
+private def introWitnesses (target : Expr) (ws : List Expr) : MetaM Expr := do
+  match ws with
+  | [] =>
+    let some (_, lhs, _) := target.eq? | throwError "not an equation: {target}"
+    mkExpectedTypeHint (← mkEqRefl lhs) target
+  | w :: rest =>
+    let .app (.app (.const ``Exists [u]) α) predicate := target
+      | throwError "not an existential: {target}"
+    let proof ← introWitnesses (predicate.beta #[w]).headBeta rest
+    return mkApp4 (.const ``Exists.intro [u]) α predicate w proof
+
+/-- `p₁ ∨ (p₂ ∨ … ∨ pₙ)` for nonempty `parts`. -/
+private def rightOr (parts : Array Expr) : Expr := Id.run do
+  let mut result := parts.back!
+  for part in (parts.extract 0 (parts.size - 1)).reverse do
+    result := mkApp2 (mkConst ``Or) part result
+  return result
+
+/-- Exhaustiveness of a datatype `T`:
+`∀ ps (x : T ps), (∃ ȳ₁, x = c₁ ȳ₁) ∨ … ∨ (∃ ȳₙ, x = cₙ ȳₙ)`, by `casesOn`. -/
+private def exhaustivenessFact (info : InductiveVal) : MetaM (Option Source) := do
+  let levels := info.levelParams.map Level.param
+  let ctors := info.ctors.toArray
+  forallTelescopeReducing info.type fun params _ => do
+    let self := mkAppN (mkConst info.name levels) params
+    withLocalDeclD `x self fun x => do
+      -- The disjunct of constructor `i` at the scrutinee `s`.
+      let disjunct (s : Expr) (ctor : Name) : MetaM Expr := do
+        let applied := mkAppN (mkConst ctor levels) params
+        forallTelescopeReducing (← inferType applied) fun ys _ => do
+          mkExistsFVars ys (← mkEq s (mkAppN applied ys))
+      let disjunction (s : Expr) : MetaM Expr := return rightOr (← ctors.mapM (disjunct s))
+      let motive ← mkLambdaFVars #[x] (← disjunction x)
+      let mut minors := #[]
+      for hi : i in [:ctors.size] do
+        let applied := mkAppN (mkConst ctors[i] levels) params
+        let minor ← forallTelescopeReducing (← inferType applied) fun ys _ => do
+          let value := mkAppN applied ys
+          let parts ← ctors.mapM (disjunct value)
+          let mut proof ← introWitnesses parts[i]! ys.toList
+          -- Inject into the right-nested disjunction at position `i`.
+          if i + 1 < ctors.size then
+            proof := mkApp3 (mkConst ``Or.inl) parts[i]! (rightOr (parts.extract (i + 1) parts.size)) proof
+          for j in (List.range i).reverse do
+            proof := mkApp3 (mkConst ``Or.inr) parts[j]! (rightOr (parts.extract (j + 1) parts.size)) proof
+          mkLambdaFVars ys proof
+        minors := minors.push minor
+      let proof ← mkAppOptM (mkCasesOnName info.name)
+        ((params.map some) ++ #[some motive, some x] ++ minors.map some)
+      let statement ← mkForallFVars (params.push x) (← disjunction x)
+      let proof ← mkLambdaFVars (params.push x) proof
+      unless !proof.hasMVar && (← isDefEq (← inferType proof) statement) do return none
+      -- The minor premises too: `inferType` of `casesOn` does not check them.
+      Meta.check proof
+      return some { name := .str info.name "exhaustive_fact", role := .axiom, statement,
+                    proof? := some proof }
+
+/-- The constructor facts of the (at most `limit`) non-recursive datatypes the
+sources mention, directly or through a type synonym (`WithTop α := Option α`):
+exhaustiveness, distinctness and injectivity, as ordinary axioms. A sum or
+enumeration keeps its ordinary encoding (no `datatype` declaration), so without
+them the prover knows nothing of `none`, `some` and `⊤ : WithTop α`. -/
+def sumFacts (sources : Array Source) (limit : Nat := 4) : MetaM (Array Source) := do
+  unless vampire.datatypes.get (← getOptions) do return #[]
+  let mut result := #[]
+  for info in ← mentioned (sources.map (·.statement)) limit (recursive := false) do
+    -- Integers are written with numerals and arithmetic, never with
+    -- `Int.ofNat`/`Int.negSucc`: facts about those would only add clauses.
+    if info.name == ``Int then continue
+    let saved ← saveState
+    try
+      if let some fact ← exhaustivenessFact info then result := result.push fact
+      let asAxiom (law : Source) : Source :=
+        { law with role := .axiom
+                   name := .str law.name.getPrefix (law.name.getString!.replace "_law" "_fact") }
+      result := result ++ ((← distinctnessLaws info) ++ (← injectivityLaws info)).map asAxiom
+    catch _ => saved.restore
+  trace[vampire] "IR sum facts: {result.map (·.name)}"
+  return result
 
 /-- The laws of the (at most `limit`) datatypes the sources mention, with the
 `Nat` bridges if `Nat` is one of them. -/

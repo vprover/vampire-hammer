@@ -50,7 +50,7 @@ example (p : Prop) : p := by
 
 /-! Decoding and validating Vampire's proofs in every dialect. -/
 
-/-- info: vampire: tf0, SZS status Unsatisfiable, 9 steps, 0 prover symbols -/
+/-- info: vampire: tf0, SZS status Unsatisfiable, 5 steps, 0 prover symbols -/
 #guard_msgs (info, drop warning) in
 example {α : Type} (p q : α → Prop) (a : α) (h₁ : ∀ x, p x → q x) (h₂ : p a) : q a := by
   vampire_decode [h₁, h₂]
@@ -62,9 +62,11 @@ theorem ir_vampire_cons_of_ne_nil {α : Type u} (xs : List α) (h : xs ≠ []) :
   | nil => exact absurd rfl h
   | cons y ys => exact ⟨y, ys, rfl⟩
 
--- Polymorphic Skolem functions.
-/-- info: vampire: tf1, SZS status Unsatisfiable, 15 steps, 2 prover symbols -/
+-- Polymorphic Skolem functions. Without instances, so the lemma stays
+-- polymorphic.
+/-- info: vampire: tf1, SZS status Unsatisfiable, 11 steps, 4 prover symbols -/
 #guard_msgs (info, drop warning) in
+set_option vampire.irInstances false in
 example (zs : List Nat) (h : zs ≠ []) : ∃ y ys, zs = y :: ys := by
   vampire_decode [ir_vampire_cons_of_ne_nil, h]
   sorry
@@ -81,6 +83,7 @@ theorem ir_vampire_map_cons {α β : Type u} (f : α → β) (x : α) (xs : List
 
 /-- info: vampire: th1, SZS status Unsatisfiable, 6 steps, 0 prover symbols -/
 #guard_msgs (info, drop warning) in
+set_option vampire.irInstances false in
 example (zs : List Nat) (g : Nat → Nat) : (0 :: zs).map g = g 0 :: zs.map g := by
   vampire_decode [ir_vampire_map_cons]
   sorry

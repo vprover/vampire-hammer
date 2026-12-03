@@ -85,6 +85,7 @@ def preprocessWithVampLean (input : RuleInput) (rule : String) :
     targetBinders := input.step.binders.map (·.name)
     parentBinders := parent.binders.map (·.name)
     parentProof := parent.proof
+    parentType? := some parent.target
     cnfCertificate?
     cnfCandidates := parent.cnfCandidates
   }
@@ -181,12 +182,39 @@ def purePredicateRemoval (input : RuleInput) : MetaM (Option Expr) := do
   let some proof ← weakening source target | return none
   asExpectedType (mkApp proof parent.proof) input.target
 
-/-- Reconstruct Vampire's `rectify`, which renames bound variables and may
-also reorient equalities. -/
+/-- Instantiate the vacuous leading universal binders of `proof` whose domains
+are nonempty (an IR sort `α.type`, say) with `Classical.choice`; `none` if
+there are none. -/
+private def instantiateVacuous (proof : Expr) : MetaM (Option Expr) := do
+  let type ← instantiateMVars (← inferType proof)
+  forallTelescope type fun xs body => do
+    let mut args := #[]
+    let mut kept := #[]
+    for h : i in [:xs.size] do
+      let x := xs[i]
+      let id := x.fvarId!
+      let used ← pure (body.containsFVar id) <||>
+        (xs.extract (i + 1) xs.size).anyM fun y => return (← inferType y).containsFVar id
+      let domain ← inferType x
+      let value? ← if used then pure none else do
+        let .sort u ← whnf (← inferType domain) | pure none
+        let some inst ← synthInstance? (mkApp (mkConst ``Nonempty [u]) domain) | pure none
+        pure (some (mkApp2 (mkConst ``Classical.choice [u]) domain inst))
+      match value? with
+      | some value => args := args.push value
+      | none => args := args.push x; kept := kept.push x
+    if kept.size == xs.size then return none
+    some <$> mkLambdaFVars kept (mkAppN proof args)
+
+/-- Reconstruct Vampire's `rectify`, which renames bound variables, may
+reorient equalities, and drops vacuous quantifiers (sorts are nonempty). -/
 def rectify (input : RuleInput) : MetaM (Option Expr) := do
   unless input.sourceProof?.isNone && input.parents.size == 1 do return none
   let some parent := input.parents[0]? | return none
   if parent.clauseForm then return none
-  BackendPreprocessing.symmMatch parent.proof input.target
+  if let some proof ← BackendPreprocessing.symmMatch parent.proof input.target then
+    return some proof
+  let some instantiated ← instantiateVacuous parent.proof | return none
+  BackendPreprocessing.symmMatch instantiated input.target
 
 end VampireHammer.Backend

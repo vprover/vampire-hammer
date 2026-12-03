@@ -60,6 +60,26 @@ example {α : Type} (P : α → Prop) (x : α) : True := by
   check_unfold (nested P x) becomes (nested P x)
   trivial
 
+elab "check_constructor_reduction " source:term " becomes " expected:term : tactic =>
+  withMainContext do
+    let term ← Term.elabTerm source none
+    let expected ← Term.elabTerm expected none
+    Term.synthesizeSyntheticMVarsNoPostponing
+    let reduced ← VampireHammer.UnfoldingPlan.reduceConstructors (← instantiateMVars term)
+    unless reduced == (← instantiateMVars expected) do
+      throwError "unexpected constructor reduction: {reduced}"
+
+example {α β : Type} (f : α → β) (x : α) (s : Option α) : True := by
+  check_constructor_reduction (Option.map f (some x), Option.map f s)
+    becomes (some (f x), Option.map f s)
+  trivial
+
+set_option vampire.directProof false in
+set_option vampire.cache false in
+example {α β : Type} (f : α → β) (x : α) (s : Option α)
+    (h : s = some x) : Option.map f s = some (f x) := by
+  vampire only [h]
+
 set_option vampire.outputPath "artifacts/automatic-unfolding/custom-relation.p" in
 theorem custom_relation {α : Type} (R : α → α → Prop) (a b c : α)
     (ht : relationalTransitive R) (hab : R a b) (hbc : R b c) : R a c := by

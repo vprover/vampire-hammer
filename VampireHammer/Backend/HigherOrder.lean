@@ -14,6 +14,11 @@ domain element; on unequal functions its specification gives a counterexample. -
 noncomputable def differenceWitness {α β : Sort _} [Nonempty α] (f g : α → β) : α :=
   Classical.epsilon (fun x => f x ≠ g x)
 
+/-- Unequal functions have a nonempty domain: on an empty one, every two
+functions are equal. -/
+theorem nonempty_of_ne_functions {α β : Sort _} {f g : α → β} (h : f ≠ g) : Nonempty α :=
+  Classical.byContradiction fun empty => h (funext fun x => absurd ⟨x⟩ empty)
+
 theorem differenceWitness_spec {α β : Sort _} [Nonempty α]
     {f g : α → β} (h : f ≠ g) : f (differenceWitness f g) ≠ g (differenceWitness f g) := by
   apply Classical.epsilon_spec_aux _ (fun x => f x ≠ g x)

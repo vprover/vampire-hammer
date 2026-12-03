@@ -29,10 +29,10 @@ the decision is taken once per *symbol* for the whole problem:
   premise is stated in its terms.
 
 Applications are found through class projections of concrete instances, so
-`x ∈ s` at `Set α` is an application of `Set.Mem`. Recursive definitions,
-matchers and quotient primitives are never unfolded: their bodies add
-machinery, not vocabulary of the problem. Unfolding is definitional; facts keep
-their proofs. -/
+`x ∈ s` at `Set α` is an application of `Set.Mem`. The symbol plan leaves
+recursive definitions, matchers and quotient primitives folded. A separate
+application rule computes a constructor branch or projection wherever it can
+reduce. Unfolding is definitional; facts keep their proofs. -/
 
 /-- Set by the tactic for one query: definitions concluded by explicit premise
 constants, separated by spaces. The plan does not force them open. -/
@@ -53,6 +53,7 @@ private def maxGrowth : Nat := 4096
 private def maxSteps : Nat := 512
 /-- Growth of one fact under the whole plan. -/
 private def maxFactGrowth : Nat := 8192
+private def constructorFuel : Nat := 12
 
 private def excludedNames : Array Name := #[
   ``Not, ``Ne, ``Iff, ``And, ``Or, ``Exists, ``Eq, ``HEq, ``True, ``False, ``ite, ``dite,
@@ -73,6 +74,13 @@ def eligible (name : Name) : MetaM Bool := do
   -- Definitions that build instances (`Function.Injective.preorder`) are
   -- plumbing between a class operation and its field, not vocabulary.
   if ← forallTelescopeReducing info.type fun _ result => return (← isClass? result).isSome then
+    return false
+  -- A type definition (`NNReal`, `Set α`) is the type translation's to read
+  -- through: opened in one fact and kept in another, one type would become
+  -- two unrelated sorts (`Option NNReal` and `Option {r // 0 ≤ r}`).
+  if ← forallTelescopeReducing info.type fun _ result => do
+      let .sort level := result | return false
+      return !level.isZero then
     return false
   -- A class abbreviation (`DecidableEq α`) stays folded, as in
   -- `Premise.normalize`: unfolded in one fact, its instances no longer share a
@@ -101,6 +109,56 @@ private def candidateHead (e : Expr) : MetaM Bool := do
   match (← getEnv).find? name with
   | some (.defnInfo _) => return true
   | _ => return false
+
+/-- Look through wrappers to a match or projection. An unsuccessful probe
+keeps the original application, including its wrappers. -/
+private partial def computeConstructor? (e : Expr) (fuel : Nat)
+    (allowProjection : Bool) : MetaM (Option Expr) := do
+  let e := e.consumeMData.headBeta
+  if fuel == 0 then return none
+  let env ← getEnv
+  match e.getAppFn with
+  | .proj structureName field major =>
+    let major ← withTransparency .default (whnf major)
+    let some value ← projectCore? major field | return none
+    let value := (mkAppN value e.getAppArgs).headBeta
+    -- Class projections can expose the function implementing a match.
+    -- Keep their symbol when following them exposes no computation.
+    if let some reduced ← computeConstructor? value (fuel - 1) false then return some reduced
+    return if allowProjection && !isClass env structureName then some value else none
+  | .const name _ =>
+    if excludedNames.contains name || (`Quot).isPrefixOf name || (`Quotient).isPrefixOf name then
+      return none
+    if isMatcherCore env name || isRecCore env name then
+      return ← withTransparency .default (reduceRecMatcher? e)
+    let some (.defnInfo _) := env.find? name | return none
+    let some body ← withTransparency .default <|
+        withOptions (smartUnfolding.set · false) (unfoldDefinition? e) | return none
+    computeConstructor? body (fuel - 1) allowProjection
+  | _ => return none
+
+/-- Only probe definitions applied to a visible constructor, projections, or
+a match already exposed by unfolding. The probe has its own fuel at each
+application, independent of the order in which facts are translated. -/
+def reduceConstructorApp? (e : Expr) : MetaM (Option Expr) := do
+  let env ← getEnv
+  let ctor (arg : Expr) := match arg.getAppFn with
+    | .const name _ => env.find? name |>.any (·.isCtor)
+    | _ => false
+  let projection ← match e.getAppFn with
+    | .proj _ _ major => pure (ctor major)
+    | .const name _ =>
+      if excludedNames.contains name then pure false
+      else if let some info ← getProjectionFnInfo? name then
+        pure (!info.fromClass && (e.getAppArgs[info.numParams]?).any ctor)
+      else pure false
+    | _ => pure false
+  unless projection || e.getAppArgs.any ctor ||
+      e.getAppFn.constName?.any (fun n => isMatcherCore env n || isRecCore env n) do return none
+  let some reduced ← computeConstructor? e constructorFuel projection | return none
+  if reduced == e || reduced.sizeWithoutSharing > e.sizeWithoutSharing then return none
+  unless ← withNewMCtxDepth (isDefEq e reduced) do return none
+  return some reduced
 
 /-- The definition applied by `e` and `e` with one layer of it expanded.
 Class projections of concrete instances are reduced first; a projection whose
@@ -162,16 +220,27 @@ private def isPlanned (planned : Array Name) (e : Expr) (key : Name) : Bool :=
 
 /-- `type` with every application of a planned definition expanded, to the
 bottom: bodies are traversed again, so nested planned definitions open too. -/
-def apply (planned : Array Name) (type : Expr) : MetaM Expr := do
-  if planned.isEmpty then return type
+def apply (planned : Array Name) (type : Expr) (constructors : Bool := true) : MetaM Expr := do
+  if planned.isEmpty && !constructors then return type
+  let original := type
   let steps ← IO.mkRef maxSteps
   let type ← Meta.transform type (post := fun e => do
+    if constructors then
+      if let some reduced ← reduceConstructorApp? e then return .visit reduced
+      -- A set-builder applied to an element is its predicate there
+      -- (`{a | p a} x` is `p x`): a type-preserving step even where the set
+      -- itself must stay opaque, so it does not wait for `Set.ofPred` to be planned.
+      if (e.isAppOf `Set.ofPred || e.isAppOf `setOf) && e.getAppNumArgs ≥ 3 then
+        let args := e.getAppArgs
+        return .visit (mkAppN args[1]! (args.extract 2 args.size)).headBeta
     if (← steps.get) == 0 then return .done e
+    if planned.isEmpty then return .done e
     unless ← candidateHead e do return .done e
     let some (name, body) ← (try step? e catch _ => pure none) | return .done e
     unless isPlanned planned e name do return .done e
     steps.modify (· - 1)
     return .visit body)
+  if planned.isEmpty && type == original then return original
   -- Definition bodies can carry metadata, which monomorphization rejects.
   let type := type.replace fun e => if let .mdata _ inner := e then some inner.consumeMData else none
   SourceNormalization.normalizeSyntax type
@@ -186,8 +255,19 @@ private def bounded (x : MetaM α) (fallback : α) : MetaM α := do
     pure fallback
 
 /-- `type` with the plan applied, or unchanged if the expansion fails. -/
-private def applyBounded (planned : Array Name) (type : Expr) : MetaM Expr :=
-  bounded (apply planned type) type
+private def applyBounded (planned : Array Name) (type : Expr) (constructors : Bool := true) :
+    MetaM Expr :=
+  bounded (apply planned type constructors) type
+
+/-- Use the plan's application rule on facts produced after source unfolding. -/
+def reduceConstructors (type : Expr) : MetaM Expr := applyBounded #[] type
+
+/-- Keep equations that relate two spellings when computing both sides
+would erase the equation the prover needs for later instantiations. -/
+def reduceConstructorFact (type : Expr) : MetaM Expr := do
+  let reduced ← reduceConstructors type
+  if reduced != type && (← isTautology reduced) then return type
+  return reduced
 
 /-- Hypotheses and the negated goal versus explicit premises (`❰term❱`).
 Automatically added facts belong to neither side. -/
@@ -209,6 +289,10 @@ private structure Usage where
   inLocal : Bool := false
   inPremise : Bool := false
   rejected : Bool := false
+  /-- An explicit premise applies the definition to bound functions
+  (`image₂ f s t` in `mem_image₂`): it is a lemma about the definition, which
+  first-order renderings meet with the problem's lifted lambdas. -/
+  characterized : Bool := false
   /-- A class operation at an instance that does not reduce (a polymorphic
   fact's `@LT.lt α inst`), keyed by the operation; never planned itself. -/
   generic : Bool := false
@@ -230,6 +314,124 @@ private def hasDependentProofLambda (expression : Expr) (original : LocalContext
           return .done expression
     return .continue expression)
   found.get
+
+/-- Choice operators. A definition whose body is built on one (`Real.pi` is
+`2 * Classical.choose exists_cos_eq_zero`) is an implementation detail:
+opening it only hides the facts stated about the definition itself. -/
+private def choiceOperators : Array Name := #[
+  `Classical.choose, `Classical.epsilon, `Classical.choice, `Classical.indefiniteDescription,
+  `Classical.arbitrary, `Exists.choose, `Nonempty.some]
+
+/-- Whether the expansion `body` of `e`, an application of `name`, opens an
+implementation: it introduces a choice operator, or `name` is a noncomputable
+value whose body goes through a subtype (`Real.arcsin` through
+`Set.IccExtend` and an order isomorphism). -/
+private def opensImplementation (name : Name) (e body : Expr) : MetaM Bool := do
+  let introduces (constant : Name) : Bool :=
+    (body.find? (·.isConstOf constant)).isSome && (e.find? (·.isConstOf constant)).isNone
+  if choiceOperators.any introduces then return true
+  return isNoncomputable (← getEnv) name && introduces ``Subtype.val
+
+/-- `type` in weak head normal form as the IR translation reads it: type
+definitions (`CostructuredArrow S T := Comma …`, `Set α := α → Prop`) are
+read through, except a set when sets are opaque. -/
+private partial def irWhnf (type : Expr) (opaqueSets : Bool) : MetaM Expr := do
+  let type ← whnfR type
+  if type.isForall || (opaqueSets && type.isAppOfArity `Set 1) then return type
+  let .const name _ := type.getAppFn | return type
+  let some (.defnInfo _) := (← getEnv).find? name | return type
+  let unfolded ← whnfD type
+  if unfolded == type then return type
+  irWhnf unfolded opaqueSets
+
+/-- Whether two types are one type for the IR translation: definitionally
+equal, with a set and a predicate kept apart when sets are opaque. -/
+private partial def irTypeEq (a b : Expr) (opaqueSets : Bool) : MetaM Bool := do
+  if a == b then return true
+  let a ← irWhnf a opaqueSets
+  let b ← irWhnf b opaqueSets
+  match a, b with
+  | .forallE _ d c _, .forallE _ d' c' _ =>
+    if c.hasLooseBVars || c'.hasLooseBVars then
+      return ← withNewMCtxDepth (isDefEq a b)
+    irTypeEq d d' opaqueSets <&&> irTypeEq c c' opaqueSets
+  | _, _ =>
+    let setA := a.isAppOfArity `Set 1
+    let setB := b.isAppOfArity `Set 1
+    if setA != setB then return false
+    if setA then return ← irTypeEq a.appArg! b.appArg! opaqueSets
+    if a.getAppFn.isConst && a.getAppFn == b.getAppFn && a.getAppNumArgs == b.getAppNumArgs then
+      for (x, y) in a.getAppArgs.zip b.getAppArgs do
+        let same ← if ← isType x then irTypeEq x y opaqueSets
+          else withNewMCtxDepth (isDefEq x y)
+        unless same do return false
+      return true
+    withNewMCtxDepth (isDefEq a b)
+
+/-- Whether the application `e` type-checks with the function types the IR
+translation sees (`irWhnf`): with opaque sets, a set is not a function. -/
+private def appliesFunction (e : Expr) (opaqueSets : Bool) : MetaM Bool := do
+  let fn := e.getAppFn
+  if fn.isLambda then return true
+  let mut type ← instantiateMVars (← inferType fn)
+  for arg in e.getAppArgs do
+    type ← irWhnf type opaqueSets
+    let .forallE _ _ body _ := type | return false
+    type := body.instantiate1 arg
+  return true
+
+/-- Whether the expansion `body` of `e` keeps the types the prover sees.
+Lean identifies `Set α` with `α → Prop`; with opaque sets the translation does
+not, so `setOf p ↦ p` (a predicate where a set was) or `Set.Mem s x ↦ s x` (a
+set applied to an element) would make every fact it opens ill-typed. The
+expansion must have the type of `e` as the translation reads types
+(`irTypeEq`; type synonyms are read through), and apply only terms of
+function type. -/
+private def preservesTypes (e body : Expr) : MetaM Bool := do
+  let opaqueSets := vampire.opaqueSets.get (← getOptions)
+  let expected ← instantiateMVars (← inferType e)
+  let actual ← instantiateMVars (← inferType body)
+  unless ← irTypeEq expected actual opaqueSets do
+    trace[vampire.unfold] "the expansion has type {actual}, not {expected}"
+    return false
+  -- An application that already applies a set (`Set.uIoo a b x`, as goal
+  -- preparation leaves `x ∈ uIoo a b`) keeps that shape in its expansion
+  -- (`Set.Ioo (a ⊓ b) (a ⊔ b) x`): only applications the expansion
+  -- introduces count.
+  let applied := !(← appliesFunction e opaqueSets)
+  let wellTyped ← IO.mkRef true
+  let _ ← Meta.transform body (pre := fun sub => do
+    unless ← wellTyped.get do return .done sub
+    if applied && sub == body then return .continue
+    -- Only applications the expansion introduces count: a function that `e`
+    -- already applies to as many arguments (`s a` and the nested `{a | …} a`
+    -- in `{a | {a | s a ∧ t a} a ∧ r a} x`, at `x` after the expansion) is kept.
+    if sub.isApp && (e.find? fun other =>
+        other.isApp && other.getAppFn == sub.getAppFn &&
+          other.getAppNumArgs == sub.getAppNumArgs).isSome then
+      return .continue
+    if sub.isApp && !(← appliesFunction sub opaqueSets) then
+      trace[vampire.unfold] "the expansion applies a non-function: {sub}"
+      wellTyped.set false
+      return .done sub
+    return .continue)
+  wellTyped.get
+
+/-- Whether the function arguments of `e` (those `hasHigherOrderArgument`
+objects to) are all variables bound in the fact, and there is one. -/
+private def boundFunctionArguments (e : Expr) (original : LocalContext) : MetaM Bool := do
+  let mut functionType ← inferType e.getAppFn
+  let mut found := false
+  for argument in e.getAppArgs do
+    let .forallE _ _ body binder ← whnf functionType | return false
+    functionType := body.instantiate1 argument
+    if binder == .instImplicit then continue
+    let type ← withTransparency .default <| whnf (← instantiateMVars (← inferType argument))
+    unless type.isForall && !(← isProp type) do continue
+    let .fvar x := argument.consumeMData | return false
+    if original.contains x then return false
+    found := true
+  return found
 
 /-- Record the definitions applied in `type`, a fact of side `factSide`. -/
 private def scan (type : Expr) (factSide : Side)
@@ -255,13 +457,25 @@ private def scan (type : Expr) (factSide : Side)
     let usage := if operation?.isSome && name != operation?.get! then { usage with via := operation? }
       else usage
     let blocked ← pure usage.blocked <||> SourceNormalization.hasHigherOrderArgument e
+    let characterized ← pure usage.characterized <||>
+      (pure (factSide == Side.premise) <&&> boundFunctionArguments e original)
     let rejected ← pure usage.rejected <||>
       pure (body.sizeWithoutSharing > e.sizeWithoutSharing + maxGrowth) <||>
       SourceNormalization.hasBoundProofArgument body original <||>
-      hasDependentProofLambda body original
+      hasDependentProofLambda body original <||>
+      (do
+        let implementation ← opensImplementation name e body
+        if implementation then
+          trace[vampire.unfold] "{name} opens an implementation: {body}"
+        pure implementation) <||>
+      (do
+        let preserved ← preservesTypes e body
+        unless preserved do
+          trace[vampire.unfold] "{name} changes the types the prover sees: {e} ↦ {body}"
+        pure !preserved)
     let inLocal := usage.inLocal || factSide == Side.local
     let inPremise := usage.inPremise || factSide == Side.premise
-    usages.modify (·.insert name { usage with blocked, rejected, inLocal, inPremise })
+    usages.modify (·.insert name { usage with blocked, characterized, rejected, inLocal, inPremise })
     return .continue e)
 
 /-- The definitions to unfold in the problem `facts`, see the module comment.
@@ -275,7 +489,7 @@ def plan (facts : Array (Expr × Side)) (requested : Array Name := #[]) : MetaM 
     |>.filter (!·.isEmpty) |>.map String.toName |>.toArray
   let mut planned : Array Name := requested.filter (!folded.contains ·)
   let mut rejected : Array Name := #[]
-  let mut current := facts
+  let mut current ← facts.mapM fun (type, factSide) => return (← reduceConstructors type, factSide)
   for _ in [:maxRounds] do
     let usages ← IO.mkRef ({} : Std.HashMap Name Usage)
     for (type, factSide) in current do
@@ -297,9 +511,22 @@ def plan (facts : Array (Expr × Side)) (requested : Array Name := #[]) : MetaM 
       planned := planned.filter (!rejected.contains ·)
       current ← facts.mapM fun (type, factSide) => return (← applyBounded planned type, factSide)
       continue
+    let open? (usage : Usage) (name : Name) :=
+      !usage.rejected && !rejected.contains name && !planned.contains name
+    -- A definition only the premises use waits while a one-sided definition
+    -- of the hypotheses and the goal that opens now refers to it: that
+    -- expansion is stated in the premises' vocabulary (`s ⊻ t` is
+    -- `image₂ (· ⊔ ·) s t`, which `mem_image₂` describes) and may meet it.
+    let env ← getEnv
+    let localOnly := usages.filterMap fun (name, usage) =>
+      if open? usage name && usage.inLocal && !usage.inPremise then some name else none
+    let referenced := localOnly.foldl (fun acc name =>
+      match env.find? name with
+      | some (.defnInfo info) => info.value.getUsedConstants.foldl (fun acc c => acc.insert c) acc
+      | _ => acc) ({} : Std.HashSet Name)
     let additions := usages.filterMap fun (name, usage) =>
-      if !usage.rejected && !rejected.contains name && !planned.contains name &&
-          (usage.blocked || usage.inLocal != usage.inPremise) then some name else none
+      if open? usage name && ((usage.blocked && !usage.characterized) || (usage.inLocal != usage.inPremise &&
+          (usage.inLocal || !referenced.contains name))) then some name else none
     -- Each expansion is bounded, but a chain of them (`IsSheaf`, `IsSheafFor`,
     -- `FamilyOfElements`, …) can still blow a fact up: reject a definition
     -- whose expansion, with the plan so far, grows a fact beyond the bound.
@@ -327,9 +554,11 @@ def plan (facts : Array (Expr × Side)) (requested : Array Name := #[]) : MetaM 
 definitional). Facts that become tautologies are dropped. -/
 def applyToLemmas (planned : Array Name) (lemmas : Array Lemma) :
     MetaM (Array Lemma) := do
-  if planned.isEmpty then return lemmas
   lemmas.filterMapM fun lemma => do
     let type ← applyBounded planned lemma.type
+    let type ← if type != lemma.type && (← isTautology type) then
+        applyBounded planned lemma.type (constructors := false)
+      else pure type
     if type == lemma.type then return some lemma
     trace[vampire.unfold] "Planned unfolding of {lemma.deriv}: {type}"
     if ← isTautology type then return none
@@ -346,7 +575,6 @@ def expandInstantiated (facts : Array Lemma) (requested : Array Name) :
     MetaM (Array Lemma) := do
   let facts := facts.filter (·.params.isEmpty)
   let planned ← plan (facts.map fun fact => (fact.type, side fact.deriv)) requested
-  if planned.isEmpty then return #[]
   let mut copies := #[]
   for fact in facts do
     let type ← applyBounded planned fact.type

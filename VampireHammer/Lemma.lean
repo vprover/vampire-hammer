@@ -59,8 +59,12 @@ def Lemma.instantiateLevelParamsArray (lem : Lemma) (lvls : Array Level) : Lemma
 def Lemma.ofConst (name : Name) (deriv : DTr) : CoreM Lemma := do
   let some decl := (← getEnv).find? name
     | throwError "Lemma.ofConst: unknown constant {name}"
-  let params := decl.levelParams
-  return ⟨⟨.const name (params.map Level.param), decl.type, deriv⟩, params.toArray⟩
+  -- Fresh universe names, as for hints (`Premise.freshLevelNames`): the
+  -- constant's own (`u_1`) can coincide with the declaration's, which
+  -- monomorphization keeps fixed.
+  let fresh := decl.levelParams.toArray.mapIdx fun i _ => Name.mkNum `_vampire_u i
+  let levels := fresh.toList.map Level.param
+  return ⟨⟨.const name levels, decl.type.instantiateLevelParams decl.levelParams levels, deriv⟩, fresh⟩
 
 /-- Run `x` with a heartbeat limit of `n` thousand, counted from now. -/
 def withMaxHeartbeats [Monad m] [MonadLiftT BaseIO m] [MonadWithReaderOf Core.Context m]
@@ -73,12 +77,27 @@ def withMaxHeartbeats [Monad m] [MonadLiftT BaseIO m] [MonadWithReaderOf Core.Co
 def trySynthInhabited (e : Expr) : MetaM (Option Expr) := do
   let .sort lvl ← whnf (← instantiateMVars (← inferType e))
     | throwError "trySynthInhabited: {e} is not a type"
-  try
+  let synth (e : Expr) : MetaM (Option Expr) := do
     if let some inh ← (try synthInstance? e catch _ => pure none) then return some inh
     if let some inh ← synthInstance? (mkApp (.const ``Inhabited [lvl]) e) then
       return some (mkApp2 (.const ``Inhabited.default [lvl]) e inh)
     if let some inh ← synthInstance? (mkApp (.const ``Nonempty [lvl]) e) then
       return some (mkApp2 (.const ``Classical.choice [lvl]) e inh)
+    return none
+  try
+    if let some value ← synth e then return some value
+    -- Instances indexed by two equal types (`Equiv.refl` for `α ≃ α`) do not
+    -- apply when the types are only definitionally equal (`(ℝ → Prop) ≃ Set ℝ`):
+    -- retry with one type argument replaced by the other.
+    let args := e.getAppArgs
+    if args.size > 4 then return none
+    for j in [:args.size] do
+      for i in [:j] do
+        unless (← isType args[i]!) && (← isType args[j]!) do continue
+        unless ← withNewMCtxDepth (isDefEq args[i]! args[j]!) do continue
+        let variant := mkAppN e.getAppFn (args.set! j args[i]!)
+        if let some value ← synth variant then
+          if ← isDefEq (← inferType value) e then return some (← mkExpectedTypeHint value e)
     return none
   catch _ => return none
 

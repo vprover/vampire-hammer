@@ -26,6 +26,35 @@ private def translateStatements (statements : Array (Name × Expr)) : MetaM Tran
 
 theorem ir_append_nil {α : Type u} (xs : List α) : xs ++ [] = xs := List.append_nil xs
 
+private def QuotList (α : Type u) : Type u :=
+  Quot (fun xs ys : List α => xs = ys)
+
+private abbrev OptionalQuotList (α : Type u) := Option (QuotList α)
+
+-- Reifying a type definition at a composite argument must agree with
+-- instantiating its IR schema, regardless of which spelling is visited first.
+run_meta do
+  withLocalDeclD `α (.sort .one) fun α =>
+  withLocalDeclD `β (.sort .one) fun β => do
+    let prod := mkApp2 (mkConst ``Prod [.zero, .zero]) α β
+    for name in [``QuotList, ``OptionalQuotList] do
+      let family := mkConst name [.zero]
+      for instantiatedFirst in [false, true] do
+        let check : ReifyM Unit := do
+          let generic := Reify.reifyType (mkApp family α)
+          let instantiated := Reify.reifyType (mkApp family prod)
+          let (schema, actual) ← if instantiatedFirst then do
+            let actual ← instantiated
+            pure (← generic, actual)
+          else
+            pure (← generic, ← instantiated)
+          let argument ← Reify.reifyType prod
+          expect (schema.subst #[argument] == actual) s!"substitution changed the IR family for {name}"
+          if name == ``OptionalQuotList then
+            let expanded := mkApp (mkConst ``Option [.zero]) (mkApp (mkConst ``QuotList [.zero]) prod)
+            expect (actual == (← Reify.reifyType expanded)) "the structural alias was not unfolded"
+        discard <| (check.run { tyVars := #[α.fvarId!, β.fvarId!] }).run {}
+
 /- A universe-polymorphic library lemma becomes a TF1 fact with a type
 parameter; its constants keep their type parameters and instance arguments. -/
 run_meta do

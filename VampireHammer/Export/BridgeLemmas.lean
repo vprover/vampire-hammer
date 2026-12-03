@@ -1,0 +1,185 @@
+import VampireHammer.Premise
+import VampireHammer.Export.SiblingLemmas
+import VampireHammer.Export.SearchBudget
+
+/-! Match theorem conclusions to the goal, then discharge their hypotheses
+with selected Lean proofs before translation. -/
+
+namespace VampireHammer.Export.BridgeLemmas
+
+open Lean Meta Premise
+
+private partial def goalPatterns (target : Expr) : Array Expr :=
+  if target.isAppOfArity ``And 2 || target.isAppOfArity ``Or 2 then
+    #[target] ++ goalPatterns target.getAppArgs[0]! ++ goalPatterns target.getAppArgs[1]!
+  else if let some (_, lhs, rhs) := target.eq? then
+    #[target, lhs, rhs]
+  else #[target]
+
+private partial def conclusions (proof : Expr) (parameters : Array Expr) (fuel : Nat) :
+    MetaM (Array (Expr × Expr × Array Expr)) := do
+  let type ← inferType proof
+  let result := #[(proof, type, parameters)]
+  if fuel == 0 then return result
+  if type.isAppOfArity ``And 2 then
+    return result ++
+      (← conclusions (← mkAppM ``And.left #[proof]) parameters (fuel - 1)) ++
+      (← conclusions (← mkAppM ``And.right #[proof]) parameters (fuel - 1))
+  if type.iff?.isSome then
+    let directional (projection : Name) := do
+      let implication ← mkAppM projection #[proof]
+      let .forallE _ domain body _ ← inferType implication | throwError "expected implication"
+      let arg ← mkFreshExprMVar domain
+      return (mkApp implication arg, body.instantiate1 arg, parameters.push arg)
+    return result.push (← directional ``Iff.mp) |>.push (← directional ``Iff.mpr)
+  return result
+
+/-- Match selected hypotheses in binder order. Backtrack if a later hypothesis
+needs a different instantiation of an earlier parameter. -/
+private partial def discharge (parameters : Array Expr) (index : Nat)
+    (hypotheses : Array (Expr × Expr)) (proof : Expr) (usedHypothesis : Bool)
+    (requireHypothesis : Bool) (steps : IO.Ref Nat) : MetaM (Option Expr) := do
+  if index == parameters.size then
+    if requireHypothesis && !usedHypothesis then return none
+    return ← AttributeLemmas.closeParameters parameters 0 proof
+  let argument ← instantiateMVars parameters[index]!
+  if argument.isMVar then
+    let type ← inferType argument
+    if ← isProp type then
+      for (hypothesis, statement) in hypotheses do
+        if (← steps.get) == 0 then break
+        steps.modify (· - 1)
+        let saved ← saveState
+        if ← isDefEq type statement then
+          if ← isDefEq argument hypothesis then
+            if let some result ← discharge parameters (index + 1) hypotheses proof
+                true requireHypothesis steps then
+              return some result
+        saved.restore
+    -- Discovered lemmas must fully discharge their logical premises. Supplied
+    -- lemmas can still be useful with some parameters left quantified.
+    if requireHypothesis && (← isProp type) then return none
+  discharge parameters (index + 1) hypotheses proof usedHypothesis requireHypothesis steps
+
+private def specialize (proof : Expr) (patterns : Array Expr)
+    (hypotheses : Array (Expr × Expr)) (requireHypothesis : Bool) : MetaM (Option Expr) := do
+  let (parameters, _, _) ← forallMetaTelescope (← inferType proof)
+  if parameters.size > 24 then return none
+  let alternatives ← conclusions (mkAppN proof parameters) parameters 2
+  for pattern in patterns do
+    for (proof, body, parameters) in alternatives.reverse do
+      let candidatePatterns := #[body] ++ if let some (_, lhs, rhs) := body.eq? then #[lhs, rhs] else #[]
+      for candidate in candidatePatterns do
+        let attempt ← SearchBudget.create 160
+        let result ← attempt.run <| withoutModifyingState do
+          unless ← AttributeLemmas.matchingHead candidate pattern do return none
+          unless ← isDefEq candidate pattern do return none
+          -- A partial match can pick an unrelated term of the right type.
+          -- Require the selected hypotheses to support that instance.
+          let requireHypothesis := requireHypothesis || candidate != body
+          discharge parameters 0 hypotheses proof false requireHypothesis (← IO.mkRef 96)
+        if let some (some closed) := result then return some closed
+  unless requireHypothesis do
+    -- Hypotheses can fully determine parameters in a conclusion whose other
+    -- side (such as a finite sum) does not yet appear in the goal.
+    for (proof, _, parameters) in alternatives.reverse do
+      let attempt ← SearchBudget.create 240
+      let result ← attempt.run <| withoutModifyingState do
+        let some closed ← discharge parameters 0 hypotheses proof false true (← IO.mkRef 96)
+          | return none
+        let type ← inferType closed
+        for pattern in patterns do
+          for conclusion in goalPatterns type do
+            if (← AttributeLemmas.matchingHead conclusion pattern) &&
+                (← withNewMCtxDepth <| isDefEq conclusion pattern) then
+              return some closed
+        return none
+      if let some (some closed) := result then return some closed
+  return none
+
+/-- For an equality over an indexed carrier, inspect nearby imported modules.
+The carrier's namespace and the required conclusion head make the candidate
+list small without initializing Lean's full library-search index. -/
+private def bridgeCandidates (hypotheses : Array (Expr × Expr)) (patterns : Array Expr) :
+    MetaM (Array Name) := do
+  let env ← getEnv
+  let modules := env.allImportedModuleNames
+  let mut carriers := #[]
+  for (_, statement) in hypotheses do
+    let some (type, _, _) := statement.eq? | continue
+    unless type.isApp do continue
+    let .const carrier _ := type.getAppFn | continue
+    let some index := env.getModuleIdxFor? carrier | continue
+    let module := modules[index]!
+    let family := module.getPrefix
+    unless carriers.any (·.1 == carrier) do
+      carriers := carriers.push (carrier, if family.getPrefix.isAnonymous then module else family)
+  let heads := patterns.filterMap (·.getAppFn.constName?)
+  let mut result := #[]
+  for (carrier, family) in carriers do
+    for (name, index) in modules.zipIdx do
+      unless family.isPrefixOf name do continue
+      for info in env.header.moduleData[index]!.constants do
+        unless info.isTheorem && carrier.isPrefixOf info.name do continue
+        let mut body := info.type
+        while body.isForall do body := body.bindingBody!
+        let selects (result : Expr) := result.getAppFn.constName?.any heads.contains
+        let mentionsCarrier (e : Expr) := (e.find? (·.isConstOf carrier)).isSome
+        let relevant := match body.iff? with
+          | some (lhs, rhs) => (selects rhs && mentionsCarrier lhs) || (selects lhs && mentionsCarrier rhs)
+          | none => selects body && mentionsCarrier info.type
+        if relevant then result := result.push info.name
+        if result.size >= 48 then return result
+  return result
+
+/-- Add checked instances of supplied theorems and bridges from the imported
+library. A discovered bridge must consume a selected hypothesis. -/
+def collect (premises : Array Premise) (target : Expr) (exclude? : Option Name)
+    (discover : Bool) : MetaM (Array Premise) := do
+  if target.hasMVar then return #[]
+  let budget ← SearchBudget.create 2400
+  let patterns := (goalPatterns target).extract 0 12
+  let hypotheses ← premises.filterMapM fun premise => do
+    if premise.origin == .negatedGoal || !premise.levelParams.isEmpty then return none
+    return some (premise.proof, ← inferType premise.proof)
+  let add (result : Array Premise) (label : String) (proof : Expr)
+      (patterns : Array Expr) (discovered : Bool) : MetaM (Array Premise) := do
+    let proof?? ← budget.run <| withoutModifyingState <|
+      specialize proof patterns hypotheses discovered
+    let some (some proof) := proof?? | return result
+    let statement ← Premise.normalize (← inferType proof)
+    let reflexive := statement.eq?.any (fun (_, l, r) => l == r) ||
+      statement.iff?.any (fun (l, r) => l == r)
+    if reflexive || (premises ++ result).any (·.statement == statement) then return result
+    if discovered then
+      if let some exclude := exclude? then
+        if (← getEnv).contains exclude then
+          let safe ← budget.run <| SiblingLemmas.dependsOnTarget proof exclude (← IO.mkRef {})
+          unless safe == some false do return result
+    return result.push { proof, statement, origin := .specialized label discovered }
+  let hints := premises.filter fun premise => match premise.origin with
+    | .hint _ => true
+    | _ => false
+  let supplied := hints.filter (·.proof.getAppFn.isConst) ++
+    hints.filter (!·.proof.getAppFn.isConst)
+  let mut result := #[]
+  for premise in supplied do
+    if result.size >= 8 || (← budget.exhausted) then break
+    let .hint label := premise.origin | continue
+    unless (← inferType premise.proof).isForall do continue
+    let added ← budget.run <| withoutModifyingState do
+      let levels ← premise.levelParams.toList.mapM fun _ => mkFreshLevelMVar
+      let proof := premise.proof.instantiateLevelParams premise.levelParams.toList levels
+      add result label proof patterns false
+    result := added.getD result
+  if !discover || hypotheses.isEmpty then return result
+  let some candidates ← budget.run (bridgeCandidates hypotheses patterns) | return result
+  for name in candidates do
+    if result.size >= 8 || (← budget.exhausted) then break
+    if exclude? == some name then continue
+    let added ← budget.run <| withoutModifyingState do
+      add result name.toString (← mkConstWithFreshMVarLevels name) patterns true
+    result := added.getD result
+  return result
+
+end VampireHammer.Export.BridgeLemmas

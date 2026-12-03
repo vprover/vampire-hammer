@@ -198,6 +198,8 @@ structure ConstDecl where
   /-- The Lean meaning. `none` for a symbol introduced by the prover (such as
   a Skolem function), which replay binds before interpreting terms using it. -/
   interp : Option Interp
+  /-- Reification hid an application inside this symbol. -/
+  opaqueApplication : Bool := false
   deriving Inhabited
 
 structure Signature where

@@ -60,7 +60,10 @@ def instancePrefix? (e : Expr) : MetaM (Option Expr) := do
       info.paramInfo[i]?.any (·.binderInfo.isInstImplicit)
     | return none
   for i in [:last + 1] do
-    if info.paramInfo[i]?.any (·.binderInfo.isExplicit) && !args[i]!.consumeMData.isLit then
+    -- An explicit type (`α` of the class proposition `OrderClosedTopology α`)
+    -- belongs to the prefix like an implicit one; an explicit term does not.
+    if info.paramInfo[i]?.any (·.binderInfo.isExplicit) && !args[i]!.consumeMData.isLit &&
+        !(← try isType args[i]! catch _ => pure false) then
       return none
   return some (mkAppN fn (args.extract 0 (last + 1)))
 
@@ -82,6 +85,54 @@ partial def prefixes (e : Expr) : MetaM (Array Expr) := do
     | _ => pure ()
   visit e
   found.get
+
+/-- Heads whose type arguments say nothing about a fact: they occur at
+every type. -/
+private def logicalHeads : Array Name :=
+  #[``Eq, ``Ne, ``HEq, ``Iff, ``Not, ``And, ``Or, ``Exists, ``ite, ``dite, ``Decidable,
+    ``id, ``Function.comp]
+
+/-- For an application `@f τ₁ … τₖ a₁ …` of a constant that is not itself a
+type, the prefix of its leading type arguments (`@Multiset.map α β`). -/
+def typePrefix? (e : Expr) : MetaM (Option Expr) := do
+  let .const head _ := e.getAppFn | return none
+  if logicalHeads.contains head then return none
+  -- Under binders `e` can have loose bound variables, which `isType` must not
+  -- see: only closed arguments and closed prefixes are inspected.
+  let args := e.getAppArgs
+  let mut k := 0
+  while h : k < args.size do
+    if args[k].hasLooseBVars then break
+    unless ← (try isType args[k] catch _ => pure false) do break
+    k := k + 1
+  if k == 0 then return none
+  let p := mkAppN e.getAppFn (args.extract 0 k)
+  -- A type itself (`Multiset α`), not an operation on types.
+  if k == args.size && (← (try isType p catch _ => pure true)) then return none
+  return some p
+
+/-- The closed type prefixes (`typePrefix?`) of the subterms of `e`. -/
+partial def typePrefixes (e : Expr) : MetaM (Array Expr) := do
+  let found ← IO.mkRef (#[] : Array Expr)
+  let rec visit (e : Expr) : MetaM Unit := do
+    match e with
+    | .app .. =>
+      if let some p ← (try typePrefix? e catch _ => pure none) then
+        unless p.hasLooseBVars || (← found.get).contains p do found.modify (·.push p)
+      visit e.getAppFn
+      for arg in e.getAppArgs do visit arg
+    | .lam _ d b _ | .forallE _ d b _ => visit d; visit b
+    | .letE _ t v b _ => visit t; visit v; visit b
+    | .mdata _ e | .proj _ _ e => visit e
+    | _ => pure ()
+  visit e
+  found.get
+
+/-- Run the type-prefix fallback of `monomorphize` with a heartbeat budget of
+its own (20 000), counted from now. -/
+private def withFallbackBudget (x : MetaM α) : MetaM α := do
+  let numHeartbeats ← IO.getNumHeartbeats
+  withTheReader Core.Context (fun s => { s with initHeartbeats := numHeartbeats, maxHeartbeats := 20000 * 1000 }) x
 
 /-- The leading binders of a statement that monomorphization instantiates:
 type parameters and instance binders, in order, up to the first other binder.
@@ -127,17 +178,41 @@ private def instantiate (source : Source) (levelParams : List Name) (kinds : Arr
   if statement.hasMVar then return none
   return some { source with statement, proof? := proof?.map (mkAppN · args) }
 
+/-- Whether the type arguments of `pattern` unify with those of `ground`
+(applications of one head), ignoring the other arguments. Assigns the
+pattern's type variables; `false` if there is no type argument. -/
+private def typeArgumentsMatch (pattern ground : Expr) : MetaM Bool := do
+  unless pattern.getAppNumArgs == ground.getAppNumArgs do return false
+  let mut compared := false
+  for (p, g) in pattern.getAppArgs.zip ground.getAppArgs do
+    unless ← isType g do continue
+    unless ← withTransparency .instances (isDefEq p g) do return false
+    compared := true
+  return compared
+
 /-- Instantiations of a polymorphic source that make its instance prefixes
 meet the ground prefixes `ground`, found by matching one pattern after the
-other (each either matched to a ground prefix or skipped). -/
+other (each either matched to a ground prefix or skipped). With
+`typePatterns`, the source's type prefixes (`typePrefixes`) are patterns too,
+after the instance prefixes. -/
 private partial def instantiations (source : Source) (levelParams : List Name) (kinds : Array Bool)
-    (ground : Array Expr) (limit : Nat) : MetaM (Array Instantiation) := do
+    (ground : Array Expr) (limit : Nat) (typePatterns : Bool := false) :
+    MetaM (Array Instantiation) := do
   let levelMVars ← levelParams.mapM fun _ => mkFreshLevelMVar
   let statement := source.statement.instantiateLevelParams levelParams levelMVars
   let (vars, _, body) ← forallMetaBoundedTelescope statement kinds.size
   let typeVars := (vars.zip kinds).filterMap fun (v, typeParam) => if typeParam then some v else none
-  -- The body's only metavariables are the pattern variables.
-  let patterns := (← prefixes body).filter (·.hasMVar)
+  -- The body's only metavariables are the pattern variables. The instance
+  -- binders are patterns too: `[OrderTopology α]` of
+  -- `OrderTopology.to_orderClosedTopology` meets the problem's
+  -- `OrderTopology ℝ` where its conclusion meets nothing.
+  let mut binderPatterns := #[]
+  for (v, typeParam) in vars.zip kinds do
+    unless typeParam do binderPatterns := binderPatterns ++ (← prefixes (← inferType v))
+  let patterns := ((← prefixes body) ++ binderPatterns).filter (·.hasMVar)
+  let patterns ← if typePatterns then
+      pure (patterns ++ ((← typePrefixes body).filter fun p => p.hasMVar && !patterns.contains p))
+    else pure patterns
   let found ← IO.mkRef (#[] : Array Instantiation)
   let attempts ← IO.mkRef (256 : Nat)
   let rec search (i : Nat) : MetaM Unit := do
@@ -159,6 +234,14 @@ private partial def instantiations (source : Source) (levelParams : List Name) (
       let saved ← saveState
       if ← withTransparency .instances (isDefEq pattern g) then
         search (i + 1)
+      else
+        saved.restore
+        -- The instance arguments may reach one instance by another path
+        -- (`toPreorder (… toSemilatticeInf (… ?inst))` against the ground
+        -- `Real.instPreorder`), which unification cannot invert. The type
+        -- arguments alone determine an instantiation; `instantiate`
+        -- synthesizes its instances.
+        if ← typeArgumentsMatch pattern g then search (i + 1)
       saved.restore
     search (i + 1)
   search 0
@@ -168,12 +251,27 @@ private partial def instantiations (source : Source) (levelParams : List Name) (
 by its ground instances (at most `limit` each). Sources without type
 parameters, without instance prefixes or without any match are kept. Level
 parameters other than `fixedLevels` (the declaration's) are instantiated too. -/
-def monomorphize (sources : Array Source) (fixedLevels : List Name) (limit : Nat := 8) :
-    MetaM (Array Source) := do
+def monomorphize (sources : Array Source) (fixedLevels : List Name) (limit : Nat := 8)
+    (typeFallback : Name → Bool := fun _ => false) : MetaM (Array Source) := do
   let mut ground := #[]
   for source in sources do
     for p in ← prefixes source.statement do
       if !p.hasMVar && !ground.contains p then ground := ground.push p
+  -- The closed type prefixes of the sources, computed on first use. In
+  -- problems with heavy types (category theory), checking which arguments are
+  -- types can be costly: bounded, and none on a timeout.
+  let typeGroundRef ← IO.mkRef (none : Option (Array Expr))
+  let typeGroundOf : MetaM (Array Expr) := do
+    if let some cached ← typeGroundRef.get then return cached
+    let collect : MetaM (Array Expr) := do
+      let mut typeGround := #[]
+      for source in sources do
+        for p in ← typePrefixes source.statement do
+          if !p.hasMVar && !typeGround.contains p then typeGround := typeGround.push p
+      return typeGround
+    let typeGround ← tryCatchRuntimeEx (withFallbackBudget collect) fun _ => pure #[]
+    typeGroundRef.set (some typeGround)
+    return typeGround
   let mut result := #[]
   for source in sources do
     let kinds ← leadingBinders source.statement
@@ -183,8 +281,19 @@ def monomorphize (sources : Array Source) (fixedLevels : List Name) (limit : Nat
     let levelParams := (collectLevelParams {} source.statement).params.toList.filter
       (!fixedLevels.contains ·)
     let saved ← saveState
-    let insts ← try instantiations source levelParams kinds ground limit catch _ => pure #[]
+    let mut insts ← try instantiations source levelParams kinds ground limit catch _ => pure #[]
     saved.restore
+    -- A type parameter that no instance prefix determines (`γ` of
+    -- `Multiset.bind_singleton`, which only `Multiset.map` mentions): match
+    -- the type prefixes too, for a premise that has no instance otherwise.
+    -- Not generally: matched against every operation, they make noise
+    -- instances, and generated laws (`eta_law`) are meant to stay polymorphic.
+    if insts.isEmpty && typeFallback source.name then
+      let typeGround ← typeGroundOf
+      unless typeGround.isEmpty do
+        let attempt := instantiations source levelParams kinds (ground ++ typeGround) limit true
+        insts ← tryCatchRuntimeEx (withFallbackBudget attempt) fun _ => pure #[]
+        saved.restore
     let mut instances := #[]
     for (inst, i) in insts.zipIdx do
       let saved ← saveState
@@ -205,6 +314,31 @@ private def groundPrefixes (sources : Array Source) : MetaM (Array Expr) := do
       if !p.hasMVar && !ground.contains p then ground := ground.push p
   return ground
 
+/-- The closed instance terms of `e`: applications of instances and class
+parent projections (`PartialOrder.toPreorder (…)`, `Real.instPreorder`)
+without bound or metavariables, with their class types. -/
+private partial def instanceTerms (e : Expr) : MetaM (Array (Expr × Expr)) := do
+  let found ← IO.mkRef (#[] : Array (Expr × Expr))
+  let rec visit (t : Expr) : MetaM Unit := do
+    match t with
+    | .app .. | .const .. =>
+      if !t.hasLooseBVars && !t.hasMVar && !(← found.get).any (·.1 == t) then
+        if let .const head _ := t.getAppFn then
+          let instanceHead ← pure (← isInstance head) <||> (do
+            return (← getProjectionFnInfo? head).any (·.fromClass))
+          if instanceHead then
+            let type ← instantiateMVars (← inferType t)
+            if (← isClass? type).isSome then found.modify (·.push (t, type))
+      if t.isApp then
+        visit t.getAppFn
+        for arg in t.getAppArgs do visit arg
+    | .lam _ d b _ | .forallE _ d b _ => visit d; visit b
+    | .letE _ ty v b _ => visit ty; visit v; visit b
+    | .mdata _ inner | .proj _ _ inner => visit inner
+    | _ => pure ()
+  visit e
+  found.get
+
 /-- *Instance equations* instead of instantiated facts: a polymorphic fact
 stays polymorphic, with its instances as variables of class sorts, and the
 prover gets the definitional equalities it needs to use it.
@@ -223,6 +357,14 @@ equations (at most `limit` matches per source). -/
 def instanceEquations (sources : Array Source) (fixedLevels : List Name) (limit : Nat := 8) :
     MetaM (Array Source) := do
   let ground ← groundPrefixes sources
+  -- The problem's own instance terms, by class type: an instantiated fact may
+  -- reach one of them by another path (a lattice's `toSemilatticeInf` where
+  -- the goal has `Real.instPreorder`).
+  let mut groundInstances : Array (Expr × Expr) := #[]
+  for source in sources do
+    if (← leadingBinders source.statement).any id then continue
+    for (term, type) in ← (try instanceTerms source.statement catch _ => pure #[]) do
+      unless groundInstances.any (·.1 == term) do groundInstances := groundInstances.push (term, type)
   let mut equations : Array Source := #[]
   let mut seen : Array (Expr × Expr) := #[]
   for source in sources do
@@ -266,6 +408,19 @@ def instanceEquations (sources : Array Source) (fixedLevels : List Name) (limit 
             seen := seen.push (l, r)
             equations := equations.push
               { name := Name.mkSimple s!"instance_eq_{equations.size}", statement, proof? := some proof }
+      -- Instance terms of the instantiated fact that are another path to
+      -- one of the problem's instances: `l = g`, proved by `rfl`.
+      for (l, type) in ← (try instanceTerms instance_.statement catch _ => pure #[]) do
+        if equations.size ≥ 64 then break
+        for (g, groundType) in groundInstances do
+          if l == g || groundType != type || seen.contains (l, g) then continue
+          unless ← withNewMCtxDepth <| withTransparency .instances (isDefEq l g) do continue
+          let statement ← mkEq l g
+          let proof ← mkExpectedTypeHint (← mkEqRefl l) statement
+          unless ← isDefEq (← inferType proof) statement do continue
+          seen := seen.push (l, g)
+          equations := equations.push
+            { name := Name.mkSimple s!"instance_eq_{equations.size}", statement, proof? := some proof }
       saved.restore
     trace[vampire] "IR instance equations after {source.name}: {equations.size}"
   return equations
@@ -283,6 +438,19 @@ private def classOperation? (e : Expr) : MetaM (Option Name) := do
   unless info.fromClass do return none
   return some name
 
+/-- Identify an applied operation independently of its operands. -/
+private def operationKey? (e : Expr) : MetaM (Option (Expr × Nat)) := do
+  unless (← classOperation? e).isSome do return none
+  let some prefixExpr ← instancePrefix? e | return none
+  unless prefixExpr.getAppNumArgs < e.getAppNumArgs do return none
+  return some (prefixExpr, e.getAppNumArgs)
+
+private structure InstanceUnfolding where
+  statement : Expr
+  proof : Expr
+  resultOperation? : Option (Expr × Nat)
+  wrapperOnly : Bool := false
+
 /-- *Instance unfolding equations*: a class operation applied to a concrete
 instance (not a local instance variable) unfolds definitionally, one step at
 instance transparency, to another class operation when the instance is built
@@ -290,15 +458,29 @@ structurally: `(f ⊔ g) x` at `Pi.instMax` is `f x ⊔ g x`, and `pure b` at
 `List.instPure` is `[b]` (a constructor application). The prover cannot
 see that; export `∀ x̄, op inst x̄ = unfolded`, with the explicit arguments
 generalized, proved by `rfl`. Unfoldings into an implementation (`a + b` at
-`instAddNat` to `Nat.add a b`) are not exported. At most `limit` equations. -/
+`instAddNat` to `Nat.add a b`) are not exported. A heterogeneous wrapper's
+renaming is retained when the underlying operation also occurs in the problem
+or connects two wrapper spellings. At most `limit` equations. -/
 def instanceUnfoldings (sources : Array Source) (limit : Nat := 32) : MetaM (Array Source) := do
   let found ← IO.mkRef (#[] : Array Source)
   let seen ← IO.mkRef (#[] : Array (Expr × Nat))
+  let vocabulary ← IO.mkRef ({} : Std.HashSet (Expr × Nat))
+  let wrappers ← IO.mkRef (#[] : Array InstanceUnfolding)
   let original ← getLCtx
+  let add (equation : InstanceUnfolding) : MetaM Unit := do
+    let index := (← found.get).size
+    let proof ← mkExpectedTypeHint equation.proof equation.statement
+    found.modify fun equations => equations.push {
+      name := Name.mkSimple s!"instance_unfolding_{index}"
+      statement := equation.statement
+      proof? := some proof }
   for source in sources do
     let _ ← Meta.transform source.statement (pre := fun e => do
       if (← found.get).size ≥ limit then return .done e
       let some _ ← classOperation? e | return .continue
+      if let some key ← operationKey? e then
+        if (collectFVars {} key.1).fvarIds.all original.contains then
+          vocabulary.modify (·.insert key)
       let fn := e.getAppFn
       let args := e.getAppArgs
       let info ← getFunInfoNArgs fn args.size
@@ -329,7 +511,7 @@ def instanceUnfoldings (sources : Array Source) (limit : Nat := 32) : MetaM (Arr
             (collectFVars {} rest[j]!).fvarIds.all original.contains
         unless implicitOk do saved.restore; return .continue
         -- The equation for `lhs` over the generalized arguments `xs`.
-        let equationOf (lhs : Expr) (xs : Array Expr) : MetaM (Option (Expr × Expr)) := do
+        let equationOf (lhs : Expr) (xs : Array Expr) : MetaM (Option InstanceUnfolding) := do
           let env ← getEnv
           -- One unfolding step at instance transparency. The unfolded instance
           -- leaves β-redexes in its type and instance arguments.
@@ -344,26 +526,29 @@ def instanceUnfoldings (sources : Array Source) (limit : Nat := 32) : MetaM (Arr
           -- Follow renamings to the definition: `a * b` at `MulOpposite`'s
           -- instance is `op (unop b * unop a)` two steps down. A renaming into
           -- another operation (`max a b` to `a ⊔ b`) is kept if nothing more
-          -- structural follows; one out of a heterogeneous wrapper is not.
+          -- structural follows. A heterogeneous wrapper needs a second pass
+          -- to check that its renaming links two operations in the problem.
           let mut current := lhs
           let mut best : Option Expr := none
+          let mut wrapper : Option Expr := none
           for _ in [:4] do
             let some next ← unfoldOnce current | break
             if ← isRenaming next then
-              unless heterogeneousOperations.contains current.getAppFn.constName! do best := some next
+              if heterogeneousOperations.contains current.getAppFn.constName! then
+                wrapper := some next
+              else best := some next
               current := next
             else
               best := some next
               break
-          let some rhs := best | return none
           -- Structural results only: a class operation, a constructor
           -- application (`pure b` to `[b]`), or a definition that is not an
           -- implementation by recursion or matching (`Nat.add`).
-          let structural ← match rhs.getAppFn with
+          let structural (rhs : Expr) : MetaM Bool := match rhs.getAppFn with
             | .const n _ =>
               match env.find? n with
               | some (.ctorInfo _) => pure true
-              | some (.defnInfo info) =>
+              | some (.defnInfo info) => do
                 if (← classOperation? rhs).isSome then pure true
                 else pure (info.value.find? fun e => match e with
                   | .const used _ => isAuxRecursor env used || isRecCore env used ||
@@ -371,15 +556,34 @@ def instanceUnfoldings (sources : Array Source) (limit : Nat := 32) : MetaM (Arr
                   | _ => false).isNone
               | _ => pure false
             | _ => pure false
-          unless structural do return none
-          let statement ← mkForallFVars xs (← mkEq lhs rhs)
-          let proof ← mkLambdaFVars xs (← mkEqRefl lhs)
-          unless ← isDefEq (← inferType proof) statement do return none
-          return some (statement, proof)
+          let checkedAt (lhs rhs : Expr) (xs : Array Expr) (wrapperOnly : Bool) :
+              MetaM (Option InstanceUnfolding) := do
+            let resultOperation? := (← operationKey? rhs).filter fun key =>
+              (collectFVars {} key.1).fvarIds.all original.contains
+            if wrapperOnly && resultOperation?.isNone then return none
+            let statement ← mkForallFVars xs (← mkEq lhs rhs)
+            let proof ← mkLambdaFVars xs (← mkEqRefl lhs)
+            unless ← isDefEq (← inferType proof) statement do return none
+            return some { statement, proof, resultOperation?, wrapperOnly }
+          let checked (rhs : Expr) (wrapperOnly : Bool) := checkedAt lhs rhs xs wrapperOnly
+          if let some rhs := best then
+            if ← structural rhs then return ← checked rhs false
+            -- A pointwise instance (`1 : ι → M` at `Pi.instOne`, `f + g` at
+            -- `Pi.instAdd`) unfolds to a function. The prover only meets it
+            -- applied, after extensionality: state it at a point,
+            -- `(1 : ι → M) i = 1` (`Pi.one_apply`).
+            if let .lam name domain body _ := rhs then
+              return ← withLocalDeclD name domain fun point => do
+                let value := (body.instantiate1 point).headBeta
+                unless ← structural value do return none
+                checkedAt (mkApp lhs point) value (xs.push point) false
+          if (← wrappers.get).size ≥ limit then return none
+          let some rhs := wrapper | return none
+          checked rhs true
         -- Open a binder for each explicit argument; implicit arguments (`{α}`
         -- of `Pure.pure`, after the instance) keep their values.
         let rec build (j : Nat) (head : Expr) (vars : Array Expr) :
-            MetaM (Option (Expr × Expr)) := do
+            MetaM (Option InstanceUnfolding) := do
           if h : j < rest.size then
             if explicitAt j then
               let .forallE n d _ _ ← whnf (← inferType head) | return none
@@ -387,71 +591,183 @@ def instanceUnfoldings (sources : Array Source) (limit : Nat := 32) : MetaM (Arr
             else build (j + 1) (mkApp head rest[j]) vars
           else equationOf head vars
         let equation? ← build 0 (mkAppN fn fixed) #[]
-        if let some (statement, proof) := equation? then
-          let index := (← found.get).size
-          found.modify (·.push { name := Name.mkSimple s!"instance_unfolding_{index}", statement,
-                                 proof? := some (← mkExpectedTypeHint proof statement) })
+        if let some equation := equation? then
+          if equation.wrapperOnly then
+            wrappers.modify (·.push equation)
+          else
+            add equation
+            if let some key := equation.resultOperation? then
+              vocabulary.modify (·.insert key)
       catch _ => saved.restore
       return .continue)
+  -- A structural equation can introduce the shared operation later in the
+  -- scan, as with self-scalar multiplication unfolding to `Mul.mul`.
+  let candidates ← wrappers.get
+  let mut statements := (← found.get).foldl (fun seen fact => seen.insert fact.statement)
+    ({} : Std.HashSet Expr)
+  for equation in candidates do
+    if (← found.get).size ≥ limit then break
+    let some key := equation.resultOperation? | continue
+    unless (← vocabulary.get).contains key ||
+        candidates.any (fun other => other.resultOperation? == some key &&
+          other.statement != equation.statement) do continue
+    unless statements.contains equation.statement do
+      add equation
+      statements := statements.insert equation.statement
   found.get
 
-/-- *Membership unfolding equations* for opaque sets: for each `x ∈ op ā` in
-the facts, with `op` a set operation (not a set variable), `x ∈ op ā` unfolds
+/-- `x ∈ (↑p : Set B)` with `↑p = SetLike.coe p` written as `x ∈ p`
+(`SetLike.mem_coe`, definitional), everywhere in `e`. -/
+private def setLikeMembership (e : Expr) : MetaM Expr :=
+  Meta.transform e (post := fun e => do
+    unless e.isAppOfArity ``Membership.mem 5 do return .done e
+    let args := e.getAppArgs
+    let set := args[3]!
+    unless args[1]!.isAppOf `Set && set.isAppOfArity `SetLike.coe 4 do return .done e
+    let coeArgs := set.getAppArgs
+    -- `SetLike.coe.{u, v} {A : Type u} {B : Type v}`, and the element's
+    -- level comes first in `Membership.mem`.
+    let levels := set.getAppFn.constLevels!
+    let inst := mkAppN (mkConst `SetLike.instMembership levels) coeArgs[:3]
+    return .done (mkAppN (mkConst ``Membership.mem levels.reverse)
+      #[coeArgs[1]!, coeArgs[0]!, inst, coeArgs[3]!, args[4]!]))
+
+/-- Coercions `⇑(op ā) x` of closed bundled values (`⇑(AddMonoidHom.fst M N) x`)
+in `e` reduced definitionally (to `x.1`), with projections as applications
+of projection functions. -/
+private def reduceCoercions (e : Expr) : MetaM Expr :=
+  Meta.transform e (post := fun e => do
+    unless e.isAppOf `DFunLike.coe && e.getAppNumArgs ≥ 6 do return .done e
+    let bundled := e.getAppArgs[4]!
+    unless bundled.getAppFn.isConst && !bundled.hasLooseBVars do return .done e
+    let reduced ← whnfD e
+    if reduced == e || reduced.isAppOf `DFunLike.coe then return .done e
+    let reduced ← Meta.transform reduced (post := fun e => do
+      let .proj structName index value := e | return .done e
+      let some field := (getStructureFields (← getEnv) structName)[index]? | return .done e
+      return .done (← mkProjection value field))
+    if reduced.find? Expr.isProj |>.isSome then return .done e
+    return .done reduced)
+
+/-- *Membership unfolding equations* for opaque sets and set-like
+substructures. Their subjects are the set operations (not set variables) of
+the facts: the sets of every `x ∈ op ā`, and every other term `op ā` whose
+type is `Set α` or carries a `SetLike` instance, such as `mker f = prod ⊥ ⊤`
+for additive submonoids, where no membership is written. `x ∈ op ā` unfolds
 definitionally (`whnf` at default transparency stops at the first logical
 connective) to a formula about the arguments: `x ∈ s ∪ t` to
-`x ∈ s ∨ x ∈ t`, `x ∈ sᶜ` to `x ∈ s → False`, `x ∈ Set.univ` to `True`. With
-sets opaque the prover cannot see that; export
+`x ∈ s ∨ x ∈ t`, `x ∈ sᶜ` to `x ∈ s → False`, `x ∈ Set.univ` to `True`,
+`x ∈ mker f` to `f x = 0`; a coerced substructure `x ∈ ↑p` there is written
+`x ∈ p`. With sets opaque the prover cannot see that; export
 `∀ ā x, (x ∈ op ā) ↔ unfolded`, with the explicit arguments and the element
 generalized, proved by `Iff.rfl`. At most `limit` equations. -/
 def membershipUnfoldings (sources : Array Source) (limit : Nat := 32) : MetaM (Array Source) := do
   let found ← IO.mkRef (#[] : Array Source)
   let seen ← IO.mkRef (#[] : Array (Expr × Nat))
+  -- Per type: the element type when its terms are sets (`α` of `Set α`) or
+  -- set-like substructures (`B` of `SetLike A B`).
+  let elements ← IO.mkRef (Std.HashMap.emptyWithCapacity : Std.HashMap Expr (Option Expr))
   let original ← getLCtx
+  let elementType? (type : Expr) : MetaM (Option Expr) := do
+    if let some b := (← elements.get)[type]? then return b
+    let b ← try
+        let type' ← whnfR type
+        if type'.isAppOfArity `Set 1 then pure (some type'.appArg!)
+        else if !type'.getAppFn.isConst || !(← getEnv).contains `SetLike then pure none
+        else withNewMCtxDepth do
+          let u ← decLevel (← getLevel type')
+          let v ← mkFreshLevelMVar
+          let element ← mkFreshExprMVar (mkSort (.succ v))
+          let cls ← instantiateMVars (mkApp2 (mkConst `SetLike [u, v]) type' element)
+          let some _ ← synthInstance? cls | pure none
+          let element ← instantiateMVars element
+          pure (if element.hasExprMVar then none else some element)
+      catch _ => pure none
+    elements.modify (·.insert type b)
+    return b
+  -- The membership `x ∈ set` for a set or a set-like term.
+  let membership (set x : Expr) : MetaM Expr := mkAppM ``Membership.mem #[set, x]
+  let unfold (set : Expr) : MetaM Unit := do
+    let .const _ _ := set.getAppFn | return
+    -- The operation with its type and instance arguments; the explicit
+    -- arguments are generalized.
+    let op := set.getAppFn
+    let opArgs := set.getAppArgs
+    let info ← getFunInfoNArgs op opArgs.size
+    -- Explicit type arguments stay fixed (`R` of `spectrum R a`): the
+    -- instance arguments mention them, so generalizing them alone would
+    -- give an ill-typed statement.
+    let explicit ← (List.range opArgs.size).filterM fun i => do
+      unless info.paramInfo[i]?.any (·.binderInfo.isExplicit) do return false
+      return !(← isType opArgs[i]!)
+    let fixedArgs := opArgs.mapIdx fun i a => if explicit.contains i then none else some a
+    let pattern := mkAppN op (fixedArgs.filterMap id)
+    unless (collectFVars {} pattern).fvarIds.all original.contains do return
+    let key := (pattern, opArgs.size)
+    if (← seen.get).contains key then return
+    seen.modify (·.push key)
+    let saved ← saveState
+    try
+      let domains ← explicit.toArray.mapM fun i => inferType opArgs[i]!
+      if domains.any (·.hasAnyFVar (!original.contains ·)) then
+        saved.restore; return
+      let some elementType ← elementType? (← inferType set) | return
+      -- `∀ ys x, x ∈ set' ↔ unfolded`; with `reduce`, the coercions of
+      -- closed bundled values in the unfolding reduced as well, and only if
+      -- that changes it.
+      let equation (ys : Array Expr) (set' : Expr) (reduce : Bool) : MetaM (Option (Expr × Expr)) :=
+        withLocalDeclD `x elementType fun x => do
+          let lhs ← membership set' x
+          -- A coerced substructure: `x ∈ ↑p ↔ x ∈ p` (`SetLike.mem_coe`).
+          let rhs ← setLikeMembership
+            (← if set.isAppOf `SetLike.coe then pure lhs else whnfD lhs)
+          if rhs == lhs || rhs.isAppOf ``Membership.mem && rhs.getAppArgs[3]? == some set' then
+            return none
+          let rhs ← if reduce then do
+              let reduced ← reduceCoercions rhs
+              if reduced == rhs then return none
+              pure reduced
+            else pure rhs
+          -- A stuck projection of a generalized argument is no statement
+          -- about it the prover can use.
+          if rhs.find? (fun e => e.isProj && e.projExpr!.hasAnyFVar (fun v => ys.contains (.fvar v))) |>.isSome then
+            return none
+          let statement ← mkForallFVars (ys ++ #[x]) (mkApp2 (mkConst ``Iff) lhs rhs)
+          let proof ← mkLambdaFVars (ys ++ #[x]) (mkApp (mkConst ``Iff.refl) lhs)
+          unless ← isTypeCorrect statement do return none
+          unless ← isDefEq (← inferType proof) statement do return none
+          return some (statement, proof)
+      let general? ← withLocalDecls (domains.mapIdx fun i d => (Name.mkSimple s!"a{i}", .default,
+          fun _ => pure d)) fun ys => do
+        let mut opArgs' := opArgs
+        for (i, y) in explicit.zip ys.toList do opArgs' := opArgs'.set! i y
+        equation ys (mkAppN op opArgs') false
+      -- The occurrence itself, when its unfolding applies a closed bundled
+      -- map: `x ∈ mker (fst M N) ↔ x.1 = 0`, where the general equation has
+      -- `a0 x = 0` and nothing says what `fst M N` computes.
+      let closed? ← if explicit.isEmpty then pure none else equation #[] set true
+      for (statement, proof) in general?.toArray ++ closed?.toArray do
+        let index := (← found.get).size
+        found.modify (·.push { name := Name.mkSimple s!"membership_unfolding_{index}", statement,
+                               proof? := some (← mkExpectedTypeHint proof statement) })
+    catch ex =>
+      trace[vampire] "membership unfolding of {set} failed: {ex.toMessageData}"
+      saved.restore
   for source in sources do
     let _ ← Meta.transform source.statement (pre := fun e => do
       if (← found.get).size ≥ limit then return .done e
-      unless e.isAppOfArity ``Membership.mem 5 do return .continue
-      let args := e.getAppArgs
-      unless args[1]!.isAppOf `Set do return .continue
-      let set := args[3]!
-      let .const _ _ := set.getAppFn | return .continue
-      -- The operation with its type and instance arguments; the explicit
-      -- arguments are generalized.
-      let op := set.getAppFn
-      let opArgs := set.getAppArgs
-      let info ← getFunInfoNArgs op opArgs.size
-      let explicit := (List.range opArgs.size).filter fun i =>
-        info.paramInfo[i]?.any (·.binderInfo.isExplicit)
-      let fixedArgs := opArgs.mapIdx fun i a => if explicit.contains i then none else some a
-      let pattern := mkAppN op (fixedArgs.filterMap id)
-      unless (collectFVars {} pattern).fvarIds.all original.contains do return .continue
-      let key := (pattern, opArgs.size)
-      if (← seen.get).contains key then return .continue
-      seen.modify (·.push key)
-      let saved ← saveState
-      try
-        let domains ← explicit.toArray.mapM fun i => inferType opArgs[i]!
-        if domains.any (·.hasAnyFVar (!original.contains ·)) then
-          saved.restore; return .continue
-        let equation? ← withLocalDecls (domains.mapIdx fun i d => (Name.mkSimple s!"a{i}", .default,
-            fun _ => pure d)) fun ys => do
-          let mut opArgs' := opArgs
-          for (i, y) in explicit.zip ys.toList do opArgs' := opArgs'.set! i y
-          let set' := mkAppN op opArgs'
-          withLocalDeclD `x (← inferType args[4]!) fun x => do
-            let lhs := mkAppN e.getAppFn (args.set! 3 set' |>.set! 4 x)
-            let rhs ← whnfD lhs
-            if rhs == lhs || rhs.isAppOf ``Membership.mem && rhs.getAppArgs[3]? == some set' then
-              return none
-            let statement ← mkForallFVars (ys ++ #[x]) (mkApp2 (mkConst ``Iff) lhs rhs)
-            let proof ← mkLambdaFVars (ys ++ #[x]) (mkApp (mkConst ``Iff.refl) lhs)
-            unless ← isDefEq (← inferType proof) statement do return none
-            return some (statement, proof)
-        if let some (statement, proof) := equation? then
-          let index := (← found.get).size
-          found.modify (·.push { name := Name.mkSimple s!"membership_unfolding_{index}", statement,
-                                 proof? := some (← mkExpectedTypeHint proof statement) })
-      catch _ => saved.restore
+      if e.isAppOfArity ``Membership.mem 5 then
+        let args := e.getAppArgs
+        -- Also a set behind an abbreviation (`SetRel α β := Set (α × β)`).
+        if args[2]!.isAppOf `SetLike.instMembership ||
+            (← try pure ((← whnfR args[1]!).isAppOf `Set) catch _ => pure false) then
+          unfold args[3]!
+        return .continue
+      if e.getAppFn.isConst then
+        let type? ← try some <$> inferType e catch _ => pure none
+        if let some type := type? then
+          unless (← isProp type) || type.isForall do
+            if (← elementType? type).isSome then unfold e
       return .continue)
   found.get
 
@@ -718,6 +1034,23 @@ private partial def binderMatches (source : Source) (levelParams : List Name) (n
         (isDefEq (mkAppN fn (pattern.getAppArgs.extract 0 m)) (mkAppN fn (g.getAppArgs.extract 0 m)))
       if ok then
         search (i + 1) true
+      else
+        -- The term arguments may differ (`Pi.single i x i` of
+        -- `Pi.single_eq_same` against the goal's `Pi.single i x j`); the
+        -- prefix up to the last argument mentioning a type binder still
+        -- determines those, and the term binders stay quantified.
+        saved.restore
+        let pending ← required.filterM fun v => return (← instantiateMVars v).hasMVar
+        let pendingIds := pending.filterMap fun v => if let .mvar m := v then some m else none
+        let args ← pattern.getAppArgs.extract 0 m |>.mapM instantiateMVars
+        let mentionsRequired (e : Expr) :=
+          (e.find? fun s => match s with | .mvar m => pendingIds.contains m | _ => false).isSome
+        if let some j := (List.range m).reverse.find? (mentionsRequired args[·]!) then
+          if j + 1 < m then
+            attempts.modify (· - 1)
+            if ← withTransparency .instances
+                (isDefEq (mkAppN fn (args.extract 0 (j + 1))) (mkAppN fn (g.getAppArgs.extract 0 (j + 1)))) then
+              search (i + 1) true
       saved.restore
     search (i + 1) matched
   search 0 false

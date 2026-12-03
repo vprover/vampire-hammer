@@ -23,8 +23,10 @@ is a number, a string, or `true`/`false`, as the option requires.
 arguments. They log the TPTP problem, Vampire's SZS status, and the
 decoded and validated proof, respectively, without closing the goal.
 
-Set `trace.vampire` for diagnostics and `vampire.outputPath` to keep the
-TPTP input and Vampire's output.
+Set `trace.vampire.routes` to see the assertions each search received,
+the local hypotheses that were omitted or contain opaque terms, the Lean
+statements of specialized lemmas, and the stage where a route failed.
+Set `vampire.outputPath` to keep the TPTP input and Vampire's output.
 
 ## Options
 
@@ -45,6 +47,8 @@ TPTP input and Vampire's output.
 | `vampire.dataWitnesses` | `true` | Instantiate data arguments of explicit premises with non-proposition hints and local data |
 | `vampire.decomposeGoals` | `true` | Try bounded constructor and extensionality decomposition after the original export attempt |
 | `vampire.decompositionGoalLimit` | `8` | Maximum generated subgoals in structural goal preparation |
+| `vampire.decompositionProcessors` | `50` | With `parallel`, a goal the decomposition can split races it against the main attempt from the start. The decomposition gets this percentage of the processors first (rounded up), and the main attempt the rest (at least one). Both may use the whole `timeLimit`. |
+| `vampire.decompositionReserve` | `30` | In sequential search with a finite `timeLimit`, percentage of the search budget held back from the main attempt when the goal can be decomposed. The branches get the reserve and the main attempt's unspent time, divided equally among those still to prove. |
 | `vampire.deferInhabitants` | `true` | Assume `Nonempty α` for a type variable without inhabitant and discharge the assumption only if the proof uses it |
 | `vampire.definitionLemmas` | `false` | Include compiler-generated defining equations in bounded premise discovery |
 | `vampire.definitionalInverses` | `true` | Add `∀ x, g (f x) = x` for unary functions of the instantiated problem that are inverse by definitional unfolding |
@@ -59,7 +63,9 @@ TPTP input and Vampire's output.
 | `vampire.irEncoding` | `true` | vampire: also search a ground higher-order problem in its first-order (TF0) encoding |
 | `vampire.irEncodingFirst` | `false` | vampire: try the first-order encoding of a higher-order problem before the native rendering |
 | `vampire.irGroundUniverses` | `false` | vampire: make a problem whose sorts span several universes ground before the search, instead of searching it in universe-free TF1 and making the proof ground afterwards |
-| `vampire.irInstanceMode` | `"equations"` | vampire with irInstances: "equations" keeps facts polymorphic and exports the definitional equalities between instance terms (proved by rfl); "monomorphize" instantiates facts with instance arguments where they meet the problem and specializes constants to their ground instances |
+| `vampire.irEquationsAttempt` | `true` | vampire with irInstanceMode "monomorphize": also search the "equations" export of the goal, racing the other renderings in parallel mode and after they fail otherwise |
+| `vampire.irEquationsShare` | `30` | vampire with irEquationsAttempt in sequential mode: percentage of the search budget the other renderings leave for the "equations" export |
+| `vampire.irInstanceMode` | `"monomorphize"` | vampire with irInstances: "monomorphize" instantiates facts with instance arguments where they meet the problem and specializes constants to their ground instances; "equations" keeps facts polymorphic and exports the definitional equalities between instance terms (proved by rfl) |
 | `vampire.irInstances` | `true` | vampire: monomorphize facts with instance arguments where they meet the problem, canonicalize instances, and specialize constants to their ground instance arguments |
 | `vampire.irNaming` | `8` | Vampire's formula-naming threshold for `vampire` (0 disables naming) |
 | `vampire.irOptions` | `""` | Additional Vampire options for `vampire`, separated by spaces |
@@ -70,18 +76,22 @@ TPTP input and Vampire's output.
 | `vampire.objectLaws` | `false` | Instantiate object-quantified local laws at the problem's objects (experimental) |
 | `vampire.outputPath` | `""` | If set, save the TPTP input here and raw Vampire output beside it |
 | `vampire.parallel` | `true` | Race native HO and checked FO search after shared monomorphization, and concurrently try goal decomposition when enabled; overrides routedSlices |
-| `vampire.portfolioCores` | `0` | Maximum workers per FO portfolio (0 fills its processor allocation); parallel search reserves one processor for HO and divides processors between direct and split searches |
+| `vampire.portfolioCores` | `0` | Maximum workers per portfolio (0 fills its processor allocation); parallel search gives each HO attempt one processor and divides the rest between direct and split searches |
+| `vampire.routedSlices` | `true` | In sequential search with a finite `timeLimit`, time-slice a problem with both higher- and first-order renderings: native HO gets `sliceHoFirst` percent first, FO gets `sliceFo` percent plus what HO left unspent, and HO searches again with extensionality by abstraction and the rest only if FO ended early (a finite model, `GaveUp` or another failure, not a timeout) |
 | `vampire.projectionDefinitions` | `true` | Add the defining equations of structure projections applied to definitions whose body is a structure literal |
 | `vampire.relativizeSubtypes` | `true` | Relativize quantifiers over subtypes to their base type |
 | `vampire.satLratReplayLimit` | `4096` | SAT trail node budget for checked LRAT reflection (0 disables it) |
 | `vampire.satReplayLimit` | `96` | SAT replay node budget before falling back to bv_decide (0 disables replay) |
 | `vampire.siblingLemmaLimit` | `16` | Maximum automatically selected sibling theorem instances |
 | `vampire.siblingLemmas` | `false` | Select plain environment theorems whose statements mention propositions of the source problem |
+| `vampire.sliceFo` | `80` | Percentage of the search budget for the FO slice of `routedSlices` (plus unspent time of the first HO slice) |
+| `vampire.sliceHoFirst` | `20` | Percentage of the search budget for the first native HO slice of `routedSlices` |
 | `vampire.structural` | `true` | reconstruct preprocessing steps and AVATAR splits structurally before falling back to the simp-based tactics |
 | `vampire.suggestedLemmas` | `0` | Maximum theorems taken from Lean's library-suggestion engine (0 disables) |
-| `vampire.timeLimit` | `10` | External proof-search allowance in seconds, per attempt in parallel mode and shared in sequential mode (0 means unlimited; sequential routedSlices requires a positive budget) |
+| `vampire.timeLimit` | `10` | External proof-search allowance in seconds, per attempt in parallel mode and shared by all searches of a call in sequential mode, measured as Vampire run time (0 means unlimited; `routedSlices` and `decompositionReserve` require a positive budget) |
+| `vampire.focusedSearch` | `true` | Try local and specialized premises first, with at most one second of the search budget. Skip this pass when at most one second is left. Time it leaves unspent stays with the wider search. |
 | `vampire.unfoldingPlan` | `true` | Decide once per problem which definitions to unfold and unfold them in every fact (see `VampireHammer.UnfoldingPlan`), instead of within each fact separately |
-| `vampire.use_portfolio` | `true` | Use Vampire portfolio mode for first-order problems |
+| `vampire.use_portfolio` | `true` | Use Vampire portfolio mode, for first- and higher-order problems |
 
 ## Internal options
 

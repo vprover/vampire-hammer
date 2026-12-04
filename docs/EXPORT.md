@@ -100,7 +100,9 @@ never applies. Before translation:
 * **Type families** (`Fibers.encode`): a goal over `β : α → Type` is rewritten
   over `PSigma β`.
 * **Type binders first** (`Instances.hoistTypeBinders`), so that they become type
-  parameters.
+  parameters. Instance binders over those types only (`[Preorder α]` after
+  `a b : α`) move up with them, so that monomorphization, which only looks
+  at the leading type and instance binders, sees them too.
 * **Monomorphization** (default, `Instances.monomorphize`): each polymorphic
   fact is instantiated at the instance prefixes it matches (at most 8), and
   a ground instance prefix becomes one symbol (`c0_hAdd`).
@@ -123,7 +125,8 @@ equations between their instance terms and the problem's instead. It is the
   constant whose meaning is that Lean term. An atom that is an instance of an
   existing atom family is that family applied, so `(a, b) ∈ R` of a
   hypothesis and `fun b => (a, b) ∈ R` of a lemma meet. Facts with binders
-  are therefore translated first;
+  (λs, dependent `∀`) are therefore translated first; if that order drops
+  facts that the given order would keep, the given order is used;
 * sets stay an opaque sort `Set α` with a membership predicate (unless
   `vampire.irSetsAsPredicates`).
 
@@ -161,7 +164,33 @@ The prover does not see definitional unfolding. Over the ground facts
 
   The explicit arguments are generalized. When the unfolding applies a
   closed bundled map, the closed occurrence is also exported with that map
-  reduced (`x ∈ mker (fst M N) ↔ x.1 = 0`).
+  reduced (`x ∈ mker (fst M N) ↔ x.1 = 0`). Unfolding stops at a membership
+  of another kind (`Multiset`, `Finset`), so that it never opens a
+  quotient.
+* **Definition equations** (`Instances.definitionEquations`, option
+  `vampire.irDefinitionEquations`): for small non-recursive definitions
+  applied in all of the facts above, `∀ ā, c ā = unfolded`, proved by `rfl`:
+  `∀ x, id x = x` where the alignment exposes `Equiv.refl α x` as `id x`.
+  Excluded are connectives the IR has built in (`ite`, `¬`, `≠`),
+  instances, projections, class operations, matchers and recursors, unfoldings that are λs, wrappers of an argument
+  (`Set.ofPred p`), and structures of functions or proofs. A definition the
+  negated goal uses only gets its closed occurrences. At most 16.
+
+* **Equation closure** (`Instances.equationClosure`, option
+  `vampire.irEquationClosure`): Lean's equation lemmas (`getEqnsFor?`) of
+  every definition all of the facts above apply, at the occurrence's type
+  and instance arguments: `(Int.ofNat n).neg = Int.negOfNat n`,
+  `(a :: as).head! = a`, `x.add b.succ = (x.add b).succ`. This includes
+  definitions by `match` and recursive ones. A class operation at a
+  concrete instance gets the step into its implementation when that has
+  equations (`-x = Int.neg x` at `ℤ`, `a + b = Nat.add a b`). The
+  definitions the equations introduce follow, for up to 3 rounds. Then the
+  closed values of inductive types in all of these get their constructor
+  form (`-1 = Int.negSucc 0`, `2 = Nat.succ 1` when `Nat.succ` occurs), so
+  that equations on constructors apply. Equations whose sides are typed
+  through different spellings of a type (`Multiset.ofList = Quot.mk _`),
+  that end in a `panic`, or that build structures of functions or proofs
+  are left out. At most 128.
 
 The problem is then translated again with these facts, so that all share one
 signature.
@@ -210,7 +239,7 @@ With `set_option trace.vampire true` and `set_option trace.vampire.routes true`:
 | `focused route/tf0 received 3 assertions: […]` | the facts that reached Vampire on that route |
 | `… dropped X during export: …` | a fact failed translation or the faithfulness check |
 | `dropped alignment fact X: …` | a generated ground fact failed translation |
-| `N definition alignment and coercion facts, N instance unfoldings, N membership unfoldings` | the ground facts of a wide export |
+| `N definition alignment and coercion facts, N instance unfoldings, N membership unfoldings, N definition equations` | the ground facts of a wide export |
 | `IR sum facts: […]`, `IR datatype laws: […]`, `IR structure laws: […]` | the generated laws |
 | `IR monomorphization: X: 0 instance(s)` | a polymorphic premise met nothing in the problem |
 | `exported h as f1 with opaque terms […]` | a hypothesis went through atoms |

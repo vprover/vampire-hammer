@@ -209,8 +209,8 @@ def translateInOrder (sources : Array Source) (config : ReifyConfig := {}) (fixe
 only if that atom exists when the term is reified (`IsMulCommutative ↥S` of a
 hypothesis is the premise's `fun S => IsMulCommutative ↥S` at `S`), so the
 quantified sources are reified first; the facts keep their order. If that
-rejects more of the negated goal or of the ground facts than the given order,
-the given order is used. -/
+rejects the negated goal or a ground fact, the given order is translated as
+well and used if it rejects fewer. -/
 def translate (sources : Array Source) (config : ReifyConfig := {}) (fixedLevels : List Name := [])
     : MetaM Translation := do
   -- Also a binder inside: the `∃ b, (a, b) ∈ R ∧ …` of an instantiated
@@ -233,7 +233,11 @@ def translate (sources : Array Source) (config : ReifyConfig := {}) (fixedLevels
   let first ← try some <$> translateInOrder reordered config fixedLevels
     catch ex => if ex.isInterrupt || ex.isRuntime then throw ex else pure none
   if let some t := first then
-    if t.rejected.isEmpty then return restore t
+    -- The given order is translated too only if the reordered one lost the
+    -- negated goal or a fact without binders: a second translation of every
+    -- fact is expensive, and the order matters most for those.
+    let (t₁, t₂, _) := cost t
+    if t.rejected.isEmpty || (t₁ == 0 && t₂ == 0) then return restore t
   let afterFirst ← saveState
   saved.restore
   let given ← translateInOrder sources config fixedLevels
@@ -566,9 +570,24 @@ private def alignedFacts (problem : Problem) (labels : Std.HashMap Name String)
       let aligned ← try Export.DefinitionAlignment.extend lemmas catch _ => pure #[]
       let coercions ← try Export.CoercionNormalization.extend lemmas catch _ => pure #[]
       pure (aligned ++ coercions)
+  let extra := extra.map sourceOf
+  -- Small definitions all these facts expose (`id x`, which the alignment's
+  -- `Equiv.refl α x = id x` does), with their equations.
+  let goals := ground.filterMap fun fact =>
+    if fact.role == .negatedConjecture then some ({ name := fact.name, statement := fact.statement } : Source)
+    else none
+  let definitionEquations ← if vampire.irDefinitionEquations.get (← getOptions) then
+      Instances.definitionEquations (facts ++ unfoldings ++ memberships ++ extra) goals
+    else pure #[]
+  -- Lean's equations of every definition all these facts apply, and the
+  -- constructor forms of their closed values.
+  let closure ← if vampire.irEquationClosure.get (← getOptions) then
+      Instances.equationClosure (facts ++ unfoldings ++ memberships ++ extra ++ definitionEquations)
+    else pure #[]
   trace[vampire] "vampire: {extra.size} definition alignment and coercion facts, \
-    {unfoldings.size} instance unfoldings, {memberships.size} membership unfoldings"
-  return unfoldings ++ memberships ++ extra.map sourceOf
+    {unfoldings.size} instance unfoldings, {memberships.size} membership \
+    unfoldings, {definitionEquations.size} definition equations, {closure.size} equation closure facts"
+  return unfoldings ++ memberships ++ extra ++ definitionEquations ++ closure
 
 private partial def reflexiveFact (body : Tm) : Bool :=
   match body.getAppFnArgs with

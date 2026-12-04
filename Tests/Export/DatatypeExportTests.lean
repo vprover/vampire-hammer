@@ -73,6 +73,7 @@ tff(datatype_t0_DTree, datatype, t0_DTree: [c3_leaf, c1_node]).
 warning: declaration uses `sorry`
 -/
 #guard_msgs in
+set_option vampire.irEquationClosure false in
 example (t : DTree) : 0 < t.size := by
   vampire_export only [dtree_size_node]
   sorry
@@ -105,6 +106,7 @@ warning: declaration uses `sorry`
 -/
 #guard_msgs in
 set_option vampire.irInstances false in
+set_option vampire.irEquationClosure false in
 example {α : Type} [Nonempty α] (xs : List α) : dapp xs [] = xs := by
   vampire_export only [dapp_nil, dapp_cons]
   sorry

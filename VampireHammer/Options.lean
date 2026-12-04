@@ -88,6 +88,18 @@ register_option vampire.irAlignDefinitions : Bool := {
   descr := "vampire: add definition alignment and coercion facts over the ground facts (expanded copies, defining equations, definitional inverses)"
 }
 
+register_option vampire.irDefinitionEquations : Bool := {
+  defValue := true
+  descr := "vampire: add the defining equations of small non-recursive definitions in the ground facts that nothing else defines (`id x = x`)"
+}
+
+register_option vampire.irEquationClosure : Bool := {
+  defValue := true
+  descr := "vampire: add Lean's equation lemmas of the definitions the ground facts apply (also behind a \
+    concrete instance: `-x` at `ℤ` is `Int.neg x`), closed under the definitions they introduce, and the \
+    constructor forms of closed values (`-1 = Int.negSucc 0`, `2 = Nat.succ 1`)"
+}
+
 register_option vampire.irGroundUniverses : Bool := {
   defValue := false
   descr := "vampire: make a problem whose sorts span several universes ground before the search, instead of searching it in universe-free TF1 and making the proof ground afterwards"

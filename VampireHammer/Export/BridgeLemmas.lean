@@ -34,6 +34,29 @@ private partial def conclusions (proof : Expr) (parameters : Array Expr) (fuel :
     return result.push (← directional ``Iff.mp) |>.push (← directional ``Iff.mpr)
   return result
 
+private def hasInstanceBinder : Expr → Bool
+  | .forallE _ _ body binder => binder == .instImplicit || hasInstanceBinder body
+  | .mdata _ body => hasInstanceBinder body
+  | _ => false
+
+/-- Instantiate a selected premise at a known proposition. Its remaining
+parameters must be typeclass dictionaries; this does not search for proofs
+of an implication's hypotheses. -/
+private def instantiateInstancePremise? (hypothesis statement target : Expr) :
+    MetaM (Option Expr) := do
+  let (parameters, binders, conclusion) ← forallMetaTelescope statement
+  unless parameters.size ≤ 16 && (← isDefEq conclusion target) do return none
+  for (parameter, binder) in parameters.zip binders do
+    let parameter ← instantiateMVars parameter
+    unless parameter.isMVar do continue
+    unless binder == .instImplicit do return none
+    let domain ← instantiateMVars (← inferType parameter)
+    if domain.hasMVar then return none
+    let .some dictionary ← trySynthInstance domain | return none
+    parameter.mvarId!.assign dictionary
+  let proof ← instantiateMVars (mkAppN hypothesis parameters)
+  return if proof.hasMVar then none else some proof
+
 /-- Match selected hypotheses in binder order. Backtrack if a later hypothesis
 needs a different instantiation of an earlier parameter. -/
 private partial def discharge (parameters : Array Expr) (index : Nat)
@@ -44,7 +67,7 @@ private partial def discharge (parameters : Array Expr) (index : Nat)
     return ← AttributeLemmas.closeParameters parameters 0 proof
   let argument ← instantiateMVars parameters[index]!
   if argument.isMVar then
-    let type ← inferType argument
+    let type ← instantiateMVars (← inferType argument)
     if ← isProp type then
       for (hypothesis, statement) in hypotheses do
         if (← steps.get) == 0 then break
@@ -56,6 +79,20 @@ private partial def discharge (parameters : Array Expr) (index : Nat)
                 true requireHypothesis steps then
               return some result
         saved.restore
+      if !type.hasMVar then
+        for (hypothesis, statement) in hypotheses do
+          if (← steps.get) == 0 then break
+          unless hasInstanceBinder statement do continue
+          steps.modify (· - 1)
+          let saved ← saveState
+          let budget ← SearchBudget.create 64
+          let specialized ← budget.run (instantiateInstancePremise? hypothesis statement type)
+          if let some (some specialized) := specialized then
+            argument.mvarId!.assign specialized
+            if let some result ← discharge parameters (index + 1) hypotheses proof
+                true requireHypothesis steps then
+              return some result
+          saved.restore
     -- Discovered lemmas must fully discharge their logical premises. Supplied
     -- lemmas can still be useful with some parameters left quantified.
     if requireHypothesis && (← isProp type) then return none

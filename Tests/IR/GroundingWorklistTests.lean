@@ -1,0 +1,76 @@
+import VampireHammer.IR.Instances
+
+open Lean Meta VampireHammer.IR
+
+namespace GroundingWorklistTests
+
+axiom a : (n : Nat) → Fin n → Prop
+axiom b : (n : Nat) → Fin n → Prop
+axiom c : (n : Nat) → Fin n → Prop
+axiom g : Prop
+axiom x : Fin 1
+axiom start : a 1 x
+axiom ab (n : Nat) (y : Fin n) : a n y → b n y
+axiom bc (n : Nat) (y : Fin n) : b n y → c n y
+axiom cg (n : Nat) (y : Fin n) : c n y → g
+
+axiom z : Fin 2
+axiom kickoff : (n : Nat) → Fin n → Prop
+axiom start₂ : kickoff 2 z
+axiom bridge (n : Nat) (y : Fin n) : kickoff n y → a n y
+
+private def source (name : Name) : MetaM Source := do
+  return {name, statement := (← getConstInfo name).type, proof? := some (mkConst name)}
+
+private def checkGrounded (facts : Array Source) : MetaM Unit := do
+  for fact in facts do
+    let some proof := fact.proof? | throwError "expected proof for {fact.name}"
+    unless ← isDefEq (← inferType proof) fact.statement do
+      throwError "invalid proof for {fact.name}"
+
+run_meta do
+  let orders := #[#[``cg, ``bc, ``ab], #[``cg, ``ab, ``bc], #[``bc, ``cg, ``ab],
+    #[``bc, ``ab, ``cg], #[``ab, ``cg, ``bc], #[``ab, ``bc, ``cg]]
+  for (order, legacyGrounds) in orders.zip #[false, true, false, false, true, true] do
+    let sources ← (order.push ``start).mapM source
+    for (mode, expected) in #[("worklist", true), ("current", legacyGrounds), ("extra", true)] do
+      let facts ← Instances.groundUnrepresentable sources [] (mode := mode)
+      checkGrounded facts
+      if facts.any (·.name == ``cg) == expected then
+        throwError "grounding mode {mode} did not produce the expected result for {order}"
+  let sources ← (orders[0]!.push ``start).mapM source
+  let facts ← withOptions (vampire.irGroundingRetryLimit.set · 0) <|
+    Instances.groundUnrepresentable sources []
+  unless facts.any (·.name == ``cg) do
+    throwError "grounding ignored the retry limit"
+
+-- The first sweep grounds `ab` using `x`. A later rule publishes the
+-- application that permits a second instance using `z`.
+run_meta do
+  let sources ← #[``ab, ``bridge, ``start, ``start₂].mapM source
+  let facts ← Instances.groundUnrepresentable sources []
+  checkGrounded facts
+  for y in [``x, ``z] do
+    let expected ← inferType (mkApp2 (mkConst ``ab)
+      (mkNatLit (if y == ``x then 1 else 2)) (mkConst y))
+    let matching ← facts.filterM fun fact => isDefEq fact.statement expected
+    unless matching.size == 1 do
+      throwError "expected exactly one specialization of ab at {y}"
+
+opaque family : Unit → Type := fun _ => Nat
+axiom sectionValue : (i : Unit) → family i
+opaque sectionAnchor {B : Unit → Type} : ((i : Unit) → B i) → Prop
+axiom sectionLaw {B : Unit → Type} (f : (i : Unit) → B i) : sectionAnchor f
+axiom sectionSeed : sectionAnchor sectionValue
+
+run_meta do
+  let sources ← #[``sectionLaw, ``sectionSeed].mapM source
+  for guarded in [true, false] do
+    let grounded ← withOptions (vampire.irGuardedSections.set · guarded) <|
+      Instances.groundUnrepresentable sources [] (limit := 1)
+    checkGrounded grounded
+    unless grounded.size == (if guarded then 3 else 2) && grounded[0]!.name != ``sectionLaw &&
+        !grounded[0]!.statement.isForall && grounded.any (·.statement.isForall) == guarded do
+      throwError "expected a specific instance and an additional section variant when enabled"
+
+end GroundingWorklistTests

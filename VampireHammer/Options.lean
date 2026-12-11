@@ -63,6 +63,31 @@ register_option vampire.irInstanceMode : String := {
   descr := "vampire with irInstances: \"monomorphize\" instantiates facts with instance arguments where they meet the problem and specializes constants to their ground instances; \"equations\" keeps facts polymorphic and exports the definitional equalities between instance terms (proved by rfl)"
 }
 
+register_option vampire.irGroundingMode : String := {
+  defValue := "worklist"
+  descr := "Dependent premise grounding: worklist revisits premises when relevant applications appear, current runs the original two passes, and extra runs those two passes twice"
+}
+
+register_option vampire.irGroundingRetryLimit : Nat := {
+  defValue := 128
+  descr := "Maximum premise revisits after the first worklist pass for dependent premise grounding"
+}
+
+register_option vampire.irGuardedCarriers : Bool := {
+  defValue := true
+  descr := "Relativize supported indexed quantifiers to guarded first-order carriers"
+}
+
+register_option vampire.irGuardedSections : Bool := {
+  defValue := true
+  descr := "Encode quantification over dependent functions using guarded sections of packed fibers"
+}
+
+register_option vampire.irIndexedInversion : Bool := {
+  defValue := true
+  descr := "Export Lean-certified constructor exhaustiveness at observed indexed types and pass constructor witnesses to replay"
+}
+
 register_option vampire.irEraseInstanceSorts : Bool := {
   defValue := false
   descr := "vampire with irInstanceMode \"equations\": sorts do not depend on instances (`@MulAction G α inst` is the sort `MulAction(G, α)`), so a fact over dependent instance binders (`[Group G] [MulAction G α]`) stays polymorphic; replay recovers each instance from the instance terms recorded with the symbols (`IR.Annotations`) or by unification within its step"
@@ -107,6 +132,11 @@ register_option vampire.irEquationClosure : Bool := {
 register_option vampire.irGroundUniverses : Bool := {
   defValue := false
   descr := "vampire: make a problem whose sorts span several universes ground before the search, instead of searching it in universe-free TF1 and making the proof ground afterwards"
+}
+
+register_option vampire.irProofDirectedGrounding : Bool := {
+  defValue := true
+  descr := "After a mixed-universe polymorphic refutation, briefly try grounding and reproving from its cited facts before using the full problem"
 }
 
 register_option vampire.irOptions : String := {

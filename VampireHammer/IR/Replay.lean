@@ -1422,12 +1422,18 @@ private def problemEvidence (problem : Problem) (output : Output) (inhabitants :
            candidates := (← Export.Internal.localWitnessCandidates) ++
              (← signatureCandidates problem output) }
 
+private def withOnlyProofLocals (problem : Problem) (inhabitants : Array Expr) (action : MetaM α) :
+    MetaM α := do
+  unless vampire.onlyFacts.get (← getOptions) do return ← action
+  let roots := inhabitants ++ problem.facts.flatMap (fun fact => #[fact.statement] ++ fact.proof?.toArray)
+  withErasedFVars (← Export.Internal.onlyExcludedProofs roots (keepNonemptyInstances := true)) action
+
 /-- The ground sorts of a rendered problem whose real types replay cannot show
 to be nonempty (no instance, hint or local evidence). A proof that needs
 their inhabitants declines; the frontend can then assume them nonempty and
 discharge the empty case separately (`EmptyDomains`). -/
 def missingSorts (problem : Problem) (output : Output) (inhabitants : Array Expr := #[]) :
-    MetaM (Array Expr) := do
+    MetaM (Array Expr) := withOnlyProofLocals problem inhabitants do
   let evidence ← problemEvidence problem output inhabitants
   let mut missing := #[]
   for (_, c, args) in output.sorts do
@@ -1484,7 +1490,8 @@ private partial def withLaws (local_ : Resolver) (laws : Array Fact) (i : Nat) (
 `False` in the current local context. The facts used must carry proofs;
 `fixedLevels` are the universe parameters of the current declaration. -/
 def replay (problem : Problem) (output : Output) (proof : DecodedProof)
-    (fixedLevels : List Name := []) (inhabitants : Array Expr := #[]) : MetaM Expr := do
+    (fixedLevels : List Name := []) (inhabitants : Array Expr := #[]) : MetaM Expr :=
+  withOnlyProofLocals problem inhabitants do
   let cited := (proof.steps.filterMap (·.fact?)).toList.eraseDups.toArray
   -- A choice instance for an input symbol (`--choice_reasoning`) uses that
   -- symbol's defining fact, which Vampire deletes without citing it: bind

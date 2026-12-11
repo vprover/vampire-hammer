@@ -186,28 +186,32 @@ private def mentioned (statements : Array Expr) (limit : Nat) (recursive : Bool 
   found.get
 
 /-- `∃ x̄, body` over the free variables `xs`. -/
-private def mkExistsFVars (xs : Array Expr) (body : Expr) : MetaM Expr := do
+def mkExistsFVars (xs : Array Expr) (body : Expr) : MetaM Expr := do
   let mut result := body
   for x in xs.reverse do
     result ← mkAppM ``Exists #[← mkLambdaFVars #[x] result]
   return result
 
-/-- A proof of `target`, an existential `∃ z̄, value = c z̄`, with the
-witnesses `ws`: `Exists.intro` against the target's own predicate, then
-`rfl`. -/
-private def introWitnesses (target : Expr) (ws : List Expr) : MetaM Expr := do
+/-- Introduce the witnesses of an existential, then prove its instantiated
+body using `finish`. -/
+def introExistsWitnesses (target : Expr) (ws : List Expr) (finish : Expr → MetaM Expr) :
+    MetaM Expr := do
   match ws with
-  | [] =>
-    let some (_, lhs, _) := target.eq? | throwError "not an equation: {target}"
-    mkExpectedTypeHint (← mkEqRefl lhs) target
+  | [] => finish target
   | w :: rest =>
     let .app (.app (.const ``Exists [u]) α) predicate := target
       | throwError "not an existential: {target}"
-    let proof ← introWitnesses (predicate.beta #[w]).headBeta rest
+    let proof ← introExistsWitnesses (predicate.beta #[w]).headBeta rest finish
     return mkApp4 (.const ``Exists.intro [u]) α predicate w proof
 
+/-- Prove `∃ z̄, value = c z̄` with witnesses `ws` and reflexivity. -/
+def introWitnesses (target : Expr) (ws : List Expr) : MetaM Expr :=
+  introExistsWitnesses target ws fun target => do
+    let some (_, lhs, _) := target.eq? | throwError "not an equation: {target}"
+    mkExpectedTypeHint (← mkEqRefl lhs) target
+
 /-- `p₁ ∨ (p₂ ∨ … ∨ pₙ)` for nonempty `parts`. -/
-private def rightOr (parts : Array Expr) : Expr := Id.run do
+def rightOr (parts : Array Expr) : Expr := Id.run do
   let mut result := parts.back!
   for part in (parts.extract 0 (parts.size - 1)).reverse do
     result := mkApp2 (mkConst ``Or) part result
@@ -273,6 +277,81 @@ def sumFacts (sources : Array Source) (limit : Nat := 4) : MetaM (Array Source) 
       result := result ++ ((← distinctnessLaws info) ++ (← injectivityLaws info)).map asAxiom
     catch _ => saved.restore
   trace[vampire] "IR sum facts: {result.map (·.name)}"
+  return result
+
+private structure ObservedEquality where
+  statement : Expr
+  type : Expr
+  lhs : Expr
+  rhs : Expr
+
+private def hasPackedPayload (e : Expr) : Bool :=
+  (e.find? fun part => match part with
+    | .proj n 1 _ => n == ``Sigma || n == ``PSigma
+    | _ => part.isConstOf ``Sigma.snd || part.isConstOf ``PSigma.snd).isSome
+
+private def certifyEqualityFact (name : Name) (statement : Expr) (build : MetaM Expr) :
+    MetaM (Option Source) := do
+  let saved ← saveState
+  try
+    let proof ← instantiateMVars (← build)
+    if !proof.hasMVar && (← isDefEq (← inferType proof) statement) then
+      Meta.check proof
+      return some {name, statement, proof? := some proof}
+  catch ex =>
+    if ex.isInterrupt then throw ex
+  saved.restore
+  return none
+
+/-- Preserve the constructor and projection congruence of packed indexed
+pairs. The dependent payload can be compared heterogeneously at
+construction, or projected to a common carrier before being compared. -/
+def packedEqualityFacts (sources : Array Source) (limit : Nat := 8) : MetaM (Array Source) := do
+  let heterogeneous := sources.any fun s => (s.statement.find? (·.isConstOf ``HEq)).isSome
+  unless heterogeneous || sources.any (hasPackedPayload ·.statement) do return #[]
+  let observed ← IO.mkRef (#[] : Array ObservedEquality)
+  let observationLimit := 4 * limit
+  for source in sources do
+    if (← observed.get).size ≥ observationLimit then break
+    source.statement.forEach fun e => do
+      let candidates ← observed.get
+      if candidates.size ≥ observationLimit || e.hasLooseBVars || e.hasMVar then return
+      let some (type, lhs, rhs) := e.eq? | return
+      unless candidates.any (·.statement == e) do
+        observed.modify (·.push {statement := e, type, lhs, rhs})
+  let equations ← observed.get
+  let mut result := #[]
+  for eq in equations do
+    if result.size ≥ limit then break
+    unless eq.type.isAppOfArity ``PSigma 2 || eq.type.isAppOfArity ``Sigma 2 do continue
+    if heterogeneous then
+      let sigma := eq.type.isAppOf ``Sigma
+      let ctor := if sigma then ``Sigma.mk else ``PSigma.mk
+      if eq.lhs.isAppOfArity ctor 4 && eq.rhs.isAppOfArity ctor 4 then
+        let tags ← mkEq eq.lhs.appFn!.appArg! eq.rhs.appFn!.appArg!
+        let payloads ← mkHEq eq.lhs.appArg! eq.rhs.appArg!
+        let statement ← mkArrow tags (← mkArrow payloads eq.statement)
+        let name := (`packed_constructor_congruence).appendIndexAfter result.size
+        let theoremName := if sigma then ``Sigma.ext else ``PSigma.ext
+        if let some fact ← certifyEqualityFact name statement
+            (mkAppOptM theoremName #[none, none, eq.lhs, eq.rhs]) then
+          result := result.push fact
+    for projected in equations do
+      if result.size ≥ limit then break
+      unless hasPackedPayload projected.lhs && hasPackedPayload projected.rhs do continue
+      unless (projected.lhs.find? (· == eq.lhs)).isSome &&
+          (projected.rhs.find? (· == eq.rhs)).isSome do continue
+      let statement ← mkArrow eq.statement projected.statement
+      let name := (`packed_projection_congruence).appendIndexAfter result.size
+      if let some fact ← certifyEqualityFact name statement (do
+          let projection ← withLocalDeclD `packed eq.type fun packed => do
+            let lhs := projected.lhs.replace fun e => if e == eq.lhs then some packed else none
+            let rhs := projected.rhs.replace fun e => if e == eq.rhs then some packed else none
+            unless ← isDefEq lhs rhs do throwError "different projections of the packed pair"
+            mkLambdaFVars #[packed] lhs
+          mkAppOptM ``congrArg #[none, none, eq.lhs, eq.rhs, projection]) then
+        result := result.push fact
+  trace[vampire] "IR packed equality: {result.map (·.name)}"
   return result
 
 /-- The laws of the (at most `limit`) datatypes the sources mention, with the

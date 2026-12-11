@@ -60,6 +60,7 @@ Vampire build.
 
 - [Examples](Examples/) and [tests](Tests/).
 - [Pipeline](docs/PIPELINE_OVERVIEW.md) and [module map](VampireHammer/README.md).
+- [Premise export](docs/EXPORT.md) and [fixed-premise evaluation](Tests/testdata/fixed-premises/README.md).
 - [Higher-order support](docs/HIGHER_ORDER_SCOPE.md).
 - [IR design](docs/IR_DESIGN.md) and [dependencies](vendor/README.md).
 - [Contributor notes](CONTRIBUTING.md).

@@ -14,7 +14,10 @@ vampire [h] (timeLimit := 20)    -- set `vampire.timeLimit` for this call
 A fact list contains terms (local hypotheses, global theorems, `Nonempty α`
 or `Inhabited α` terms as inhabitants, and other terms as data hints) and `*`
 for all local hypotheses. Without a list, all local hypotheses are used;
-`vampire only` without a list uses none.
+`vampire only` without a list uses none. In this mode, Lean proof replay and
+empty-domain reasoning retain local data and proof dependencies of the goal,
+local data and selected facts. Declared `[Nonempty α]` instances can supply
+data witnesses. Supply other local proofs or `Nonempty` witnesses explicitly.
 
 Any `(name := value)` sets the option `vampire.name` for the call; the value
 is a number, a string, or `true`/`false`, as the option requires.
@@ -51,7 +54,7 @@ Set `vampire.outputPath` to keep the TPTP input and Vampire's output.
 | `vampire.decompositionReserve` | `30` | In sequential search with a finite `timeLimit`, percentage of the search budget held back from the main attempt when the goal can be decomposed. The branches get the reserve and the main attempt's unspent time, divided equally among those still to prove. |
 | `vampire.deferInhabitants` | `true` | Assume `Nonempty α` for a type variable without inhabitant and discharge the assumption only if the proof uses it |
 | `vampire.definitionLemmas` | `false` | Include compiler-generated defining equations in bounded premise discovery |
-| `vampire.definitionalInverses` | `true` | Add `∀ x, g (f x) = x` for unary functions of the instantiated problem that are inverse by definitional unfolding |
+| `vampire.definitionalInverses` | `true` | Within wide definition alignment, export Lean-checked inverse equations for observed unary functions and injectivity facts for eligible constructor projections |
 | `vampire.diagnosticCase` | `""` | Case identity attached to durable diagnostic events in batched benchmarks |
 | `vampire.directProof` | `true` | Try to close the goal from the selected facts without translation before calling Vampire |
 | `vampire.directProofHeartbeats` | `2000` | Shared heartbeat allowance for optional direct proof attempts (0 disables them) |
@@ -60,13 +63,19 @@ Set `vampire.outputPath` to keep the TPTP input and Vampire's output.
 | `vampire.extLemmas` | `true` | Select `@[ext]` theorems at the types of the problem's equations, instantiated at their sides |
 | `vampire.grindMaxHeartbeats` | `100000` | Heartbeat limit (in thousands) for each `grind` fallback step; 0 uses only the enclosing limit |
 | `vampire.instanceDefinitions` | `true` | Add the defining equivalence of proposition-valued class operations whose instance is declared in the current module and reduces to a logical formula |
-| `vampire.irAlignDefinitions` | `true` | vampire: add definition alignment and coercion facts over the ground facts (expanded copies, defining equations, definitional inverses) |
+| `vampire.irAlignDefinitions` | `true` | Enable the post-translation alignment pass over ground facts, including applicable equation, unfolding, coercion, and inverse facts |
 | `vampire.irAlternativeAttempt` | `true` | vampire with irInstances, when a selected fact is polymorphic over a class instance: also search the goal's export in the other irInstanceMode ("monomorphize" behind the default "equations", and the reverse), racing the other renderings in parallel mode and after they fail otherwise |
 | `vampire.irAlternativeShare` | `30` | vampire with irAlternativeAttempt in sequential mode: percentage of the search budget the other renderings leave for the alternative instance mode's export |
 | `vampire.irEncoding` | `true` | vampire: also search a ground higher-order problem in its first-order (TF0) encoding |
 | `vampire.irEncodingFirst` | `false` | vampire: try the first-order encoding of a higher-order problem before the native rendering |
+| `vampire.irGroundingMode` | `"worklist"` | Ground dependent premises with a relevance worklist, the original two passes (`"current"`), or those passes repeated (`"extra"`) |
+| `vampire.irGroundingRetryLimit` | `128` | Maximum worklist premise revisits after the first pass |
 | `vampire.irGroundUniverses` | `false` | vampire: make a problem whose sorts span several universes ground before the search, instead of searching it in universe-free TF1 and making the proof ground afterwards |
+| `vampire.irProofDirectedGrounding` | `true` | Briefly reprove a polymorphic refutation with grounded facts when its universes differ or replay lacks sort inhabitants |
 | `vampire.irEraseInstanceSorts` | `false` | With irInstanceMode "equations": sorts do not depend on instances (`@MulAction G α inst` is the sort `MulAction(G, α)`), so facts over dependent instance binders stay polymorphic; replay recovers each instance from the symbols' recorded instance terms or by unification within its step |
+| `vampire.irGuardedCarriers` | `true` | On the wide route, rewrite supported indexed quantifiers to guarded natural numbers or padded packed carriers |
+| `vampire.irGuardedSections` | `true` | Represent supported dependent functions and predicates on them using guarded sections of packed fibers |
+| `vampire.irIndexedInversion` | `true` | Export checked constructor exhaustiveness at observed indexed types and pass constructor witnesses to replay |
 | `vampire.irInstanceMode` | `"equations"` | vampire with irInstances: "monomorphize" instantiates facts with instance arguments where they meet the problem and specializes constants to their ground instances; "equations" keeps facts polymorphic and exports the definitional equalities between instance terms (proved by rfl) |
 | `vampire.irInstances` | `true` | vampire: monomorphize facts with instance arguments where they meet the problem, canonicalize instances, and specialize constants to their ground instance arguments |
 | `vampire.irNaming` | `8` | Vampire's formula-naming threshold for `vampire` (0 disables naming) |
@@ -82,7 +91,7 @@ Set `vampire.outputPath` to keep the TPTP input and Vampire's output.
 | `vampire.rewriteIndexLemmas` | `true` | Also select equations and equivalences from the whole environment whose side matches a problem term (the index of `rw?`), not only attributed ones |
 | `vampire.rewriteIndexLemmasPerTerm` | `6` | Maximum rewrite-index candidates tried per problem term, the ones sharing most symbols with the problem first |
 | `vampire.routedSlices` | `true` | In sequential search with a finite `timeLimit`, time-slice a problem with both higher- and first-order renderings: native HO gets `sliceHoFirst` percent first, FO gets `sliceFo` percent plus what HO left unspent, and HO searches again with extensionality by abstraction and the rest only if FO ended early (a finite model, `GaveUp` or another failure, not a timeout) |
-| `vampire.projectionDefinitions` | `true` | Add the defining equations of structure projections applied to definitions whose body is a structure literal |
+| `vampire.projectionDefinitions` | `true` | Add defining equations for structure projections and expose subtype data equality on wide routes when its projection computes |
 | `vampire.relativizeSubtypes` | `true` | Relativize quantifiers over subtypes to their base type |
 | `vampire.satLratReplayLimit` | `4096` | SAT trail node budget for checked LRAT reflection (0 disables it) |
 | `vampire.satReplayLimit` | `96` | SAT replay node budget before falling back to bv_decide (0 disables replay) |
@@ -100,6 +109,32 @@ Set `vampire.outputPath` to keep the TPTP input and Vampire's output.
 | `vampire.unfoldMode` | `"grind"` | How definitions reach the prover. `plan`: decide once per problem which definitions to unfold and unfold them in every fact (`VampireHammer.UnfoldingPlan`; with `vampire.unfoldingPlan false`, within each fact separately). `grind`: as `grind` does, unfold only `[reducible]` definitions, in every fact; every other definition stays folded and the prover gets Lean's equation lemmas (`getEqnsFor?`) of the definitions the problem applies |
 | `vampire.unfoldingPlan` | `true` | With `vampire.unfoldMode "plan"`: decide once per problem which definitions to unfold and unfold them in every fact (see `VampireHammer.UnfoldingPlan`), instead of within each fact separately |
 | `vampire.use_portfolio` | `true` | Use Vampire portfolio mode, for first- and higher-order problems |
+
+## Diagnosing definition alignment
+
+`vampire.definitionalInverses` is enabled by default. On the wide route,
+when `vampire.irAlignDefinitions` is enabled, it adds equations of the
+form `∀ x, g (f x) = x` for unary functions found in the instantiated
+problem when Lean checks the composition by definitional equality. It also
+adds checked injectivity facts when a function is definitionally equal to
+the sole field projection of a non-class structure.
+`vampire.irAlignDefinitions` controls the entire alignment pass over ground
+facts, including the equation and coercion stages that have their own settings.
+
+To compare the inverse and projection-injectivity stage for one example,
+keep the selected premises and other options identical across both runs.
+This example runs the wide Vampire search with a fresh query.
+
+```lean
+set_option vampire.directProof false in
+set_option vampire.cache false in
+set_option vampire.focusedSearch false in
+set_option vampire.definitionalInverses false in
+example (xs : List Nat) : xs.reverse.reverse = xs := by
+  vampire only [List.reverse_reverse]
+```
+
+For controlled timings, see the [fixed-premise evaluation guide](../Tests/testdata/fixed-premises/README.md).
 
 ## Internal options
 

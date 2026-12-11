@@ -391,11 +391,39 @@ def assume (goal : MVarId) (type : Expr) : MetaM (MVarId × Expr) := goal.withCo
   let (_, inner) ← inner.intro1
   return (inner, assumed)
 
+/-- Try the empty case with the checked inputs cited by the refutation.
+Use only proof hypotheses from those inputs and the emptiness assumption. -/
+private def closeWithInputs (goal : MVarId) (type : Expr) (h : FVarId) (inputs : Array Expr)
+    (budget? : Option Export.SearchAllowance) : MetaM Bool := do
+  if inputs.isEmpty then return false
+  let saved ← saveState
+  let closed ← observing do
+    let excluded ← goal.withContext do
+      let used := (inputs.foldl collectFVars {}).fvarIds
+      (← getLCtx).foldlM (init := #[]) fun excluded decl => do
+        if decl.fvarId == h || used.contains decl.fvarId then return excluded
+        return if ← isProp decl.type then excluded.push decl.fvarId else excluded
+    let mut goal ← goal.tryClearMany excluded
+    let context ← goal.withContext getLCtx
+    if excluded.any context.contains then return false
+    for input in inputs do
+      if input.isFVar then continue
+      let (_, inner) ← goal.note `vampireReplayInput input
+      goal := inner
+    return (← closeEmpty goal type h budget?).isNone
+  match closed with
+  | .ok true => return true
+  | .error error => if error.isInterrupt || error.isRuntime then throw error
+  | .ok false => pure ()
+  saved.restore
+  return false
+
 /-- Close `goal` with the proof `assumed : Nonempty type → goal` found under the
 assumption. Unused, the assumption is dropped; otherwise the goal is split on
 `Nonempty type`, and the empty case is returned if `closeEmpty` leaves anything. -/
 def discharge (goal : MVarId) (type : Expr) (assumed : Expr)
-    (budget? : Option Export.SearchAllowance := none) :
+    (budget? : Option Export.SearchAllowance := none) (inputs : Array Expr := #[])
+    (preserve : Array Expr := #[]) :
     MetaM (Option MVarId) := goal.withContext do
   -- The instance is a `let`-like application of the assumption; reduce it so
   -- that an unused instance does not count as a use.
@@ -408,6 +436,15 @@ def discharge (goal : MVarId) (type : Expr) (assumed : Expr)
   let .sort level ← whnf (← inferType type) | throwError "{type} is not a type"
   let (nonempty, empty) ← goal.byCases (mkApp (.const ``Nonempty [level]) type) `nonempty
   nonempty.mvarId.assign (mkApp proof (mkFVar nonempty.fvarId))
-  closeEmpty empty.mvarId type empty.fvarId budget?
+  let excluded ← empty.mvarId.withContext do
+    Export.Internal.onlyExcludedProofs
+      (inputs ++ preserve ++ #[mkFVar empty.fvarId, ← empty.mvarId.getType])
+  let emptyGoal ← empty.mvarId.tryClearMany excluded
+  if excluded.any (← emptyGoal.withContext getLCtx).contains then
+    throwError "could not restrict the empty case to the selected proof dependencies"
+  if ← closeWithInputs emptyGoal type empty.fvarId inputs budget? then
+    trace[vampire] "Lean closed the empty case of {type} using the cited premises"
+    return none
+  closeEmpty emptyGoal type empty.fvarId budget?
 
 end VampireHammer.EmptyDomains

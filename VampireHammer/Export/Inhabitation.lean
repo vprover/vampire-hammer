@@ -121,11 +121,37 @@ partial def unfoldedWitnesses (proof : Expr) (depth : Nat := 2) (limit : Nat := 
   try go proof depth catch error => if error.isInterrupt || error.isRuntime then throw error
   found.get
 
+private def declaredNonemptyValue? (decl : LocalDecl) : MetaM (Option Expr) := do
+  unless decl.binderInfo.isInstImplicit do return none
+  let type ← whnf decl.type
+  let (.const ``Nonempty [u], #[domain]) := (type.getAppFn, type.getAppArgs) | return none
+  if ← isProp domain then return none
+  return some (mkApp2 (.const ``Classical.choice [u]) domain decl.toExpr)
+
+/-- Keep data and the proof dependencies of data, the goal and selected
+premises. Other proof locals are excluded from replay in `only` mode. -/
+def onlyExcludedProofs (roots : Array Expr) (keepNonemptyInstances : Bool := false) :
+    MetaM (Array FVarId) := do
+  unless vampire.onlyFacts.get (← getOptions) do return #[]
+  let lctx ← getLCtx
+  let mut needed := roots.foldl collectFVars {}
+  let mut excluded := #[]
+  -- Local declarations and let values refer only to earlier locals.
+  for id in lctx.getFVarIds.reverse do
+    let decl := lctx.get! id
+    if needed.fvarIds.contains id || !(← isProp decl.type) ||
+        (keepNonemptyInstances && (← declaredNonemptyValue? decl).isSome) then
+      needed := collectFVars needed decl.type
+      if let some value := decl.value? then needed := collectFVars needed value
+    else
+      excluded := excluded.push id
+  return excluded
+
 /-- Values that local declarations make available, as candidates for domain
 witnesses: the locals themselves, `Classical.choose` of local existentials,
 the values of local `Nonempty`/`Inhabited` instances, and the data fields of
-local structure values. In `only` mode, unselected proof hypotheses supply no
-witnesses. Both routes use these candidates. -/
+local structure values. In `only` mode, a declared `Nonempty` instance contributes its data witness.
+Both routes use these candidates. -/
 def localWitnessCandidates : MetaM (Array Expr) := do
   let mut localWitnesses := #[]
   let mut projected := 0
@@ -134,7 +160,10 @@ def localWitnessCandidates : MetaM (Array Expr) := do
       -- Unselected proof hypotheses must not supply hidden existential or
       -- Nonempty witnesses in `only` mode. Selected witnesses are already
       -- registered in the reification state.
-      if vampire.onlyFacts.get (← getOptions) && (← isProp decl.type) then continue
+      if vampire.onlyFacts.get (← getOptions) && (← isProp decl.type) then
+        if let some value ← declaredNonemptyValue? decl then
+          localWitnesses := localWitnesses.push value
+        continue
       localWitnesses := localWitnesses.push (mkFVar decl.fvarId)
       let type ← whnf decl.type
       if type.isAppOf ``Exists then

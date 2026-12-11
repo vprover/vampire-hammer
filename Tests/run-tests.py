@@ -59,6 +59,11 @@ REAL_PROVER_FILES = {
     "SkolemizationExample.lean",
     "SuperpositionTest.lean",
     "TptpRegressionTests.lean",
+    "GuardedCarriersTests.lean",
+    "GuardedSectionsTests.lean",
+    "ProofDirectedGroundingTests.lean",
+    "PortfolioRecoveryTests.lean",
+    "IndexedInversionTests.lean",
     "IRVampireTests.lean",
     "DatatypeInductionTests.lean",
     "IRReplayTests.lean",
@@ -90,9 +95,11 @@ def regression_files(suite):
            for path in PROJECT.joinpath(directory).rglob("*.lean")),
          *PROJECT.joinpath("Examples").glob("*.lean")]
     )
+    evaluation = PROJECT / "Tests/testdata/fixed-premises"
     return [
         path for path in files
-        if suite == "all" or (path.name in REAL_PROVER_FILES) == (suite == "real")
+        if not path.is_relative_to(evaluation)
+        and (suite == "all" or (path.name in REAL_PROVER_FILES) == (suite == "real"))
     ]
 
 

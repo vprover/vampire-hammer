@@ -1305,7 +1305,8 @@ private def classicalDecidable (type : Expr) : MetaM Expr :=
 instance, an unrepresentable `Decidable` binder (index in `classical`) with
 the classical instance, and any other binder stays quantified. -/
 private partial def instantiateBinders (source : Source) (levelParams : List Name) (levels : List Level)
-    (n : Nat) (values : Array (Option Expr)) (classical : Array Nat) : MetaM (Option Source) := do
+    (n : Nat) (values : Array (Option Expr)) (classical : Array Nat)
+    (sections : Array Nat := #[]) : MetaM (Option Source) := do
   let statement := source.statement.instantiateLevelParams levelParams levels
   let proof? := source.proof?.map (·.instantiateLevelParams levelParams levels)
   let rec go (i : Nat) (type : Expr) (args locals : Array Expr) : MetaM (Option Source) := do
@@ -1318,7 +1319,13 @@ private partial def instantiateBinders (source : Source) (levelParams : List Nam
         instantiateMVars (← mkLambdaFVars locals (mkAppN proof args))
       return some { source with statement, proof? }
     let .forallE name domain body bi := type.consumeMData | return none
-    let given := (values[i]?).bind id
+    let given ← if sections.contains i then
+      let .forallE _ _ codomain _ ← Core.betaReduce domain | pure ((values[i]?).bind id)
+      let guardable := match codomain.consumeMData with
+        | .app family (.bvar 0) => !family.hasLooseBVars
+        | _ => !codomain.hasLooseBVars
+      pure <| if guardable then none else (values[i]?).bind id
+    else pure ((values[i]?).bind id)
     if let some v := given then
       unless ← isDefEq (← inferType v) domain do return none
     let value? ← if given.isSome then pure given
@@ -1391,7 +1398,9 @@ the patterns one after the other (each matched or skipped, matched first, so
 that the most specific assignments come first). The binders ranging over
 types must be assigned; the others may stay open (`none`). -/
 private partial def binderMatches (source : Source) (levelParams : List Name) (n : Nat)
-    (ground : Array Expr) (limit : Nat) : MetaM (Array (List Level × Array (Option Expr))) := do
+    (ground : Name → Array Expr) (limit : Nat) (delta? : Option (Name → Array Expr) := none)
+    (excluded : Array (List Level × Array (Option Expr)) := #[]) :
+    MetaM (Array (List Level × Array (Option Expr))) := do
   let levelMVars ← levelParams.mapM fun _ => mkFreshLevelMVar
   let statement := source.statement.instantiateLevelParams levelParams levelMVars
   let (vars, _, body) ← forallMetaBoundedTelescope statement n
@@ -1402,8 +1411,52 @@ private partial def binderMatches (source : Source) (levelParams : List Name) (n
   let found ← IO.mkRef #[]
   let attempts ← IO.mkRef (256 : Nat)
   let steps ← IO.mkRef (4096 : Nat)
+  let env ← getEnv
+  let isInductive (name : Name) : Bool :=
+    match env.find? name with
+    | some (.inductInfo _) => true
+    | _ => false
+  let rigidMismatch (lhs rhs : Expr) : Bool :=
+    match lhs, rhs with
+    | .lit l, .lit r => l != r
+    | _, _ =>
+      match lhs.getAppFn.constName?, rhs.getAppFn.constName? with
+      | some l, some r => l != r && isInductive l && isInductive r
+      | _, _ => false
   -- The number of matches the current search may reach (see the seeds below).
   let cap ← IO.mkRef limit
+  let matchPrefix (pattern g : Expr) (m : Nat) : MetaM Bool := do
+    let fn := pattern.getAppFn
+    let lhs := pattern.getAppArgs.extract 0 m
+    let rhs := g.getAppArgs.extract 0 m
+    if delta?.isSome && isInductive fn.constName! &&
+        m.any (fun i _ => rigidMismatch lhs[i]! rhs[i]!) then return false
+    try
+      withTransparency .instances
+        (isDefEq (mkAppN fn lhs) (mkAppN fn rhs))
+    catch ex => if ex.isInterrupt then throw ex else pure false
+  let matchApplication (pattern g : Expr) : MetaM Bool := do
+    if (← attempts.get) == 0 then return false
+    -- A ground application can be the closed prefix of an application
+    -- to bound variables. Only compare the arguments that both have.
+    let m := min pattern.getAppNumArgs g.getAppNumArgs
+    if m == 0 then return false
+    attempts.modify (· - 1)
+    let saved ← saveState
+    if ← matchPrefix pattern g m then return true
+    saved.restore
+    -- If the term arguments differ, the prefix may still determine type
+    -- binders while leaving the term binders quantified.
+    let pending ← required.filterM fun v => return (← instantiateMVars v).hasMVar
+    let pendingIds := pending.filterMap fun v => if let .mvar m := v then some m else none
+    let args ← pattern.getAppArgs.extract 0 m |>.mapM instantiateMVars
+    let mentionsRequired (e : Expr) :=
+      (e.find? fun s => match s with | .mvar m => pendingIds.contains m | _ => false).isSome
+    if let some j := (List.range m).reverse.find? (mentionsRequired args[·]!) then
+      if j + 1 < m && (← attempts.get) > 0 then
+        attempts.modify (· - 1)
+        return ← matchPrefix pattern g (j + 1)
+    return false
   let rec search (i : Nat) (matched : Bool) : MetaM Unit := do
     if (← found.get).size ≥ (← cap.get) || (← attempts.get) == 0 || (← steps.get) == 0 then return
     steps.modify (· - 1)
@@ -1416,65 +1469,53 @@ private partial def binderMatches (source : Source) (levelParams : List Name) (n
       let levels ← (levelMVars.zip levelParams).mapM fun (l, u) => do
         let l ← instantiateLevelMVars l
         return if l.hasMVar then Level.param u else l
-      unless (← found.get).any (· == (levels, values)) do found.modify (·.push (levels, values))
+      unless excluded.contains (levels, values) || (← found.get).contains (levels, values) do
+        found.modify (·.push (levels, values))
       return
-    let pattern := patterns[i]!
-    let pattern ← instantiateMVars pattern
-    let fn := pattern.getAppFn
-    let k := pattern.getAppNumArgs
-    for g in ground do
-      unless g.getAppFn.constName? == fn.constName? do continue
-      -- A ground application may be the closed prefix of one applied to bound
-      -- variables (`update f a b` of `update f a b x`): it is compared with
-      -- the pattern up to its length, the rest of the pattern left open.
-      let m := min k g.getAppNumArgs
-      if m == 0 then continue
-      attempts.modify (· - 1)
+    let pattern ← instantiateMVars patterns[i]!
+    -- In a seeded search a fully assigned pattern cannot extend the
+    -- substitution. Its match branch would repeat the skip branch.
+    if delta?.isSome && matched && !pattern.hasMVar then
+      return ← search (i + 1) matched
+    for g in ground pattern.getAppFn.constName! do
+      if (← found.get).size ≥ (← cap.get) || (← attempts.get) == 0 || (← steps.get) == 0 then break
       let saved ← saveState
-      let ok ← withTransparency .instances
-        (isDefEq (mkAppN fn (pattern.getAppArgs.extract 0 m)) (mkAppN fn (g.getAppArgs.extract 0 m)))
-      if ok then
-        search (i + 1) true
-      else
-        -- The term arguments may differ (`Pi.single i x i` of
-        -- `Pi.single_eq_same` against the goal's `Pi.single i x j`); the
-        -- prefix up to the last argument mentioning a type binder still
-        -- determines those, and the term binders stay quantified.
-        saved.restore
-        let pending ← required.filterM fun v => return (← instantiateMVars v).hasMVar
-        let pendingIds := pending.filterMap fun v => if let .mvar m := v then some m else none
-        let args ← pattern.getAppArgs.extract 0 m |>.mapM instantiateMVars
-        let mentionsRequired (e : Expr) :=
-          (e.find? fun s => match s with | .mvar m => pendingIds.contains m | _ => false).isSome
-        if let some j := (List.range m).reverse.find? (mentionsRequired args[·]!) then
-          if j + 1 < m then
-            attempts.modify (· - 1)
-            if ← withTransparency .instances
-                (isDefEq (mkAppN fn (args.extract 0 (j + 1))) (mkAppN fn (g.getAppArgs.extract 0 (j + 1)))) then
-              search (i + 1) true
+      if ← matchApplication pattern g then search (i + 1) true
       saved.restore
     search (i + 1) matched
+  if let some delta := delta? then
+    -- Every retry must use a new application. Join it against the entire
+    -- current pool, reserving room for more seeds when a seed branches.
+    let seeds := patterns.flatMap fun p => (delta p.getAppFn.constName!).map (p, ·)
+    let share := max 1 (limit / seeds.size)
+    let mut seenSeeds : Std.HashSet (Array Expr × List Level) := {}
+    for (pattern, g) in seeds do
+      if (← found.get).size ≥ limit || (← attempts.get) == 0 || (← steps.get) == 0 then break
+      let saved ← saveState
+      if ← matchApplication pattern g then
+        let key := (← vars.mapM instantiateMVars, ← levelMVars.mapM instantiateLevelMVars)
+        -- Different applications can seed the same assignment. Join
+        -- their common assignment against the ground pool only once.
+        unless seenSeeds.contains key do
+          seenSeeds := seenSeeds.insert key
+          cap.set (min limit ((← found.get).size + share))
+          search 0 true
+      saved.restore
+    return ← found.get
   -- Seeds: the distinct assignments of the type binders that single
   -- pattern matches make. The search is depth first under one budget, so
   -- the first ground application it meets (usually the goal's) would use it
   -- up: a hypothesis about another type (`h ∈ myStab H b` next to a goal
   -- about `G`) would get no instance. Each seed is searched on its own, with
   -- its own budget and a fair share of `limit`, before the unseeded search.
-  let matchPrefix (pattern g : Expr) (m : Nat) : MetaM Bool := do
-    let fn := pattern.getAppFn
-    try
-      withTransparency .instances
-        (isDefEq (mkAppN fn (pattern.getAppArgs.extract 0 m)) (mkAppN fn (g.getAppArgs.extract 0 m)))
-    catch _ => pure false
   let mut seeds : Array (Nat × Expr) := #[]
   let mut seen : Array (Array (Option Expr)) := #[]
   for i in [:patterns.size] do
     let pattern := patterns[i]!
     let fn := pattern.getAppFn
     let k := pattern.getAppNumArgs
-    for g in ground do
+    for g in ground fn.constName! do
       if seeds.size ≥ limit then break
-      unless g.getAppFn.constName? == fn.constName? do continue
       let m := min k g.getAppNumArgs
       if m == 0 then continue
       let saved ← saveState
@@ -1505,73 +1546,227 @@ private partial def binderMatches (source : Source) (levelParams : List Name) (n
   search 0 false
   found.get
 
-/-- The representable instances of one premise (`groundUnrepresentable`), or
-`none` if it needs none or has none. -/
-private def groundOne (source : Source) (fixedLevels : List Name) (limit : Nat)
-    (ground : Array Expr) : MetaM (Option (Array Source)) := do
+private structure GroundingPlan where
+  unrepresentable : Array Nat
+  numBinders : Nat
+  levelParams : List Name
+  sections : Array Nat
+
+private def groundingPlan? (source : Source) (fixedLevels : List Name) :
+    MetaM (Option GroundingPlan) := do
+  if source.role != .axiom then return none
   let unrepresentable ← try unrepresentableBinders source.statement catch _ => pure #[]
-  if unrepresentable.isEmpty || source.role != .axiom then return none
+  if unrepresentable.isEmpty then return none
   -- Up to the last binder over a class or a type: instance terms in the
   -- statement may mention every instance binder.
-  let n ← forallTelescope source.statement fun xs _ => do
+  let guardedSections := vampire.irGuardedSections.get (← getOptions)
+  let (numBinders, sections) ← forallTelescope source.statement fun xs _ => do
     let mut n := unrepresentable.back! + 1
+    let mut sections := #[]
     for h : i in [:xs.size] do
       let type ← inferType xs[i]
       if (← isTypeLike type) || (← isClass? type).isSome then n := max n (i + 1)
-    return n
+      if guardedSections then
+        if let .forallE _ _ (.app family (.bvar 0)) _ := type.consumeMData then
+          if !family.hasLooseBVars then sections := sections.push i
+    return (n, sections)
   let levelParams := (collectLevelParams {} source.statement).params.toList.filter
     (!fixedLevels.contains ·)
+  return some {unrepresentable, numBinders, levelParams, sections}
+
+private abbrev GroundingAssignment := List Level × Array (Option Expr)
+
+private structure GroundingBatch where
+  facts : Array Source := #[]
+  assignments : Array GroundingAssignment := #[]
+  accepted : Nat := 0
+  deriving Inhabited
+
+/-- Add representable instances of a premise, optionally requiring new
+applications to seed the matches. -/
+private def groundOne (source : Source) (plan : GroundingPlan) (limit : Nat)
+    (ground : Name → Array Expr) (delta? : Option (Name → Array Expr) := none)
+    (existing : GroundingBatch := {}) : MetaM GroundingBatch := do
+  let {unrepresentable, numBinders, levelParams, sections} := plan
+  let start ← if ← isTracingEnabledFor `vampire then IO.getNumHeartbeats else pure 0
+  let matchLimit := limit - existing.accepted
   let saved ← saveState
-  let insts ← try binderMatches source levelParams n ground limit catch _ => pure #[]
+  let insts ← try binderMatches source levelParams numBinders ground matchLimit delta? existing.assignments
+    catch ex => if ex.isInterrupt then throw ex else pure #[]
   saved.restore
-  let candidates := insts.push (levelParams.map Level.param, #[])
+  let candidates := if delta?.isSome then insts else insts.push (levelParams.map Level.param, #[])
   let mut found : Array Source := #[]
+  let mut accepted := 0
   for (levels, values) in candidates do
-    let saved ← saveState
-    let instance? ← try instantiateBinders source levelParams levels n values unrepresentable
-      catch _ => pure none
-    let some instance_ := instance? | saved.restore; continue
-    if (← unrepresentableBinders instance_.statement).isEmpty &&
-        !found.any (·.statement == instance_.statement) then
-      found := found.push instance_
-    else saved.restore
-  trace[vampire] "IR unrepresentable binders {unrepresentable} of {source.name}: {found.size} instance(s)"
-  if found.isEmpty then return none
-  return some (found.mapIdx fun i s => { s with name := source.name.appendIndexAfter i })
+    let before := found.size
+    -- Matching a family through an observed function also assigns that
+    -- function. Keep the specific instance and try the more general form
+    -- when the now-known family can be encoded as a guarded section.
+    let variants := if sections.any (fun i => (values[i]?.bind id).isSome)
+      then #[#[], sections]
+      else #[#[]]
+    for keep in variants do
+      let saved ← saveState
+      let instance? ← try instantiateBinders source levelParams levels numBinders values unrepresentable keep
+        catch ex => if ex.isInterrupt then throw ex else pure none
+      let some instance_ := instance? | saved.restore; continue
+      unless (← unrepresentableBinders instance_.statement).isEmpty do
+        saved.restore
+        continue
+      if existing.facts.any (·.statement == instance_.statement) || found.any (·.statement == instance_.statement) then
+        saved.restore
+      else
+        let index := existing.facts.size + found.size
+        found := found.push {instance_ with name := source.name.appendIndexAfter index}
+    if found.size > before then accepted := accepted + 1
+  trace[vampire] "IR unrepresentable binders {unrepresentable} of {source.name}: {found.size} instance(s), retry={delta?.isSome}, heartbeats={(← IO.getNumHeartbeats) - start}"
+  return {facts := found, assignments := insts, accepted}
+
+private abbrev ApplicationIndex := Std.HashMap Name (Array Expr)
+
+private def ApplicationIndex.add (index : ApplicationIndex) (applications : Array Expr) :
+    ApplicationIndex × Array Expr := Id.run do
+  let mut index := index
+  let mut fresh := #[]
+  for app in applications do
+    let name := app.getAppFn.constName!
+    let bucket := index.getD name #[]
+    unless bucket.contains app do
+      index := index.insert name (bucket.push app)
+      fresh := fresh.push app
+  return (index, fresh)
+
+private def sourceApplications (sources : Array Source) : Array Expr :=
+  sources.flatMap fun source => closedApplications source.statement
+
+private def finishGrounding (sources : Array Source) (results : Array (Array Source)) :
+    Array Source :=
+  (sources.zip results).flatMap fun (source, found) => if found.isEmpty then #[source] else found
+
+/-- The original comparison pass. The second sweep only retries premises
+without instances, and its results do not seed other premises. -/
+private def groundTwoPasses (sources : Array Source) (fixedLevels : List Name) (limit : Nat) :
+    MetaM (Array Source) := do
+  let plans ← sources.mapM (groundingPlan? · fixedLevels)
+  let mut ground := (ApplicationIndex.add {} (sourceApplications sources)).1
+  let mut results := #[]
+  let mut tries : Nat := 0
+  for (source, plan) in sources.zip plans do
+    let some plan := plan | results := results.push #[]; continue
+    let found := (← groundOne source plan limit (ground.getD · #[])).facts
+    tries := tries + 1
+    ground := (ApplicationIndex.add ground (sourceApplications found)).1
+    results := results.push found
+  for (source, index) in sources.zipIdx do
+    unless results[index]!.isEmpty do continue
+    let some plan := plans[index]! | continue
+    let found := (← groundOne source plan limit (ground.getD · #[])).facts
+    tries := tries + 1
+    results := results.set! index found
+  trace[vampire] "IR grounding current: attempts={tries} instances={results.foldl (· + ·.size) 0}"
+  return finishGrounding sources results
+
+private def groundingHeads (source : Source) (plan : GroundingPlan) : MetaM (Array Name) := do
+  let saved ← saveState
+  try
+    let (vars, _, body) ← forallMetaBoundedTelescope source.statement plan.numBinders
+    let patterns := binderPatterns body (← vars.filterM fun v => return !(← isProof v))
+    return patterns.foldl (fun heads p =>
+      let head := p.getAppFn.constName!
+      if heads.contains head then heads else heads.push head) #[]
+  finally
+    saved.restore
+
+private def publishApplications (subscribers : Std.HashMap Name (Array Nat))
+    (fresh : Array Expr) (eligible : Nat → Bool)
+    (pending : Std.HashMap Nat (Array Expr)) (queue : Array Nat) :
+    Std.HashMap Nat (Array Expr) × Array Nat := Id.run do
+  let mut pending := pending
+  let mut queue := queue
+  for app in fresh do
+    for index in subscribers.getD app.getAppFn.constName! #[] do
+      unless eligible index do continue
+      if let some apps := pending[index]? then
+        pending := pending.insert index (apps.push app)
+      else
+        pending := pending.insert index #[app]
+        queue := queue.push index
+  return (pending, queue)
+
+private def groundWorklist (sources : Array Source) (fixedLevels : List Name) (limit retries : Nat) :
+    MetaM (Array Source) := do
+  let plans ← sources.mapM (groundingPlan? · fixedLevels)
+  if plans.all Option.isNone then return sources
+  let mut subscribers : Std.HashMap Name (Array Nat) := {}
+  for (source, index) in sources.zipIdx do
+    let some plan := plans[index]! | continue
+    for head in (← try groundingHeads source plan
+        catch ex => if ex.isInterrupt then throw ex else pure #[]) do
+      subscribers := subscribers.insert head ((subscribers.getD head #[]).push index)
+  let mut ground := (ApplicationIndex.add {} (sourceApplications sources)).1
+  let mut results : Array GroundingBatch := Array.replicate sources.size {}
+  let mut pending := {}
+  let mut queue := #[]
+  let mut tries := 0
+  let mut newApplications := 0
+  -- The initial sweep sees the original input plus every instance emitted
+  -- so far. Only premises already visited need a separate wake-up.
+  for (source, index) in sources.zipIdx do
+    let some plan := plans[index]! | continue
+    let found ← groundOne source plan limit (ground.getD · #[])
+    tries := tries + 1
+    results := results.set! index found
+    let (next, fresh) := ApplicationIndex.add ground (sourceApplications found.facts)
+    ground := next
+    newApplications := newApplications + fresh.size
+    let (nextPending, nextQueue) := publishApplications subscribers fresh
+      (fun target => target ≤ index && results[target]!.accepted < limit) pending queue
+    pending := nextPending
+    queue := nextQueue
+  let mut cursor := 0
+  let mut revisits := 0
+  while cursor < queue.size && revisits < retries do
+    let index := queue[cursor]!
+    cursor := cursor + 1
+    let delta := (ApplicationIndex.add {} (pending.getD index #[])).1
+    pending := pending.erase index
+    let some plan := plans[index]! | continue
+    let existing := results[index]!
+    if existing.accepted ≥ limit then continue
+    let found ← groundOne sources[index]! plan limit
+      (ground.getD · #[]) (some (delta.getD · #[])) existing
+    revisits := revisits + 1
+    results := results.set! index {
+      facts := existing.facts ++ found.facts
+      assignments := existing.assignments ++ found.assignments
+      accepted := existing.accepted + found.accepted }
+    let (next, fresh) := ApplicationIndex.add ground (sourceApplications found.facts)
+    ground := next
+    newApplications := newApplications + fresh.size
+    let (nextPending, nextQueue) := publishApplications subscribers fresh
+      (fun target => results[target]!.accepted < limit) pending queue
+    pending := nextPending
+    queue := nextQueue
+  trace[vampire] "IR grounding worklist: attempts={tries + revisits} revisits={revisits} instances={results.foldl (· + ·.facts.size) 0} newApplications={newApplications} pending={queue.size - cursor}"
+  return finishGrounding sources (results.map (·.facts))
 
 /-- Replace each premise with leading binders the IR cannot quantify over
 (`unrepresentableBinders`) by instances in which it can: its binders up to the
 last such one are matched against the problem's applications of the same
-constants (`binderMatches`), including those of the instances found for the
-premises before it; binders left open by a match stay quantified. A premise
+constants (`binderMatches`). New instances can wake up earlier premises.
+Binders left open by a match stay quantified. A premise
 with unrepresentable `Decidable` binders also gets the variant with classical
 instances, which is equivalent (`Decidable` is a subsingleton) and keeps it
 general for `ite` and `dite`. A premise without any representable instance is
 kept as it is (at most `limit` matches per premise). -/
-def groundUnrepresentable (sources : Array Source) (fixedLevels : List Name) (limit : Nat := 8) :
-    MetaM (Array Source) := do
-  let add (ground : Array Expr) (statement : Expr) : Array Expr :=
-    (closedApplications statement).foldl
-      (fun acc e => if acc.contains e then acc else acc.push e) ground
-  let mut ground := sources.foldl (fun acc s => add acc s.statement) #[]
-  -- Instances found for one premise supply applications to match the next
-  -- (`Nat.find p inst` of an instance of `Nat.sInf_def` for `Nat.find_min'`);
-  -- a second pass retries the premises left without instances.
-  let mut results : Array (Option (Array Source)) := #[]
-  for source in sources do
-    let found ← groundOne source fixedLevels limit ground
-    if let some instances := found then
-      for i in instances do ground := add ground i.statement
-    results := results.push found
-  let mut result := #[]
-  for (source, found) in sources.zip results do
-    match found with
-    | some instances => result := result ++ instances
-    | none =>
-      match ← groundOne source fixedLevels limit ground with
-      | some instances => result := result ++ instances
-      | none => result := result.push source
-  return result
+def groundUnrepresentable (sources : Array Source) (fixedLevels : List Name) (limit : Nat := 8)
+    (mode : String := "worklist") : MetaM (Array Source) := do
+  match mode with
+  | "worklist" =>
+    groundWorklist sources fixedLevels limit (vampire.irGroundingRetryLimit.get (← getOptions))
+  | "current" => groundTwoPasses sources fixedLevels limit
+  | "extra" => groundTwoPasses (← groundTwoPasses sources fixedLevels limit) fixedLevels limit
+  | _ => throwError "invalid vampire.irGroundingMode '{mode}' (expected worklist, current, or extra)"
 
 /-- Move the type binders of a premise's leading `∀` prefix to its front:
 `∀ {c : Prop} {α : Sort u} (t : α), …` becomes `∀ {α} {c} (t : α), …`, so

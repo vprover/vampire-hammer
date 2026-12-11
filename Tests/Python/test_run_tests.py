@@ -27,8 +27,34 @@ class RunnerTests(unittest.TestCase):
         self.assertIn(runner.PROJECT / "Tests/Backend/ClauseTests.lean", certificates)
         self.assertIn(runner.PROJECT / "Examples/CentralSquaresExample.lean", real)
         self.assertFalse(any("Exploratory" in p.parts for p in all_files))
-        self.assertEqual(all_files, set((runner.PROJECT / "Tests").rglob("*.lean")) |
+        tests = set((runner.PROJECT / "Tests").rglob("*.lean"))
+        fixtures = set((runner.PROJECT / "Tests/testdata/fixed-premises").rglob("*.lean"))
+        self.assertTrue(fixtures)
+        self.assertEqual(all_files, (tests - fixtures) |
                          set((runner.PROJECT / "Examples").glob("*.lean")))
+
+    def test_fixed_premise_kernel_success_requires_a_complete_checked_tactic(self):
+        evaluator_spec = importlib.util.spec_from_file_location(
+            "evaluate_premises", runner.PROJECT / "Tests/evaluate-premises.py")
+        evaluator = importlib.util.module_from_spec(evaluator_spec)
+        evaluator_spec.loader.exec_module(evaluator)
+        complete = "FIXED_PREMISE_PROOF_COMPLETE\n"
+        self.assertTrue(evaluator.kernel_success(0, "", complete))
+        self.assertFalse(evaluator.kernel_success(0, "warning: declaration uses `sorry`", complete))
+        self.assertFalse(evaluator.kernel_success(0, "", ""))
+        self.assertFalse(evaluator.kernel_success(1, "", complete))
+        self.assertFalse(evaluator.kernel_success(0, "", complete, timed_out=True))
+        modes = list(evaluator.configurations(["current", "current"], set(), False, True))
+        self.assertEqual(modes, [("current", set(), False), ("current", set(), True)])
+        initial = ('TRANSLATION\t{"stage":"initial","input_sources":2,"translated_facts":1,'
+                   '"rejected":[{"source":"dropped","reason":"unsupported"}]}\n')
+        alignment = ('TRANSLATION\t{"stage":"alignment","input_sources":1,"translated_facts":1,'
+                     '"rejected":[]}\n')
+        initial_result, alignment_result = evaluator.translations(initial + alignment + complete)
+        self.assertEqual(initial_result["input_sources"], 2)
+        self.assertEqual(initial_result["rejected"], [{"source": "dropped", "reason": "unsupported"}])
+        self.assertEqual(alignment_result["translated_facts"], 1)
+        self.assertEqual(alignment_result["rejected"], [])
 
     def test_paths_and_unique_basenames_select_same_file(self):
         expected = runner.PROJECT / "Tests/Parser/VampireSyntaxTests.lean"

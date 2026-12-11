@@ -631,6 +631,30 @@ end
   let runs := (← IO.FS.readFile "artifacts/vampire-count").splitOn "\n" |>.filter (· ≠ "")
   unless runs.length == 1 do throw <| IO.userError s!"expected one Vampire run, got {runs.length}"
 
+/-! A completed model answers identical focused and wide queries. The
+positive cache is disabled, so the count measures route-level reuse. -/
+#eval IO.FS.writeFile "artifacts/vampire-count" ""
+
+section
+set_option vampire.executable "Tests/testdata/scripts/counting-vampire.sh"
+set_option vampire.cache false
+set_option vampire.directProof false
+set_option vampire.decomposeGoals false
+set_option vampire.datatypes false
+set_option vampire.parallel false
+set_option vampire.use_portfolio false
+set_option vampire.timeLimit 3
+
+example (_p : Prop) : True := by
+  fail_if_success have : _p := by vampire only []
+  trivial
+end
+
+#eval show IO Unit from do
+  let runs := (← IO.FS.readFile "artifacts/vampire-count").splitOn "\n" |>.filter (· ≠ "")
+  unless runs.length == 1 do
+    throw <| IO.userError s!"expected one Vampire run for the shared model verdict, got {runs.length}"
+
 /-! Export completeness. A structure gets its eta law (`eta1`). A `Decidable`
 binder over a quantified proposition, which the IR cannot quantify over, gets
 the classical variant (`dec1`). A type-family binder is instantiated where the

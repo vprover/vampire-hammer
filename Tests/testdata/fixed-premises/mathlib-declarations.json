@@ -1,0 +1,60 @@
+[
+  {
+    "module": "Mathlib.Data.Fin.Basic",
+    "target": "Fin.size_positive",
+    "premises": [
+      "Fin.pos"
+    ],
+    "locals": []
+  },
+  {
+    "module": "Mathlib.Data.Fin.Basic",
+    "target": "Fin.exists_fin_zero",
+    "premises": [
+      "Fin.isLt",
+      "Nat.not_lt_zero"
+    ],
+    "locals": []
+  },
+  {
+    "module": "Mathlib.Data.Vector.Basic",
+    "target": "List.Vector.head_ofFn",
+    "premises": [
+      "Nat.instNeZeroSucc",
+      "congrArg",
+      "Eq.symm",
+      "List.Vector.get_zero",
+      "List.Vector.get_ofFn"
+    ],
+    "locals": []
+  },
+  {
+    "module": "Mathlib.Data.Sigma.Basic",
+    "target": "Sigma.exists'",
+    "premises": [
+      "Iff.symm",
+      "Sigma.exists"
+    ],
+    "locals": []
+  },
+  {
+    "module": "Mathlib.Data.Sigma.Basic",
+    "target": "Sigma.forall'",
+    "premises": [
+      "Iff.symm",
+      "Sigma.forall"
+    ],
+    "locals": []
+  },
+  {
+    "module": "Mathlib.Data.Sigma.Basic",
+    "target": "Function.Injective.sigma_map_iff",
+    "premises": [
+      "Function.Injective.of_sigma_map",
+      "Function.Injective.sigma_map"
+    ],
+    "locals": [
+      "h₁"
+    ]
+  }
+]

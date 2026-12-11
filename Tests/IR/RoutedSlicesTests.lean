@@ -54,6 +54,21 @@ native HO for 20% (2 s), FO for 80% plus what HO left (almost 10 s), and,
 because FO ended early (Satisfiable), HO again with extensionality by
 abstraction and the rest. -/
 
+-- Portfolio strategies decode their own flags. Put the retry strategy and
+-- any explicit caller override in the values forced inside each worker.
+#eval show IO Unit from do
+  let options : Lean.Options := ({} : Lean.Options).setBool `vampire.use_portfolio true
+  let forced (args : Array String) :=
+    (args.findIdx? (· == "--forced_options")).bind fun i => args[i + 1]?
+  let retry := VampireHammer.IR.replayArguments options .th0 true
+  unless (forced retry).any (fun text => text.contains "func_ext=abstraction".toSlice) do
+    throw <| IO.userError "the abstraction retry was not forced inside portfolio workers"
+  let options := options.set `vampire.irOptions "--func_ext off"
+  let plain := VampireHammer.IR.replayArguments options .th0 false
+  let retry := VampireHammer.IR.replayArguments options .th0 true
+  unless plain == retry && (forced retry).any (fun text => text.contains "func_ext=off".toSlice) do
+    throw <| IO.userError "the explicit extensionality mode did not override the retry"
+
 #eval resetSliceLog
 example (P : (Nat → Nat) → Prop) (f : Nat → Nat) (h : ∀ g : Nat → Nat, P g) : P f := by
   fail_if_success vampire [h]

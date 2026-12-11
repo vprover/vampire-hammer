@@ -83,12 +83,17 @@ example (f : Nat → Nat) (h : ∀ g : Nat → Nat, g = fun x => g x) : f = fun 
   vampire_decode [h]
   sorry
 
-theorem ir_vampire_map_cons {α β : Type u} (f : α → β) (x : α) (xs : List α) :
-    (x :: xs).map f = f x :: xs.map f := rfl
+-- Mapping twice over an unknown tail needs map fusion. This keeps the
+-- polymorphic higher-order premise necessary even after goal conversion.
+theorem ir_vampire_map_map_cons {α β γ : Type u} (f : α → β) (g : β → γ)
+    (x : α) (xs : List α) :
+    ((x :: xs).map f).map g = g (f x) :: xs.map (g ∘ f) := by
+  simp only [List.map_cons, List.map_map]
 
-/-- info: vampire: th1, SZS status Unsatisfiable, 10 steps, 5 prover symbols -/
+/-- info: vampire: th1, SZS status Unsatisfiable, 16 steps, 7 prover symbols -/
 #guard_msgs (info, drop warning) in
 set_option vampire.irInstances false in
-example (zs : List Nat) (g : Nat → Nat) : (0 :: zs).map g = g 0 :: zs.map g := by
-  vampire_decode [ir_vampire_map_cons]
+example (zs : List Nat) (f g : Nat → Nat) :
+    ((0 :: zs).map f).map g = g (f 0) :: zs.map (g ∘ f) := by
+  vampire_decode [ir_vampire_map_map_cons]
   sorry

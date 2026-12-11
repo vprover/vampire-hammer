@@ -140,6 +140,33 @@ private def Fact.instantiate (sig : Signature) (fact : Fact) (tys : Array Ty) (f
     mkAppN (proof.instantiateLevelParams params levels) types
   return some { fact with tyParams := #[], body := fact.body.substTy tys, statement := instantiated, proof? }
 
+/-- Try one common closed, inhabited sort already present in the problem.
+This is used for a schematic TF1 certificate with no explicit ground
+instantiation. The resulting premises still need an independent refutation. -/
+def Problem.closedUnaryInstance? (problem : Problem) (fixedLevels : List Name) : MetaM (Option Problem) := do
+  let schematic := problem.facts.filter (·.tyParams.size > 0)
+  if schematic.isEmpty || schematic.any (·.tyParams.size != 1) then return none
+  let candidates := (problem.sig.tycons.zipIdx.filter (·.1.arity == 0)).take 6
+  for (_, index) in candidates do
+    let type := Ty.con index []
+    let saved ← saveState
+    let candidate ← try
+      let domain ← Interpret.interpTy problem.sig.resolver #[] type
+      if domain.hasFVar || domain.hasMVar then pure none else
+      let inhabited ← mkAppM ``Inhabited #[domain]
+      if (← synthInstance? inhabited).isNone then pure none else
+        let instances ← schematic.mapM fun fact => Fact.instantiate problem.sig fact #[type] fixedLevels
+        if instances.any Option.isNone then pure none else
+          let facts := instances.filterMap id
+          if facts.any (fun fact => match problem.sig.checkFact fact with | .error _ => true | .ok _ => false) then pure none
+          else pure (some { problem with facts := problem.facts.filter (·.tyParams.isEmpty) ++ facts })
+      catch error =>
+        if error.isInterrupt || error.isRuntime then throw error
+        pure none
+    if candidate.isSome then return candidate
+    saved.restore
+  return none
+
 open Monomorphize in
 /-- Replace every polymorphic fact by its ground instances at the types it
 meets (at most `limit` per fact, `rounds` rounds). A polymorphic fact without
@@ -239,6 +266,20 @@ def Proof.DecodedProof.groundOccurrences (proof : Proof.DecodedProof) : Array Mo
   proof.steps.foldl (fun acc step =>
     (Monomorphize.occurrences step.formula).foldl (fun acc o =>
       if o.hasVar || acc.contains o then acc else acc.push o) acc) #[]
+
+/-- A smaller input for an independent ground refutation. Datatype laws
+and bridges can contribute implicitly, so retain them even when uncited.
+Choice reasoning over input symbols can depend on definitions Vampire
+deleted without citing, so leave that problem whole. -/
+def Problem.proofInputs? (p : Problem) (proof : Proof.DecodedProof) : Option Problem := Id.run do
+  if proof.steps.any (fun step => (step.inference? >>= (·.choiceAxiom?)).any (!·.introduce)) then
+    return none
+  let cited := proof.steps.foldl (fun (acc : Std.HashSet Nat) step =>
+    if let some i := step.fact? then acc.insert i else acc) {}
+  if cited.isEmpty then return none
+  let facts := (p.facts.zipIdx.filter fun (fact, i) => fact.role != .axiom || cited.contains i).map (·.1)
+  if facts.size * 4 > p.facts.size * 3 then return none
+  return some { p with facts }
 
 /-- The universe levels of a problem's ground sorts (as rendered). -/
 def Problem.sortLevels (p : Problem) : MetaM (Array Level) := do

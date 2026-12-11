@@ -71,6 +71,15 @@ like those of a `skolemize` step.
 and it is passed to the handlers as an AVATAR atom. The decoder collapses the
 SAT trail into the `avatar_sat_refutation` step, which the backend checks by
 unit propagation or refutes with its own SAT check.
+
+**Instance-erased sorts** (`vampire.irEraseInstanceSorts`). In polymorphic
+dialects the local of an erased sort takes its instances after its type
+arguments, `MulAction : (G A : NonemptyType) → Monoid G → Type`, so the local
+signature is dependent. A symbol's type gets its instances from the
+annotations reification recorded (`IR.Annotations`), a ground occurrence from
+`Signature.groundInstances`, and an occurrence in one of Vampire's formulas,
+which records none, a metavariable that type-checking the formula assigns
+(`solveHoles`).
 -/
 
 namespace VampireHammer.IR
@@ -299,16 +308,71 @@ where
     | .mdata _ b | .proj _ _ b => iteLevels b acc
     | _ => acc
 
+/-- An instance-erased sort (`vampire.irEraseInstanceSorts`) is not a local
+sort: its meaning depends on an instance, which each occurrence recovers (by
+synthesis from the instances in scope, or by unification within its step).
+It is interpreted at its real type, with the type arguments given, or, in a
+monomorphic dialect, its ground ones. -/
+private def erasedSort? (sig : Signature) (c : Nat) (args : List Ty) (argExprs : Array Expr) :
+    MetaM (Option Expr) := do
+  let some decl := sig.tycons[c]? | return none
+  if decl.interp.erased == 0 then return none
+  if argExprs.size == decl.arity then return some (← decl.interp.instantiate argExprs)
+  some <$> Interpret.interpTy sig.resolver #[] (.con c args)
+
+/-- Metavariables for the erased instances of the sort `decl` at the type
+arguments `tyExprs`, typed by its `erasedTypes` under `r`. -/
+private def erasedHoles (r : Resolver) (decl : TyConDecl) (tyExprs : Array Expr) :
+    MetaM (Array Expr) := do
+  let mut type ← Interpret.interpAnnotatedTy r tyExprs decl.erasedAnnotations
+    (Ty.arrows decl.erasedTypes .prop)
+  let mut holes := #[]
+  for _ in [:decl.interp.erased] do
+    let .forallE _ domain body _ := type
+      | throwError "IR replay: the erased instances of {decl.name} have no sorts"
+    let hole ← mkFreshExprMVar domain
+    holes := holes.push hole
+    type := body.instantiate1 hole
+  return holes
+
+/-- A rendered sort in the local signature. In polymorphic dialects the local
+of an instance-erased sort takes its instances after its type arguments
+(`withSorts`): the annotated ones (`Interpret.interpAnnotatedTy`), else
+metavariables, which `solveHoles` assigns from the formula they occur in. -/
+private partial def localTycon (sig : Signature) (tycons : Std.HashMap (Nat × List Ty) SortLocal)
+    (polymorphic : Bool) (evidence? : Option Inhabitants)
+    (const : Nat → List Ty → Array Expr → MetaM Expr)
+    (c : Nat) (args : List Ty) (argExprs : Array Expr) : MetaM Expr := do
+  if !polymorphic then
+    if let some real ← erasedSort? sig c args argExprs then return real
+  let key := if polymorphic then (c, []) else (c, args)
+  let some entry := tycons[key]? | throwError "IR replay: sort {c} was not rendered"
+  if !polymorphic then return entry.apply #[]
+  let some decl := sig.tycons[c]? | throwError "IR replay: unknown sort {c}"
+  let tyExprs := argExprs.extract 0 decl.arity
+  let insts ← if decl.interp.erased == 0 || argExprs.size > decl.arity then
+      pure (argExprs.extract decl.arity argExprs.size)
+    else
+      let r := { ite := localIte, const, tycon := localTycon sig tycons polymorphic evidence? const }
+      -- A ground occurrence has the instances of every ground occurrence.
+      if let some (some insts) := sig.groundInstances[(c, args)]? then
+        insts.toArray.mapM (Interpret.interpTm r #[] #[])
+      else erasedHoles r decl tyExprs
+  return entry.apply ((← tyExprs.mapM (toNonempty · evidence?)) ++ insts)
+
+/-- Assign the instances that interpretation left as metavariables
+(`localTycon`) by type-checking `e`; Vampire's formulas do not record them. -/
+private def solveHoles (e : Expr) : MetaM Expr := do
+  if !e.hasExprMVar then return e
+  check e
+  let e ← instantiateMVars e
+  if e.hasExprMVar then
+    throwError "IR replay: the erased instances in{indentExpr e}\nare not determined"
+  return e
+
 private def Context.resolver (ctx : Context) (proofLocals : Std.HashMap Nat Expr)
-    (flipped : Std.HashMap (Nat × List Ty) Expr := {}) : Resolver where
-  ite := localIte
-  typeArgs := ctx.polymorphic
-  tycon c args argExprs := do
-    let key := if ctx.polymorphic then (c, []) else (c, args)
-    let some entry := ctx.tycons[key]? | throwError "IR replay: sort {c} was not rendered"
-    if ctx.polymorphic then return entry.apply (← argExprs.mapM (toNonempty · ctx.evidence?))
-    return entry.apply #[]
-  const c tys tyExprs := do
+    (flipped : Std.HashMap (Nat × List Ty) Expr := {}) : Resolver :=
+  let const c tys tyExprs := do
     if let some local_ := proofLocals[c]? then
       return mkAppN local_ (← tyExprs.mapM (toNonempty · ctx.evidence?))
     let key := if ctx.polymorphic then (c, []) else (c, tys)
@@ -316,6 +380,8 @@ private def Context.resolver (ctx : Context) (proofLocals : Std.HashMap Nat Expr
       | throwError "IR replay: constant {ctx.proof.sig.consts[c]?.map (·.name) |>.getD "?"} has no local"
     if ctx.polymorphic then return mkAppN local_ (← tyExprs.mapM (toNonempty · ctx.evidence?))
     return local_
+  { ite := localIte, typeArgs := ctx.polymorphic, const,
+    tycon := localTycon ctx.proof.sig ctx.tycons ctx.polymorphic ctx.evidence? const }
 
 /-- Run `k` with local nonempty types `names[i] : NonemptyType`. -/
 private def withNamedTypes (names : Array String) (k : Array Expr → MetaM α) : MetaM α :=
@@ -368,7 +434,7 @@ private partial def literals (t : Tm) : Array Tm :=
 (`Proof.Step.avatarComponent?`): `∀ ᾱ : NonemptyType, component`. -/
 private def avatarComponentProp (r : Resolver) (step : Proof.Step) (component : Tm) : MetaM Expr :=
   withNamedTypes step.componentTyParams fun params => do
-    let body ← Interpret.interpTm r (params.map typeOf) #[] component
+    let body ← solveHoles (← Interpret.interpTm r (params.map typeOf) #[] component)
     let names := step.componentTyParams.toList ++ step.componentBinders.toList.map (·.1)
     return renameLeading (← mkForallFVars params body) names
 
@@ -379,12 +445,14 @@ private def translateStep (r : Resolver) (step : Proof.Step) :
     MetaM (Expr × Option (Array Expr)) := do
   -- `spl ↔ ∀ ᾱ, component`: a singleton clause without binders.
   if let some component := step.avatarComponent? then
-    let atom ← Interpret.interpTm r #[] #[] step.formula
+    let atom ← solveHoles (← Interpret.interpTm r #[] #[] step.formula)
     let target := mkIff atom (← avatarComponentProp r step component)
     return (target, if step.clausePhase then some #[target] else none)
   withNamedTypes step.tyParams fun params => do
     let αs := params.map typeOf
     let body ← Interpret.interpTm r αs #[] step.formula
+    let holes := body.hasExprMVar
+    let body ← solveHoles body
     let target ← mkForallFVars params body
     let names := step.tyParams.toList ++ step.binders.toList.map (·.1)
     let target := if step.nestedCnfBinders.isEmpty then renameLeading target names
@@ -392,15 +460,21 @@ private def translateStep (r : Resolver) (step : Proof.Step) :
     if !step.clausePhase then return (target, none)
     let some inner := stripAll step.binders.size step.formula
       | throwError "IR replay: clause {step.name} lost its binders"
-    let rec openBinders (i : Nat) (xs : Array Expr) : MetaM (Array Expr) := do
+    -- With erased instances, the binder sorts are the solved ones of `body`.
+    let rec openBinders (i : Nat) (rest : Expr) (xs : Array Expr) : MetaM (Array Expr) := do
       if h : i < step.binders.size then
         let (name, ty) := step.binders[i]
-        withLocalDeclD (Name.mkSimple name) (← Interpret.interpTy r αs ty) fun x =>
-          openBinders (i + 1) (xs.push x)
+        let domain ← if holes then
+            let .forallE _ domain _ _ := rest
+              | throwError "IR replay: clause {step.name} lost its binders"
+            pure domain
+          else Interpret.interpTy r αs ty
+        withLocalDeclD (Name.mkSimple name) domain fun x =>
+          openBinders (i + 1) (if holes then rest.bindingBody!.instantiate1 x else rest) (xs.push x)
       else
-        let opened ← (literals inner).mapM (Interpret.interpTm r αs xs)
+        let opened ← (literals inner).mapM fun l => do solveHoles (← Interpret.interpTm r αs xs l)
         return opened.map (·.abstract (params ++ xs))
-    return (target, some (← openBinders 0 #[]))
+    return (target, some (← openBinders 0 body #[]))
 
 /-- The `Backend.Step` handlers receive. -/
 private def backendStep (step : Proof.Step) (factName? : Option String) : Backend.Step :=
@@ -540,6 +614,12 @@ private def permuteSkolemArgs (value : Expr) (levels : Array Nat) : MetaM Expr :
     -- New binder `j` stands for prenex argument `rank j`.
     let order := (Array.range levels.size).map rank
     let ys ← order.mapIdxM fun _ r => pure xs[r]!
+    -- An argument whose sort depends on a later one (an erased instance,
+    -- `vampire.irEraseInstanceSorts`) has no such order.
+    for h : j in [:ys.size] do
+      let type ← instantiateMVars (← inferType ys[j])
+      if type.hasAnyFVar fun y => (ys.extract (j + 1) ys.size).contains (.fvar y) then
+        throwError "IR replay: the Skolem function's argument {ys[j]} depends on a later argument"
     mkLambdaFVars ys (mkAppN value xs)
 
 /-- Bind the Skolem functions of one `skolemize` step, in witness order. -/
@@ -1070,14 +1150,89 @@ private structure Boundary where
   locals : Array Expr := #[]
   values : Array Expr := #[]
 
+private partial def Ty.tyconIds : Ty → Array Nat
+  | .con c args => args.foldl (fun acc a => acc ++ Ty.tyconIds a) #[c]
+  | .arrow d c => Ty.tyconIds d ++ Ty.tyconIds c
+  | _ => #[]
+
+/-- The rendered sorts and, in polymorphic dialects, the sorts that the
+instances of erased sorts and the symbols of `symbols` need without being
+rendered (`Semiring(R)` of `Module(R, M)`). -/
+private partial def sortClosure (sig : Signature) (output : Output)
+    (symbols : Array (String × Nat × List Ty)) : Array (String × Nat × List Ty) := Id.run do
+  if !output.dialect.polymorphic || !sig.tycons.any (·.interp.erased > 0) then return output.sorts
+  let mut sorts := output.sorts
+  let mut queue := symbols.flatMap fun (_, c, _) => Ty.tyconIds sig.consts[c]!.type
+  queue := queue ++ sorts.flatMap fun (_, c, _) => sig.tycons[c]!.erasedTypes.toArray.flatMap Ty.tyconIds
+  while h : 0 < queue.size do
+    let c := queue[0]
+    queue := queue.extract 1 queue.size
+    if sorts.any (·.2.1 == c) then continue
+    let decl := sig.tycons[c]!
+    sorts := sorts.push (s!"vampireSort_{decl.name}", c, [])
+    queue := queue ++ decl.erasedTypes.toArray.flatMap Ty.tyconIds
+  return sorts
+
+/-- The rendered sorts in the order `withSorts` introduces them: an
+instance-erased sort after the sorts of its instances. -/
+private def sortOrder (sig : Signature) (sorts : Array (String × Nat × List Ty)) :
+    Array (String × Nat × List Ty) := Id.run do
+  let erased (c : Nat) := sig.tycons[c]!.interp.erased > 0
+  let mut done := sorts.filter (!erased ·.2.1)
+  let mut pending := sorts.filter (erased ·.2.1)
+  while !pending.isEmpty do
+    let ready (entry : String × Nat × List Ty) :=
+      (sig.tycons[entry.2.1]!.erasedTypes.toArray.flatMap Ty.tyconIds).all fun d =>
+        !erased d || done.any (·.2.1 == d)
+    let next := pending.filter ready
+    -- A cycle (or an unrendered sort) fails in `withSorts` instead.
+    if next.isEmpty then return done ++ pending
+    done := done ++ next
+    pending := pending.filter (!ready ·)
+  return done
+
 /-- Introduce the rendered sorts as nonempty types. In polymorphic dialects a
 type constructor of arity `n` is a local of type
 `NonemptyType → … → NonemptyType`. -/
-private partial def withSorts (problem : Problem) (output : Output) (evidence : Inhabitants) (i : Nat)
+private partial def withSorts (problem : Problem) (output : Output) (evidence : Inhabitants)
+    (sorts : Array (String × Nat × List Ty)) (i : Nat)
     (tycons : Std.HashMap (Nat × List Ty) SortLocal) (b : Boundary)
     (k : Std.HashMap (Nat × List Ty) SortLocal → Boundary → MetaM α) : MetaM α := do
-  let some (name, c, args) := output.sorts[i]? | k tycons b
+  let withSorts := fun (i : Nat) => withSorts problem output evidence sorts i
+  let some (name, c, args) := sorts[i]? | k tycons b
   let real := problem.sig.resolver
+  let decl := problem.sig.tycons[c]!
+  if decl.interp.erased > 0 then
+    -- Instance-erased sorts stay real types in monomorphic dialects
+    -- (`erasedSort?`).
+    if !output.dialect.polymorphic then return ← withSorts (i + 1) tycons b k
+    -- `MulAction : (G A : NonemptyType) → Monoid G → Type`, over the local
+    -- sorts of its instances, which `sortOrder` introduces first.
+    let noConst := fun _ _ _ => throwError "IR replay: internal error: constant in a sort"
+    let local_ : Resolver := { ite := localIte, const := noConst,
+                               tycon := localTycon problem.sig tycons true (some evidence) noConst }
+    let instTypes (r : Resolver) (params : Array Expr) : MetaM Expr :=
+      Interpret.interpAnnotatedTy r (params.map typeOf) decl.erasedAnnotations
+        (Ty.arrows decl.erasedTypes .prop)
+    -- Nonempty when every instance makes it so (`Subgroup G` has `⊥`), as
+    -- a type argument must be.
+    let (type, value, nonempty, level) ← withTypeParams decl.arity fun params => do
+      let (value, sort, nonempty, level) ← forallBoundedTelescope (← instTypes real params)
+          decl.interp.erased fun insts _ => do
+        let applied ← real.tycon c [] (params.map typeOf ++ insts)
+        try
+          let value ← toNonempty applied evidence
+          let some u ← universeOf? applied | throwError "not a type"
+          return (← mkLambdaFVars (params ++ insts) value, mkConst ``NonemptyType [u], true, u)
+        catch error =>
+          trace[vampire.replay] "IR replay: sort {name} ({applied}) is not known to be nonempty: {error.toMessageData}"
+          return (← mkLambdaFVars (params ++ insts) applied, ← inferType applied, false, Level.zero)
+      let type ← forallBoundedTelescope (← instTypes local_ params) decl.interp.erased
+        fun insts _ => mkForallFVars (params ++ insts) sort
+      return (type, value, nonempty, level)
+    return ← withLocalDeclD (Name.mkSimple name) type fun x =>
+      withSorts (i + 1) (tycons.insert (c, args) { local_ := x, nonempty, level })
+        { locals := b.locals.push x, values := b.values.push value } k
   let arity := if output.dialect.polymorphic then problem.sig.tycons[c]!.arity else 0
   let (type, value, nonempty, level) ← withTypeParams arity fun params => do
     let applied ← if output.dialect.polymorphic then real.tycon c [] (params.map typeOf)
@@ -1113,34 +1268,79 @@ private partial def withSorts (problem : Problem) (output : Output) (evidence : 
         let element ← mkAppM ``Classical.choice #[inst]
         return ← withLocalDeclD (Name.mkSimple s!"vampireNonempty_{name}") instType fun h =>
           withLocalDeclD (Name.mkSimple s!"vampireInhabitant_{name}") x fun y =>
-            withSorts problem output evidence (i + 1) tycons
+            withSorts (i + 1) tycons
               { locals := b.locals ++ #[h, y], values := b.values ++ #[inst, element] } k
     let some (elementType, element) := element?
-      | withSorts problem output evidence (i + 1) tycons b k
+      | withSorts (i + 1) tycons b k
     withLocalDeclD (Name.mkSimple s!"vampireInhabitant_{name}") elementType fun y =>
-      withSorts problem output evidence (i + 1) tycons
+      withSorts (i + 1) tycons
         { locals := b.locals.push y, values := b.values.push element } k
 
 /-- Introduce the rendered symbols, typed over the local sorts. -/
-private partial def withSymbols (problem : Problem) (output : Output) (local_ : Resolver)
+private partial def withSymbols (problem : Problem) (output : Output)
+    (sorts : (Nat → List Ty → Array Expr → MetaM Expr) → Resolver)
+    (symbols : Array (String × Nat × List Ty))
     (i : Nat) (consts : Std.HashMap (Nat × List Ty) Expr) (names : Std.HashMap String Expr)
     (b : Boundary)
     (k : Std.HashMap (Nat × List Ty) Expr → Std.HashMap String Expr → Boundary → MetaM α) :
     MetaM α := do
-  let some (name, c, tys) := output.symbols[i]? | k consts names b
+  let some (name, c, tys) := symbols[i]? | k consts names b
   let decl := problem.sig.consts[c]!
   let real := problem.sig.resolver
   let k' := if output.dialect.polymorphic then decl.tyParams else 0
   let schema := if output.dialect.polymorphic then decl.type else decl.type.subst tys.toArray
+  -- The instances of erased sorts are terms over the earlier symbols.
+  let local_ : Resolver := sorts fun (c : Nat) (_ : List Ty) (tyExprs : Array Expr) => do
+    let some x := consts.get? (c, ([] : List Ty))
+      | throwError "IR replay: constant {problem.sig.consts[c]!.name} is not yet in scope"
+    let args ← tyExprs.mapM fun τ => toNonempty τ
+    return (mkAppN x args : Expr)
   let type ← withTypeParams k' fun params => do
-    mkForallFVars params (← Interpret.interpTy local_ (params.map typeOf) schema)
+    let ty ← if output.dialect.polymorphic then
+        Interpret.interpAnnotatedTy local_ (params.map typeOf) decl.annotations schema
+      else Interpret.interpTy local_ (params.map typeOf) schema
+    mkForallFVars params ty
   let value ← withTypeParams k' fun params => do
     let tyExprs ← if output.dialect.polymorphic then pure (params.map typeOf)
       else tys.toArray.mapM (Interpret.interpTy real #[])
     mkLambdaFVars params (← real.const c tys tyExprs)
   withLocalDeclD (Name.mkSimple name) type fun x =>
-    withSymbols problem output local_ (i + 1) (consts.insert (c, tys) x) (names.insert name x)
+    withSymbols problem output sorts symbols (i + 1) (consts.insert (c, tys) x) (names.insert name x)
       { locals := b.locals.push x, values := b.values.push value } k
+
+/-- The sort applications in a type, for `Signature.groundInstances`. -/
+private partial def groundOccurrences : Ty → Array (Nat × List Ty)
+  | .con c args => args.foldl (fun acc a => acc ++ groundOccurrences a) #[(c, args)]
+  | .arrow d c => groundOccurrences d ++ groundOccurrences c
+  | _ => #[]
+
+/-- The rendered symbols in the order `withSymbols` introduces them: in
+polymorphic dialects, the constants that the instances of a symbol's erased
+sorts mention before it, rendered or not. -/
+private partial def symbolOrder (sig : Signature) (output : Output) :
+    Array (String × Nat × List Ty) := Id.run do
+  if !output.dialect.polymorphic then return output.symbols
+  let mut done : Array (String × Nat × List Ty) := #[]
+  for entry in output.symbols do
+    done := visit done entry
+  return done
+where
+  visit (done : Array (String × Nat × List Ty)) (entry : String × Nat × List Ty) :
+      Array (String × Nat × List Ty) := Id.run do
+    if done.any (·.2.1 == entry.2.1) then return done
+    let mut done := done
+    let decl := sig.consts[entry.2.1]!
+    let ground := (groundOccurrences decl.type).filterMap fun key =>
+      match sig.groundInstances[key]? with
+      | some (some insts) => some insts
+      | _ => none
+    for insts in decl.annotations.map (·.2) ++ ground do
+      for t in insts do
+        for d in constsOf t do
+          if d == entry.2.1 then continue
+          let rendered := output.symbols.find? (·.2.1 == d)
+          done := visit done (rendered.getD (s!"vampireInstance_{sig.consts[d]!.name}", d, []))
+    return done.push entry
 
 /-- Introduce local hypotheses for the used facts. -/
 private partial def withFacts (problem : Problem) (local_ : Resolver) (used : Array Nat) (i : Nat)
@@ -1149,7 +1349,7 @@ private partial def withFacts (problem : Problem) (local_ : Resolver) (used : Ar
   let some index := used[i]? | k facts hyps
   let fact := problem.facts[index]!
   let statement ← withNamedTypes (fact.tyParams.map (·.1.toString)) fun params => do
-    mkForallFVars params (← Interpret.interpTm local_ (params.map typeOf) #[] fact.body)
+    mkForallFVars params (← solveHoles (← Interpret.interpTm local_ (params.map typeOf) #[] fact.body))
   withLocalDeclD (Name.mkSimple s!"fact{index}") statement fun h =>
     withFacts problem local_ used (i + 1) (facts.insert index h) (hyps.push (index, h)) k
 
@@ -1297,18 +1497,17 @@ def replay (problem : Problem) (output : Output) (proof : DecodedProof)
     else cited
   let cnfCache ← IO.mkRef {}
   let evidence ← problemEvidence problem output inhabitants
-  withSorts problem output evidence 0 {} {} fun tycons sortBoundary => do
+  let symbols := symbolOrder problem.sig output
+  let sorts := sortOrder problem.sig (sortClosure problem.sig output symbols)
+  withSorts problem output evidence sorts 0 {} {} fun tycons sortBoundary => do
     let polymorphic := output.dialect.polymorphic
-    let sortResolver : Resolver := {
+    let sortResolver (const : Nat → List Ty → Array Expr → MetaM Expr) : Resolver := {
       ite := localIte
       typeArgs := polymorphic
-      tycon := fun c args argExprs => do
-        let key := if polymorphic then (c, []) else (c, args)
-        let some entry := tycons[key]? | throwError "IR replay: sort {c} was not rendered"
-        if polymorphic then return entry.apply (← argExprs.mapM (toNonempty · evidence))
-        return entry.apply #[]
-      const := fun _ _ _ => throwError "IR replay: internal error: constant in a type" }
-    withSymbols problem output sortResolver 0 {} {} {} fun consts names symbolBoundary => do
+      tycon := localTycon problem.sig tycons polymorphic (some evidence) const
+      const }
+    withSymbols problem output sortResolver symbols 0 {} {} {}
+        fun consts names symbolBoundary => do
       do
         let flips ← match polarityFlips proof polymorphic with
           | .ok flips => pure flips

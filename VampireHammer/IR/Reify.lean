@@ -55,6 +55,8 @@ structure ReifyConfig where
   /-- Keep `Set α` an opaque sort, with `x ∈ s` as membership, instead of the
   predicate type `α → Prop` it unfolds to. -/
   opaqueSets : Bool := true
+  /-- Sorts do not depend on instance arguments (`vampire.irEraseInstanceSorts`). -/
+  erasedInstances : Bool := false
   deriving Inhabited
 
 structure ReifyContext where
@@ -68,6 +70,9 @@ structure ReifyContext where
   bound : Array FVarId := #[]
   /-- IR types of `bound`, in the same order. -/
   boundTys : Array Ty := #[]
+  /-- Where to record the instances of the instance-erased sorts reified
+  (`Annotations`), when reifying a declaration's type. -/
+  annotations? : Option (IO.Ref Annotations) := none
 
 structure ReifyState where
   sig : Signature := {}
@@ -290,7 +295,7 @@ private def sameSort (key : Expr) (arity : Nat) : ReifyM Expr := do
         let levelParams := (collectLevelParams {} key).params.toList
         modify fun s => { s with
           sig := { s.sig with tycons := s.sig.tycons.modify id fun decl =>
-            { decl with interp := { levelParams, value := key } } }
+            { decl with interp := { decl.interp with levelParams, value := key } } }
           tyconIds := s.tyconIds.insert (.expr key) id }
         return key
       return existing
@@ -457,8 +462,18 @@ partial def reifyType (e : Expr) : ReifyM Ty := do
         if unfolded != e && !unfolded.isForall then return ← reifyType unfolded
   if isPropSort e then return .prop
   let ctx ← read
+  -- Instance-erased sorts: `@MulAction G α inst` is `MulAction(G, α)` for
+  -- every instance, also a bound instance variable of the fact.
+  if ctx.config.erasedInstances then
+    if let some ty ← erasedInstanceSort? e then return ty
   if e.hasAnyFVar ctx.bound.contains then
-    unsupported m!"type {e} depends on a bound term variable"
+    -- With erased instance sorts, a bound instance may occur in the type
+    -- arguments (`SetLike (@Subgroup G inst) G`), which erase it in turn.
+    let instancesOnly ← pure ctx.config.erasedInstances <&&> pure e.getAppFn.isConst <&&>
+      (collectFVars {} e).fvarIds.allM fun x => do
+        if !ctx.bound.contains x then return true
+        return (← isClass? (← x.getType)).isSome
+    unless instancesOnly do unsupported m!"type {e} depends on a bound term variable"
   match e with
   | .sort _ => unsupported m!"universe {e} used as a type"
   | .fvar x =>
@@ -560,9 +575,115 @@ partial def globalType (n : Name) (levels : List Level) (args : Array Expr) : Re
     pure { name := n.toString, arity := args.size, interp }
   return .con id (← args.toList.mapM reifyType)
 
+/-- The sort of a class-dependent type with its instance arguments erased
+(`vampire.irEraseInstanceSorts`): `@MulAction G α inst` becomes the sort
+`MulAction(G, α)`, whose meaning `fun G α m => @MulAction G α m` takes the
+instance as a trailing erased parameter (`Interp.erased`). The sort then does
+not depend on a term, so a fact quantified over the instance stays
+polymorphic; interpretation recovers the instance by unification. `none` when
+`e` has no instance argument, or when a remaining argument is not a type. -/
+partial def erasedInstanceSort? (e : Expr) : ReifyM (Option Ty) := do
+  let ctx ← read
+  let .const _ _ := e.getAppFn | return none
+  if ← isProp e then return none
+  let args := e.getAppArgs
+  let mut positions : Array Nat := #[]
+  for h : i in [:args.size] do
+    let argType ← instantiateMVars (← inferType args[i])
+    if (← isClass? argType).isSome then
+      -- The instance's class may mention types, not terms of the fact.
+      if argType.hasAnyFVar ctx.bound.contains then return none
+      positions := positions.push i
+    else if args[i].hasAnyFVar ctx.bound.contains then return none
+    else
+      -- Every other argument is a type: the sort's parameters.
+      let .sort l ← whnfD argType | return none
+      if l.isZero then return none
+  if positions.isEmpty then return none
+  let types ← positions.mapM fun i => do instantiateMVars (← inferType args[i]!)
+  -- The instances, for the annotations of a declaration's type; their own
+  -- sorts are not recorded.
+  let insts? ← if ctx.annotations?.isNone then pure none else
+    try
+      withReader (fun c => { c with annotations? := none }) do
+        some <$> positions.toList.mapM fun i => reifyTerm args[i]!
+    catch ex =>
+      if ex.isInterrupt || ex.isRuntime then throw ex
+      pure none
+  -- A later instance's class may mention an earlier instance (`Module R M`
+  -- after `Semiring R`), which becomes its local.
+  let decls := types.mapIdx fun j type =>
+    (Name.mkSimple s!"inst{j}", BinderInfo.instImplicit, fun (earlier : Array Expr) =>
+      pure <| type.replace fun t =>
+        (positions.extract 0 j).findIdx? (args[·]! == t) |>.map (earlier[·]!))
+  withLocalDecls decls fun locals => do
+    let mut erasedArgs := args
+    for (i, x) in positions.zip locals do erasedArgs := erasedArgs.set! i x
+    let body := mkAppN e.getAppFn erasedArgs
+    let erased := locals.map (·.fvarId!)
+    -- The type parameters, as for an atom sort; the instances come last.
+    let vars ← (collectFVars {} body).fvarIds.filterM fun x => do
+      if erased.contains x then return false
+      if ctx.tyVars.contains x then return true
+      if ctx.bound.contains x then return false
+      let .sort l ← whnfD (← x.getType) | return false
+      return !l.isZero
+    -- A local term other than the erased instances fixes the sort's meaning;
+    -- one that depends on a type parameter cannot be kept fixed.
+    for y in (collectFVars {} body).fvarIds do
+      if erased.contains y || vars.contains y then continue
+      if (← instantiateMVars (← y.getType)).hasAnyFVar vars.contains then return none
+    let (key, levelParams) ← canonicalKey (vars ++ erased) body
+    -- The sorts of the erased parameters over the sort's parameters, each in
+    -- the scope of the earlier ones (`MulAction(G, A)` takes a `Monoid(G)`).
+    let recorded ← IO.mkRef #[]
+    let erasedTypes ← try
+        withReader (fun c => { c with tyVars := vars, bound := #[], boundTys := #[],
+                                      annotations? := some recorded }) do
+          let mut tys := #[]
+          for j in [:locals.size] do
+            let ty ← withReader (fun c => { c with bound := erased.extract 0 j, boundTys := tys }) do
+              reifyType (← inferType locals[j]!)
+            tys := tys.push ty
+          pure (some tys.toList)
+      catch ex =>
+        if ex.isInterrupt || ex.isRuntime then throw ex
+        pure none
+    let some erasedTypes := erasedTypes | return none
+    let erasedAnnotations ← recorded.get
+    let id ← tyconId (.expr key) fun _ => do
+      pure { name := ← hint key, arity := vars.size, erasedTypes, erasedAnnotations,
+             interp := { levelParams, value := key, erased := erased.size } }
+    let ty := .con id (← vars.toList.mapM fun x => do
+      if ctx.tyVars.contains x then return .var (← tyVarIndex x)
+      reifyType (.fvar x))
+    if let (some ref, some insts) := (ctx.annotations?, insts?) then
+      ref.modify (·.push (ty, insts))
+    -- The instances of a ground occurrence, for occurrences without annotation.
+    let instances := positions.map (args[·]!)
+    if instances.all fun inst => !inst.hasExprMVar &&
+        !inst.hasAnyFVar fun x => ctx.bound.contains x || ctx.tyVars.contains x then
+      let .con _ tyArgs := ty | return some ty
+      let key := (id, tyArgs)
+      let tms? ← try
+          withReader (fun c => { c with annotations? := none }) do
+            some <$> instances.toList.mapM reifyTerm
+        catch ex =>
+          if ex.isInterrupt || ex.isRuntime then throw ex
+          pure none
+      modify fun s =>
+        let recorded := match s.sig.groundInstances[key]?, tms? with
+          | none, tms? => tms?
+          | some (some earlier), some tms => if earlier == tms then some earlier else none
+          | _, _ => none
+        { s with sig.groundInstances := s.sig.groundInstances.insert key recorded }
+    return some ty
+
 /-- An opaque type, abstracted over the type variables it mentions. -/
 partial def atomType (e : Expr) : ReifyM Ty := do
   let ctx ← read
+  if e.hasAnyFVar ctx.bound.contains then
+    unsupported m!"type {e} depends on a bound term variable"
   if ctx.structuralTypesOnly then unsupported m!"type {e} has no structural IR schema"
   if e.hasExprMVar then unsupported m!"type {e} contains metavariables"
   -- Abstract over the type variables and the local types it mentions, in
@@ -724,10 +845,11 @@ partial def reifyApp (e : Expr) : ReifyM Tm := do
     if let some t ← builtinApp? n args then return t
     if let some ctorApp ← constructorAlias? n levels args then return ← reifyTerm ctorApp
     -- A type argument that depends on terms (`Nonempty ↑(f '' s)`): one atom
-    -- over those terms, the same for a bound `s` in a lemma.
+    -- over those terms, the same for a bound `s` in a lemma, and over the
+    -- other data it applies (`liftableData`).
     if ← args.anyM (fun a => do
         return !a.hasLooseBVars && (← isType a) && !(← termsInType a).isEmpty) then
-      return ← atomTerm e
+      return ← atomTerm e (liftData := true)
     if let some t ← specializedApp? fn args then return t
     withFallback (do
         let id ← globalConst n levels
@@ -865,22 +987,75 @@ partial def globalConst (n : Name) (levels : List Level) : ReifyM Nat := do
       let params := xs.extract k xs.size
       let paramIds := params.map (·.fvarId!)
       withReader (fun c => { c with tyVars, bound := #[], boundTys := #[] }) do
+        -- With instance-erased sorts, a type may depend on the instance
+        -- parameters: `[MulAction α β]` after `[Monoid α]`, `Subgroup G inst`.
+        let erased := (← read).config.erasedInstances
+        let instanceParams ← if erased then
+            params.filterM fun x => return (← isClass? (← x.fvarId!.getType)).isSome
+          else pure #[]
+        let dependent (e : Expr) : Bool :=
+          e.hasAnyFVar fun y => paramIds.contains y && !instanceParams.contains (.fvar y)
+        -- The instances of the erased sorts are recorded over the earlier
+        -- parameters, bound as the IR binders of the arrows.
+        let recorded ← IO.mkRef #[]
+        let annotated (j : Nat) (domains : Array Ty) (x : ReifyM Ty) : ReifyM Ty :=
+          if erased then
+            withReader (fun c => { c with bound := paramIds.extract 0 j, boundTys := domains,
+                                          annotations? := some recorded }) x
+          else x
         let mut domains := #[]
-        for x in params do
-          let d ← x.fvarId!.getType
+        for h : j in [:params.size] do
+          let d ← params[j].fvarId!.getType
           if isTypeParamDomain d then unsupported m!"{n} has a type parameter after a term parameter"
-          if d.hasAnyFVar paramIds.contains then unsupported m!"{n} has a dependent parameter"
+          if dependent d || (!erased && d.hasAnyFVar paramIds.contains) then
+            unsupported m!"{n} has a dependent parameter"
           if ← isProp d then unsupported m!"{n} has a proof parameter"
-          domains := domains.push (← reifyType d)
-        if body.hasAnyFVar paramIds.contains then unsupported m!"{n} has a dependent result type"
-        let result ← reifyType body
+          domains := domains.push (← annotated j domains (reifyType d))
+        if dependent body || (!erased && body.hasAnyFVar paramIds.contains) then
+          unsupported m!"{n} has a dependent result type"
+        let result ← annotated params.size domains (reifyType body)
         pure { name := n.toString, tyParams := k, type := Ty.arrows domains.toList result,
-               interp := some interp : ConstDecl }
+               interp := some interp, annotations := ← recorded.get : ConstDecl }
     constId key fun _ => pure decl
   catch ex =>
     if ex.isInterrupt || ex.isRuntime then throw ex
     modify fun s => { s with rejectedGlobals := s.rejectedGlobals.insert key }
     throw ex
+
+/-- The largest subterms of `root` (not `root` itself, nothing under a binder)
+that are data mentioning free variables, with a type that mentions none of
+`avoid` and depends on no term: neither types, proofs nor instances, and not a
+bound variable, over which `atomTermCore` abstracts anyway. -/
+partial def liftableData (root : Expr) (avoid : Array Expr) : ReifyM (Array Expr) := do
+  let ctx ← read
+  let rec visit (t : Expr) (acc : Array Expr) : ReifyM (Array Expr) := do
+    let t := t.consumeMData
+    if t.hasLooseBVars || t.hasExprMVar || !t.hasFVar || avoid.contains t then return acc
+    if t.isFVar && (ctx.bound.contains t.fvarId! || ctx.tyVars.contains t.fvarId!) then return acc
+    -- `none`: neither lifted nor searched (types, proofs, instances, type
+    -- families); `some false`: searched below.
+    let liftable? ← try
+        if t == root then pure (some false)
+        else if (← isType t) || (← isProof t) then pure none
+        else
+          let type ← Core.betaReduce (← instantiateMVars (← inferType t))
+          if (← isClass? type).isSome then pure none
+          else if ← pure type.isForall <&&> forallTelescopeReducing type fun _ b => pure b.isSort then
+            pure none
+          else pure (some (!type.isSort &&
+            !(type.find? (avoid.contains ·)).isSome && (← termsInType type).isEmpty &&
+            !type.hasAnyFVar ctx.bound.contains))
+      catch ex =>
+        if ex.isInterrupt || ex.isRuntime then throw ex
+        pure (some false)
+    let some liftable := liftable? | return acc
+    if liftable then return if acc.contains t then acc else acc.push t
+    unless t.isApp do return acc
+    let mut acc := acc
+    if !t.getAppFn.isConst then acc ← visit t.getAppFn acc
+    for arg in t.getAppArgs do acc ← visit arg acc
+    return acc
+  visit root #[]
 
 /-- An atom, with the proofs among the direct arguments of an application
 generalized: `@invFun α β ⟨a⟩` is the atom `fun h => @invFun α β h` applied
@@ -888,7 +1063,7 @@ to the proof, so that it is the same symbol as `@invFun α β h` under a bound
 `h : Nonempty α` in a lemma (`atomTermCore` abstracts over the generalized
 proofs as over bound variables). Proofs of one proposition are one symbol, so
 nothing is lost. -/
-partial def atomTerm (e : Expr) : ReifyM Tm := do
+partial def atomTerm (e : Expr) (liftData : Bool := false) : ReifyM Tm := do
   if !e.isApp || (← isProof e) then return ← atomTermCore e #[]
   let args := e.getAppArgs
   -- The subterms to generalize: proofs among the direct arguments, and the
@@ -909,6 +1084,13 @@ partial def atomTerm (e : Expr) : ReifyM Tm := do
     let t ← instantiateMVars (← y.getType)
     -- Also unfolded: `α ≃o β` is `RelIso (· ≤ ·) (· ≤ ·)`.
     fvarTypes := fvarTypes.push t |>.push (← Core.betaReduce (← whnfR t))
+  -- With `liftData`, also the largest data subterms whose types do not depend
+  -- on those terms (`x : K` in `A.valuation x < 1`, the sort `A.ValueGroup`
+  -- depending on `A`): the atom is then a function of them, `c(A, x)`, and
+  -- an equation `x = y` still relates `c(A, x)` and `c(A, y)`.
+  if liftData then
+    for u in ← liftableData e generalize do
+      unless generalize.contains u do generalize := generalize.push u
   generalize := generalize.filter fun u =>
     !fvarTypes.any fun t => (t.find? (· == u)).isSome
   if generalize.isEmpty then return ← atomTermCore e #[]

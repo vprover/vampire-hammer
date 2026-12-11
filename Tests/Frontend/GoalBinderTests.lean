@@ -64,8 +64,10 @@ set_option vampire.outputPath "artifacts/goal-binders/nested-chain.p" in
 theorem nested_chain (domain : Domain) (a b c : domain.carrier) (q : Prop)
     (ab : Connected domain a b) (bc : Connected domain b c) (hq : q) :
     Connected domain a c ∧ q := by
-  fail_if_success vampire [ab, bc, hq] (alignNestedDefinitions := false)
-  vampire [ab, bc, hq]
+  -- Without alignment the unfolding plan leaves the folded hypotheses apart;
+  -- the `grind` mode relates them through `Connected`'s equation instead.
+  fail_if_success vampire [ab, bc, hq] (unfoldMode := "plan") (alignNestedDefinitions := false)
+  vampire [ab, bc, hq] (unfoldMode := "grind") (alignNestedDefinitions := false)
 
 #print axioms class_law
 #print axioms alias_law

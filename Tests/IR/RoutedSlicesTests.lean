@@ -12,6 +12,10 @@ almost all of every slice is returned unspent. -/
 
 open Lean
 
+elab "with_processors " processors:num tactic:tactic : tactic =>
+  withOptions (VampireHammer.Export.Internal.Processors.withBudget · processors.getNat) <|
+    Lean.Elab.Tactic.evalTactic tactic
+
 def sliceLog : System.FilePath := "artifacts/vampire-slices.log"
 
 def resetSliceLog : IO Unit := do
@@ -78,6 +82,15 @@ example (p q : Nat → Prop) (a : Nat) (hp : ∀ x, p x) (hq : ∀ x, q x) : p a
 #eval expectCalls #[("fo", 70, 70, "plain"), ("fo", 66, 70, "plain"),
   ("fo", 47, 50, "plain"), ("fo", 46, 50, "plain")]
 
+-- A single processor still gets the sequential reserve with parallel enabled.
+#eval resetSliceLog
+set_option vampire.parallel true in
+example (p q : Nat → Prop) (a : Nat) (hp : ∀ x, p x) (hq : ∀ x, q x) : p a ∧ q a := by
+  with_processors 1 fail_if_success vampire [hp, hq]
+  exact ⟨hp a, hq a⟩
+#eval expectCalls #[("fo", 70, 70, "plain"), ("fo", 66, 70, "plain"),
+  ("fo", 47, 50, "plain"), ("fo", 46, 50, "plain")]
+
 /-! Without the reserve, the main attempt starts with the whole clock. -/
 
 #eval resetSliceLog
@@ -90,7 +103,7 @@ example (p q : Nat → Prop) (a : Nat) (hp : ∀ x, p x) (hq : ∀ x, q x) : p a
   unless calls[0]?.any (fun (call : String × Nat × String) => call.2.1 == 100) do
     throw <| IO.userError s!"expected the main attempt to start with 100d, got {calls}"
 
-/-! In parallel mode (on more than one hardware thread), a goal the
+/-! In parallel mode (with more than one allocated processor), a goal the
 decomposition can split races the main attempt from the start instead of
 waiting for it to fail: both start with the whole clock. The main attempt's
 renderings get 10 s; the decomposition's first branch gets half of its 10 s.
@@ -99,7 +112,7 @@ Every branch call is one of those. -/
 #eval resetSliceLog
 set_option vampire.parallel true in
 example (p q : Nat → Prop) (a : Nat) (hp : ∀ x, p x) (hq : ∀ x, q x) : p a ∧ q a := by
-  fail_if_success vampire [hp, hq]
+  with_processors 4 fail_if_success vampire [hp, hq]
   exact ⟨hp a, hq a⟩
 #eval do
   let calls ← sliceCalls
@@ -128,7 +141,7 @@ use the whole clock. -/
 #eval resetSliceLog
 set_option vampire.parallel true in
 example (P : (Nat → Nat) → Prop) (f : Nat → Nat) (h : ∀ g : Nat → Nat, P g) : P f := by
-  fail_if_success vampire [h]
+  with_processors 4 fail_if_success vampire [h]
   exact h f
 #eval do
   let calls ← sliceCalls

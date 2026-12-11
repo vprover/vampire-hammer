@@ -350,7 +350,9 @@ def termAlgebraInference (input : RuleInput) (inference : Inference) : MetaM (Op
         let some equation ← notArgument? literal | return none
         let some (_, lhs, rhs) := equation.eq? | return none
         let (as, bs) := (lhs.getAppArgs, rhs.getAppArgs)
+        unless as.size == bs.size && (← isDefEq lhs.getAppFn rhs.getAppFn) do return none
         let start ← typeArgumentCount as
+        unless start < as.size do return none
         let mut disequations := #[]
         for i in [start:as.size] do
           disequations := disequations.push (mkNot (← spelledAs target as[i]! bs[i]!))

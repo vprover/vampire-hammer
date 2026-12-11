@@ -376,9 +376,31 @@ partial def dependsOnTarget (proof : Expr) (target : Name)
         pending := pending ++ value.getUsedConstants
   return false
 
+/-- Lean's completion blacklist skips private declarations in anonymous files
+whose generated module name starts with an underscore. Their theorem
+signatures are still usable as premises in the current file. -/
+private def privateModuleTree? : MetaM (Option (LazyDiscrTree.ModuleDiscrTreeRef (Name × LibrarySearch.DeclMod))) := do
+  let env ← getEnv
+  unless env.header.mainModule.isInternal do return none
+  let mut tree : LazyDiscrTree.PreDiscrTree (Name × LibrarySearch.DeclMod) := {}
+  for info in ← env.getLocalConstantInfos (skipTheoremSubDecls := true) do
+    unless info.kind == .thm && isPrivateName info.name && !(privateToUserName info.name).isInternal do
+      continue
+    if Linter.isDeprecated env info.name || completionBlackListExt.isTagged env info.name then continue
+    let entries ← withReducible <| forallTelescope info.toConstantVal.type fun _ body => do
+      let entry ← LazyDiscrTree.InitEntry.fromExpr body (info.name, LibrarySearch.DeclMod.none)
+      if entry.key == .const ``Iff 2 then
+        return #[entry, ← entry.mkSubEntry 0 (info.name, .mp), ← entry.mkSubEntry 1 (info.name, .mpr)]
+      return #[entry]
+    for entry in entries do
+      tree := tree.push entry.key entry.entry
+  let index ← LazyDiscrTree.dropKeys tree.toLazy LibrarySearch.droppedKeys
+  return some { ref := ← IO.mkRef index }
+
 /-- The body of `collect`: the bounded selection loop. -/
 private def collectCore (lemmas : Array Lemma) (exclude? : Option Name)
     (limit : Nat) : MetaM (Array Lemma) := do
+  let privateTree? := (← attempt attemptBudget privateModuleTree?).getD none
   let mut knownDomains : Std.HashSet Name := {}
   for lemma in lemmas do
     for name in (← AttributeLemmas.domainHeads lemma.type).toArray do
@@ -413,7 +435,12 @@ private def collectCore (lemmas : Array Lemma) (exclude? : Option Name)
         checkSystem "sibling lemma collection"
         let saved ← saveState
         let candidates ←
-          match ← attempt attemptBudget <| Lean.Meta.LibrarySearch.libSearchFindDecls query with
+          match ← attempt attemptBudget (do
+            let localCandidates ← match privateTree? with
+              | some tree =>
+                pure <| (← LazyDiscrTree.findModuleMatches tree query).appendResultsAux #[] (fun _ x => x)
+              | none => pure #[]
+            return localCandidates ++ (← LibrarySearch.libSearchFindDecls query)) with
           | some candidates => pure candidates
           | none => do
             trace[vampire.premises] "sibling retrieval failed for {query}"
@@ -496,7 +523,8 @@ def collect (lemmas : Array Lemma) (exclude? : Option Name := none) :
   -- window that died mid-build would retry the whole build on every query. The
   -- index is therefore warmed once in its own window before the bounded loop;
   -- when the warmup fails, a later case of the same process retries it.
-  unless (← attempt (min warmupBudget (remaining / 2)) <|
+  let warmup := if coreCtx.maxHeartbeats == 0 then warmupBudget else min warmupBudget (remaining / 2)
+  unless (← attempt warmup <|
       Lean.Meta.LibrarySearch.libSearchFindDecls (mkConst ``True)).isSome do
     trace[vampire.premises] "sibling selection skipped: index warmup exceeded the window"
     return #[]

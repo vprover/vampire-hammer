@@ -1,5 +1,6 @@
 import Lean
 import VampireHammer.IR.Basic
+import VampireHammer.Options
 
 /-!
 # Instances
@@ -228,6 +229,15 @@ private partial def instantiations (source : Source) (levelParams : List Name) (
     let some pattern := patterns[i]? | return
     let pattern ← instantiateMVars pattern
     let .const head _ := pattern.getAppFn | search (i + 1)
+    -- A pattern without an open type variable cannot extend the
+    -- instantiation: the instances are synthesized from the types
+    -- (`instantiate`). Branching on it would only repeat the same
+    -- instantiation and spend the attempts that other ground prefixes need
+    -- (`iInf_le` at `β` along every instance path, never at `α`).
+    let openTypes ← typeVars.filterM fun v => return !(← v.mvarId!.isAssigned)
+    unless (pattern.findMVar? fun m => openTypes.any (·.mvarId! == m)).isSome do
+      search (i + 1)
+      return
     for g in ground do
       unless g.getAppFn.isConstOf head do continue
       attempts.modify (· - 1)
@@ -902,6 +912,53 @@ private partial def constructorForm? (e : Expr) (depth : Nat := 3) : MetaM (Opti
     result := mkApp result arg'
   return some result
 
+/-- Where an equation of a definition comes from: a theorem, or the
+definition itself (`∀ xs, f xs = body`, by `rfl`). -/
+inductive EquationSource where
+  | theorem (name : Name)
+  | definition (name : Name)
+  deriving Inhabited
+
+/-- The equation as a proof term with fresh universe metavariables, and its
+type. -/
+def EquationSource.instantiate : EquationSource → MetaM (Expr × Expr)
+  | .theorem name => do
+    let c ← mkConstWithFreshMVarLevels name
+    return (c, ← inferType c)
+  | .definition name => do
+    let info ← getConstInfoDefn name
+    let levels ← info.levelParams.mapM fun _ => mkFreshLevelMVar
+    let value := info.value.instantiateLevelParams info.levelParams levels
+    let f := mkConst name levels
+    lambdaTelescope value fun xs body => do
+      let lhs := mkAppN f xs
+      return (← mkLambdaFVars xs (← mkEqRefl lhs), ← mkForallFVars xs (← mkEq lhs body))
+
+/-- Whether the value of the definition `name` recurses: it applies `name` or
+an auxiliary of it (`f._unary`), a recursor or `WellFounded.fix`. -/
+private def recursiveValue (env : Environment) (name : Name) (value : Expr) : Bool :=
+  (value.find? fun e => match e with
+    | .const used _ =>
+      used == name || (name.isPrefixOf used && !isMatcherCore env used) ||
+        isAuxRecursor env used || isRecCore env used || used == ``WellFounded.fix
+    | _ => false).isSome
+
+/-- The equations of `name` without generating any theorem: the generated
+`name.eq_1 …` if present, else for a non-recursive definition its defining
+equation. -/
+def existingEquations? (env : Environment) (name : Name) : Option (Array EquationSource) := Id.run do
+  let eqn (i : Nat) := name.str s!"eq_{i}"
+  if env.contains (eqn 1) then
+    let mut found := #[]
+    let mut i := 1
+    while env.contains (eqn i) && i ≤ 64 do
+      found := found.push (.theorem (eqn i))
+      i := i + 1
+    return some found
+  let some (.defnInfo info) := env.find? name | return none
+  if recursiveValue env name info.value then return none
+  return some #[.definition name]
+
 /-- The *equation closure* of the facts: Lean's equation lemmas
 (`getEqnsFor?`) of every definition they apply, instantiated at the
 occurrence's type and instance arguments (its explicit arguments stay
@@ -912,14 +969,27 @@ at `ℤ`), which the instance unfoldings leave out. The equations' own
 definitions follow, for `rounds` rounds. Then the constructor forms of the
 closed values of inductive types in all of these (`-1 = Int.negSucc 0`,
 `(2 : ℕ) = Nat.succ 1`), so that the equations on constructors apply. All are
-theorems or `rfl`. At most `limit` facts. -/
-def equationClosure (facts : Array Source) (limit : Nat := 128) (rounds : Nat := 3) :
+theorems or `rfl`. At most `limit` facts.
+
+With `propositions`, definitions of propositions (`Monotone f`) get their
+equations too, as `↔` (`iff_of_eq`): the `grind` unfolding mode keeps them
+folded, and this is what connects them to their unfolded statements.
+
+Without `realize`, no equation theorem is generated: Lean realizes them
+lazily, through the environment's task machinery, and waiting for that from
+a raced search worker with a single thread (`-j 1`) never returns. Equations
+already in the environment are used as they are, and a non-recursive
+definition gets its equation `∀ xs, f xs = body` directly, by `rfl`, the
+statement of its `eq_1`. Recursive definitions without generated equations
+then have none. -/
+def equationClosure (facts : Array Source) (limit : Nat := 128) (rounds : Nat := 3)
+    (propositions : Bool := false) (realize : Bool := true) :
     MetaM (Array Source) := do
   let original ← getLCtx
   let found ← IO.mkRef (#[] : Array Source)
   let statements ← IO.mkRef (#[] : Array Expr)
   let seen ← IO.mkRef ({} : Std.HashSet Expr)
-  let eqnsCache ← IO.mkRef ({} : Std.HashMap Name (Option (Array Name)))
+  let eqnsCache ← IO.mkRef ({} : Std.HashMap Name (Option (Array EquationSource)))
   let local_ (e : Expr) : Bool := !e.hasAnyFVar (!original.contains ·)
   let push (kind : String) (statement proof : Expr) : MetaM Unit := do
     if (← statements.get).contains statement then return
@@ -927,7 +997,7 @@ def equationClosure (facts : Array Source) (limit : Nat := 128) (rounds : Nat :=
     let index := (← found.get).size
     found.modify (·.push { name := Name.mkSimple s!"{kind}_{index}", statement,
                            proof? := some (← mkExpectedTypeHint proof statement) })
-  let eqnsOf (name : Name) : MetaM (Option (Array Name)) := do
+  let eqnsOf (name : Name) : MetaM (Option (Array EquationSource)) := do
     if let some cached := (← eqnsCache.get)[name]? then return cached
     let env ← getEnv
     let eligible ← do
@@ -937,7 +1007,10 @@ def equationClosure (facts : Array Source) (limit : Nat := 128) (rounds : Nat :=
           pure !(isInstanceCore env name || (← isProjectionFn name) || isMatcherCore env name ||
             isAuxRecursor env name || (← getReducibilityStatus name) == .irreducible)
         | _ => pure false
-    let eqns ← if eligible then (try getEqnsFor? name catch _ => pure none) else pure none
+    let eqns ← if !eligible then pure none
+      else if realize then
+        pure ((← try getEqnsFor? name catch _ => pure none).map (·.map .theorem))
+      else pure (existingEquations? env name)
     eqnsCache.modify (·.insert name eqns)
     return eqns
   -- What the prover cannot use: a panic, or a structure of functions or proofs.
@@ -979,8 +1052,8 @@ def equationClosure (facts : Array Source) (limit : Nat := 128) (rounds : Nat :=
       if (← found.get).size ≥ limit then return
       let saved ← saveState
       try
-        let c ← mkConstWithFreshMVarLevels eqn
-        let (ms, _, type) ← forallMetaTelescopeReducing (← inferType c)
+        let (c, eqnType) ← eqn.instantiate
+        let (ms, _, type) ← forallMetaTelescopeReducing eqnType
         let some (_, lhs, rhs) := type.eq? | saved.restore; continue
         let n := lhs.getAppNumArgs
         if n > e.getAppNumArgs || lhs.getAppFn.constName? != some name then saved.restore; continue
@@ -991,7 +1064,10 @@ def equationClosure (facts : Array Source) (limit : Nat := 128) (rounds : Nat :=
         -- sides' sorts are spelled differently, and translation drops it.
         unless (← instantiateMVars (← inferType lhs)) == (← instantiateMVars (← inferType rhs)) do
           saved.restore; continue
-        close "equation" type (mkAppN c ms)
+        if propositions && (← isProp lhs) then
+          close "equation" (mkIff lhs rhs) (← mkAppM ``iff_of_eq #[(mkAppN c ms).headBeta])
+        else
+          close "equation" type (mkAppN c ms).headBeta
       catch _ => saved.restore
   -- A class operation at a concrete instance, to its implementation.
   let implementation (e : Expr) : MetaM Unit := do
@@ -1025,7 +1101,8 @@ def equationClosure (facts : Array Source) (limit : Nat := 128) (rounds : Nat :=
       if !local_ shape || (← seen.get).contains shape then return .continue
       seen.modify (·.insert shape)
       try
-        if (← inferType e).isSort then return .continue
+        if (← inferType e).isSort then
+          unless propositions && (← isProp e) do return .continue
       catch _ => return .continue
       implementation e
       equations e
@@ -1153,7 +1230,14 @@ whose type mentions an earlier binder that is not a type parameter
 such a binder makes the rest of the statement one opaque atom. -/
 def unrepresentableBinders (statement : Expr) : MetaM (Array Nat) :=
   forallTelescope statement fun xs _ => do
+    -- With instance-erased sorts (on the equations path), a sort depends on
+    -- instances only through erased arguments: `[MulAction G α]` after
+    -- `[Group G]` is the sort `MulAction(G, α)`.
+    let options ← getOptions
+    let erase := vampire.irEraseInstanceSorts.get options &&
+      vampire.irInstanceMode.get options == "equations"
     let mut others : Array FVarId := #[]
+    let mut instanceBinders : Array FVarId := #[]
     let mut result := #[]
     for h : i in [:xs.size] do
       let x := xs[i]
@@ -1162,8 +1246,12 @@ def unrepresentableBinders (statement : Expr) : MetaM (Array Nat) :=
       if ← isTypeLike type then
         result := result.push i
       else if !(← isProp type) && type.hasAnyFVar others.contains then
-        -- A sort depending on a term (`P : RingPreordering F (toCommRing inst)`).
-        result := result.push i
+        -- A sort depending on a term (`P : RingPreordering F (toCommRing inst)`),
+        -- unless the term is an instance and instances are erased.
+        unless erase && (← isClass? type).isSome &&
+            !type.hasAnyFVar (fun y => others.contains y && !instanceBinders.contains y) do
+          result := result.push i
+      if (← isClass? type).isSome then instanceBinders := instanceBinders.push x.fvarId!
       others := others.push x.fvarId!
     -- A proof binder that the statement uses (`WithTop.instMonoidWithZero α
     -- inst₁ inst₂ inst₃` with `inst₂ : NoZeroDivisors α (… inst₁)`), with a
@@ -1184,7 +1272,7 @@ def unrepresentableBinders (statement : Expr) : MetaM (Array Nat) :=
     -- would be packed into an atom over the instance.
     let instances ← (List.range xs.size).filterM fun i => do
       return !result.contains i && (← isClass? (← inferType xs[i]!)).isSome
-    if instances.isEmpty then return result.qsort (· < ·)
+    if instances.isEmpty || erase then return result.qsort (· < ·)
     let ids := instances.map (xs[·]!.fvarId!)
     let found ← IO.mkRef (#[] : Array FVarId)
     let budget ← IO.mkRef (2000 : Nat)
@@ -1314,8 +1402,10 @@ private partial def binderMatches (source : Source) (levelParams : List Name) (n
   let found ← IO.mkRef #[]
   let attempts ← IO.mkRef (256 : Nat)
   let steps ← IO.mkRef (4096 : Nat)
+  -- The number of matches the current search may reach (see the seeds below).
+  let cap ← IO.mkRef limit
   let rec search (i : Nat) (matched : Bool) : MetaM Unit := do
-    if (← found.get).size ≥ limit || (← attempts.get) == 0 || (← steps.get) == 0 then return
+    if (← found.get).size ≥ (← cap.get) || (← attempts.get) == 0 || (← steps.get) == 0 then return
     steps.modify (· - 1)
     -- At the end of the patterns: the most specific matches come first.
     if i ≥ patterns.size then
@@ -1364,6 +1454,54 @@ private partial def binderMatches (source : Source) (levelParams : List Name) (n
               search (i + 1) true
       saved.restore
     search (i + 1) matched
+  -- Seeds: the distinct assignments of the type binders that single
+  -- pattern matches make. The search is depth first under one budget, so
+  -- the first ground application it meets (usually the goal's) would use it
+  -- up: a hypothesis about another type (`h ∈ myStab H b` next to a goal
+  -- about `G`) would get no instance. Each seed is searched on its own, with
+  -- its own budget and a fair share of `limit`, before the unseeded search.
+  let matchPrefix (pattern g : Expr) (m : Nat) : MetaM Bool := do
+    let fn := pattern.getAppFn
+    try
+      withTransparency .instances
+        (isDefEq (mkAppN fn (pattern.getAppArgs.extract 0 m)) (mkAppN fn (g.getAppArgs.extract 0 m)))
+    catch _ => pure false
+  let mut seeds : Array (Nat × Expr) := #[]
+  let mut seen : Array (Array (Option Expr)) := #[]
+  for i in [:patterns.size] do
+    let pattern := patterns[i]!
+    let fn := pattern.getAppFn
+    let k := pattern.getAppNumArgs
+    for g in ground do
+      if seeds.size ≥ limit then break
+      unless g.getAppFn.constName? == fn.constName? do continue
+      let m := min k g.getAppNumArgs
+      if m == 0 then continue
+      let saved ← saveState
+      if ← matchPrefix pattern g m then
+        let values ← required.mapM fun v => do
+          let v ← instantiateMVars v
+          return if v.hasMVar then none else some v
+        if values.any Option.isSome && !seen.contains values then
+          seen := seen.push values
+          seeds := seeds.push (i, g)
+      saved.restore
+  if seeds.size > 1 then
+    let share := max 1 (limit / seeds.size)
+    for (i, g) in seeds do
+      if (← found.get).size ≥ limit then break
+      let pattern := patterns[i]!
+      let m := min pattern.getAppNumArgs g.getAppNumArgs
+      let saved ← saveState
+      if ← matchPrefix pattern g m then
+        attempts.set 256
+        steps.set 4096
+        cap.set (min limit ((← found.get).size + share))
+        search 0 false
+      saved.restore
+  attempts.set 256
+  steps.set 4096
+  cap.set limit
   search 0 false
   found.get
 
@@ -1494,14 +1632,33 @@ prover would have to find `P` by higher-order unification, which is not
 pattern unification here (`P |a| ≟ |a| * |a| = a * a`). The other binders
 determined by the match are instantiated, the rest stay quantified; the
 original premise is kept. At most `limit` instances per premise. -/
-def motiveInstances (sources : Array Source) (fixedLevels : List Name) (limit : Nat := 4) :
-    MetaM (Array Source) := do
+def motiveInstances (sources : Array Source) (fixedLevels : List Name) (limit : Nat := 4)
+    (laws : Array Source := #[]) : MetaM (Array Source) := do
   let some goalSource := sources.find? (·.role == .negatedConjecture) | return #[]
   let some goal := goalSource.statement.consumeMData.not? | return #[]
   let candidates := openSubterms goal
+  -- The local hypotheses (axioms proved by a local variable), which a motive
+  -- over a local variable generalizes, as `induction x generalizing …` would.
+  let hypotheses := sources.filterMap fun source => do
+    guard (source.role == .axiom)
+    let proof ← source.proof?
+    guard proof.isFVar
+    return source.statement
+  -- The motives for `s`: `fun y => G[s := y]`, and for a local variable `s`
+  -- that hypotheses mention, also `fun y => H₁[s := y] → … → G[s := y]`.
+  let motives (s sType : Expr) : MetaM (Array Expr) := withLocalDeclD `y sType fun y => do
+    let plain ← mkLambdaFVars #[y] ((← kabstract goal s).instantiate1 y)
+    unless s.isFVar do return #[plain]
+    let mentioning := hypotheses.filter (·.containsFVar s.fvarId!)
+    if mentioning.isEmpty then return #[plain]
+    let mut body := (← kabstract goal s).instantiate1 y
+    for h in mentioning.reverse do
+      body := mkForall `h .default ((← kabstract h s).instantiate1 y) body
+    return #[← mkLambdaFVars #[y] body, plain]
   let mut result := #[]
-  for source in sources do
-    if source.role != .axiom then continue
+  for source in sources ++ laws do
+    -- Datatype induction laws (`laws`) are instantiated too.
+    if source.role != .axiom && !laws.any (·.name == source.name) then continue
     let some proof := source.proof? | continue
     let saved ← saveState
     let found ← try
@@ -1520,27 +1677,31 @@ def motiveInstances (sources : Array Source) (fixedLevels : List Name) (limit : 
           let some i := ms.findIdx? (· == .mvar p) | return #[]
           let pattern := concl.appArg!
           let mut instances : Array (Expr × Expr) := #[]
+          -- A datatype's induction law only at a local variable, as
+          -- `induction x` would use it.
+          let isLaw := laws.any (·.name == source.name)
           for s in candidates do
             if instances.size ≥ limit then break
-            let saved ← saveState
+            if isLaw && !s.isFVar then continue
             let sType ← inferType s
-            unless ← isDefEq (← inferType pattern) sType do saved.restore; continue
-            unless ← withTransparency .instances (isDefEq pattern s) do saved.restore; continue
-            let motive ← withLocalDeclD `y sType fun y => do
-              mkLambdaFVars #[y] ((← kabstract goal s).instantiate1 y)
-            unless ← isDefEq ms[i]! motive do saved.restore; continue
-            let values ← ms.mapM instantiateMVars
-            let open_ := values.filter (·.isMVar)
-            let statement ← instantiateMVars (← inferType (mkAppN proof values))
-            let statement ← mkForallFVars open_ (← Core.betaReduce statement)
-            let instanceProof ← instantiateMVars (← mkLambdaFVars open_ (mkAppN proof values))
-            -- Universe levels the match left open stay parameters.
-            let statement ← instantiateMVars statement
-            if statement.hasExprMVar || instanceProof.hasExprMVar || statement.hasLevelMVar ||
-                instanceProof.hasLevelMVar then saved.restore; continue
-            unless ← isTypeCorrect instanceProof do saved.restore; continue
-            instances := instances.push (statement, instanceProof)
-            saved.restore
+            for motive in ← motives s sType do
+              if instances.size ≥ limit then break
+              let saved ← saveState
+              unless ← isDefEq (← inferType pattern) sType do saved.restore; continue
+              unless ← withTransparency .instances (isDefEq pattern s) do saved.restore; continue
+              unless ← isDefEq ms[i]! motive do saved.restore; continue
+              let values ← ms.mapM instantiateMVars
+              let open_ := values.filter (·.isMVar)
+              let statement ← instantiateMVars (← inferType (mkAppN proof values))
+              let statement ← mkForallFVars open_ (← Core.betaReduce statement)
+              let instanceProof ← instantiateMVars (← mkLambdaFVars open_ (mkAppN proof values))
+              -- Universe levels the match left open stay parameters.
+              let statement ← instantiateMVars statement
+              if statement.hasExprMVar || instanceProof.hasExprMVar || statement.hasLevelMVar ||
+                  instanceProof.hasLevelMVar then saved.restore; continue
+              unless ← isTypeCorrect instanceProof do saved.restore; continue
+              instances := instances.push (statement, instanceProof)
+              saved.restore
           return instances
       catch _ => pure #[]
     saved.restore

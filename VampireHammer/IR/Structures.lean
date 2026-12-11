@@ -230,7 +230,8 @@ Only equations whose right side no longer applies a recursor or matcher are
 kept (at most `limit` definitions). -/
 def constructorEquations (sources : Array Source) (limit : Nat := 8) : MetaM (Array Source) := do
   let env ← getEnv
-  let plan := vampire.unfoldingPlan.get (← getOptions)
+  -- Constructor reduction is below every unfolding boundary.
+  let plan := SourceNormalization.unfoldMode (← getOptions) != .perFact
   let found ← IO.mkRef (#[] : Array Name)
   let applications ← IO.mkRef ({} : Std.HashMap Name (Array Expr))
   for source in sources do

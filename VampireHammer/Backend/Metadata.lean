@@ -701,14 +701,21 @@ structure TermAlgebraLiteralInfo where
 def Inference.termAlgebraLiteral? (inference : Inference) : Option TermAlgebraLiteralInfo := do
   guard (inference.rule.startsWith "term_algebras_")
   let mut found : Option LiteralRef := none
-  let mut argument := 0
+  let mut argument : Option Nat := none
   for entry in inference.info do
     match entry with
-    | .application "term_algebra_literal" #[reference] => found := literal? reference
-    | .application "term_algebra_argument" #[.number text] => argument := text.toNat?.getD 0
+    | .application "term_algebra_literal" args =>
+      let #[reference] := args | none
+      guard found.isNone
+      found := some (← literal? reference)
+    | .application "term_algebra_argument" args =>
+      let #[.number text] := args | none
+      guard argument.isNone
+      argument := some (← text.toNat?)
     | _ => continue
   let literal ← found
-  pure { literal, argument }
+  guard (inference.rule != "term_algebras_injectivity_(generating)" || argument.isSome)
+  pure { literal, argument := argument.getD 0 }
 
 /-- The certificate of an induction hyperresolution: one substitution per
 parent, in parent order, after which the conclusion is a propositional

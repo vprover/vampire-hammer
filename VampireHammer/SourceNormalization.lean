@@ -19,8 +19,17 @@ register_option vampire.normalizeProofArguments : Bool := {
 }
 register_option vampire.unfoldingPlan : Bool := {
   defValue := true
-  descr := "Decide once per problem which definitions to unfold and unfold them in every fact \
-    (see `VampireHammer.UnfoldingPlan`), instead of within each fact separately"
+  descr := "With `vampire.unfoldMode \"plan\"`: decide once per problem which definitions to \
+    unfold and unfold them in every fact (see `VampireHammer.UnfoldingPlan`), instead of within \
+    each fact separately"
+}
+register_option vampire.unfoldMode : String := {
+  defValue := "grind"
+  descr := "How definitions reach the prover. `plan`: decide once per problem which definitions \
+    to unfold and unfold them in every fact (`VampireHammer.UnfoldingPlan`; with \
+    `vampire.unfoldingPlan false`, within each fact separately). `grind`: as `grind` does, unfold \
+    only `[reducible]` definitions, in every fact; every other definition stays folded and the \
+    prover gets Lean's equation lemmas (`getEqnsFor?`) of the definitions the problem applies"
 }
 register_option vampire.opaqueSets : Bool := {
   defValue := false
@@ -34,6 +43,23 @@ register_option vampire.alignNestedDefinitions : Bool := {
 namespace VampireHammer.SourceNormalization
 
 initialize registerTraceClass `vampire.unfold
+
+/-- How definitions are opened (`vampire.unfoldMode`, `vampire.unfoldingPlan`). -/
+inductive UnfoldMode where
+  /-- Definitions blocking a first-order application, within each fact. -/
+  | perFact
+  /-- One decision per definition for the whole problem (`UnfoldingPlan`). -/
+  | plan
+  /-- `[reducible]` definitions everywhere; the rest folded, with equation lemmas. -/
+  | grind
+  deriving BEq, Inhabited
+
+def unfoldMode (options : Options) : UnfoldMode :=
+  if vampire.unfoldMode.get options == "grind" then .grind
+  else if vampire.unfoldingPlan.get options then .plan
+  else .perFact
+
+def grindMode : CoreM Bool := return unfoldMode (← getOptions) == .grind
 
 /-- Restore the syntax expected by Auto's monomorphizer after adding facts or
 unfolding definitions. Reduce lets and beta redexes, and express primitive
@@ -166,6 +192,14 @@ not predicates `α → Prop`, are type arguments too: unfolding through them wou
 concrete map by its instance's field, while a generic law such as `map_prod`
 keeps `DFunLike.coe` and could no longer match. -/
 def hasHigherOrderArgument (expression : Expr) : MetaM Bool := do
+  -- A class operation (`HMul.hMul`) whose operands only become functions by
+  -- unfolding a carrier definition (`Matrix n n k := n → n → k`) is an
+  -- operation on that carrier: unfolded, it would no longer meet the
+  -- carrier's laws (`mul_assoc` for matrices), only the entries' ones.
+  let classOperation ← match expression.getAppFn with
+    | .const head _ => do
+      pure ((← getProjectionFnInfo? head).any (·.fromClass))
+    | _ => pure false
   let mut functionType ← inferType expression.getAppFn
   for argument in expression.getAppArgs do
     let .forallE _ _ body binder ← whnf functionType | return false
@@ -173,6 +207,13 @@ def hasHigherOrderArgument (expression : Expr) : MetaM Bool := do
     if binder == .instImplicit then continue
     let declared ← instantiateMVars (← inferType argument)
     if vampire.opaqueSets.get (← getOptions) && declared.isAppOf `Set then continue
+    if classOperation && !(← whnfR declared).isForall then
+      if let .const name _ := declared.getAppFn then
+        -- Not a predicate carrier (`Set α := α → Prop`), whose operations
+        -- unfold to propositions about elements.
+        if (← getEnv).find? name |>.any (·.isDefinition) then
+          let predicate ← forallTelescopeReducing declared fun _ body => return (← whnf body).isProp
+          unless predicate do continue
     let type ← withTransparency .default <| whnf declared
     if type == mkSort .zero then return true
     unless ← isProp type do
@@ -226,15 +267,67 @@ def unfoldForFirstOrder (type : Expr) : MetaM Expr := do
   Meta.transform type (pre := fun expression => do
     return .continue (← expandFirstOrderHead budget original expression))
 
+/-- The definitions below `grind`'s abstraction boundary (`Sym.unfoldReducible`):
+`[reducible]` ones, other than projections. Unlike `grind`, which keeps
+instances apart by canonicalizing them, instances and matchers stay folded
+here: the instance translation and the constructor reduction handle them.
+So does a reducible definition by cases (`Bool.Reflects`): opened, it is a
+match on λs, a higher-order term; folded, its case equations describe it. -/
+def isReducibleCandidate (env : Environment) (name : Name) : Bool :=
+  getReducibilityStatusCore env name matches .reducible &&
+    !env.isProjectionFn name && !isInstanceCore env name && !isMatcherCore env name &&
+    match env.find? name with
+    | some (.defnInfo info) => (info.value.find? fun e => match e with
+        | .const used _ => isMatcherCore env used || isRecCore env used || isAuxRecursor env used
+        | _ => false).isNone
+    | _ => false
+
+/-- Whether `e`, applying a reducible definition, denotes a type or an
+instance: a type abbreviation (`DecidableEq α`, a carrier synonym) or an
+instance builder (`inferInstanceAs`). The type and instance translations read
+through those themselves; opened here, a class argument would no longer be an
+instance of its class. Decided on the definition's full application: the
+traversal also visits the bare head of `FunLike F α β`, whose own type is a
+function type. -/
+private def denotesTypeOrInstance (e : Expr) : MetaM Bool := do
+  try
+    forallTelescopeReducing (← inferType e) fun _ result => do
+      let result ← whnfR result
+      -- A proposition (`a ≥ b : Prop`) is a formula, not a type.
+      if result.isSort then return !result.isProp
+      return (← isClass? result).isSome
+  catch _ => return true
+
+/-- `type` with every application of a reducible definition unfolded, to the
+bottom, as `grind` normalizes its goal: below this boundary nothing is a
+symbol of its own, so every fact of the problem sees the same normal form. -/
+def unfoldReducible (type : Expr) : MetaM Expr := do
+  let env ← getEnv
+  let type ← instantiateMVars type
+  unless (type.find? fun e => match e with
+      | .const name _ => isReducibleCandidate env name
+      | _ => false).isSome do
+    return type
+  let type ← Meta.transform type (pre := fun e => do
+    let .const name _ := e.getAppFn | return .continue
+    unless isReducibleCandidate env name do return .continue
+    if ← denotesTypeOrInstance e then return .continue
+    let some body ← (try unfoldDefinition? e catch _ => pure none) | return .continue
+    return .visit body.headBeta)
+  normalizeSyntax type
+
 /-- Normalize source syntax and expose higher-order definition applications.
 No mathematical theorem or domain-specific rewrite is built into this pass. -/
 def normalizeLemma (lemma : Lemma) : MetaM Lemma := do
   let ⟨fact, parameters⟩ := lemma
   let type ← normalizeType fact.type
   let type ← normalizeProofArguments type
-  -- With an unfolding plan, the problem-level pass unfolds definitions.
-  let type ← if vampire.unfoldingPlan.get (← getOptions) then normalizeSyntax type
-    else normalizeSyntax (← unfoldForFirstOrder type)
+  -- With an unfolding plan, the problem-level pass unfolds definitions; in
+  -- the `grind` mode only reducible ones open, and equations do the rest.
+  let type ← match unfoldMode (← getOptions) with
+    | .plan => normalizeSyntax type
+    | .grind => unfoldReducible type
+    | .perFact => normalizeSyntax (← unfoldForFirstOrder type)
   let type ← normalizeSyntax (← normalizeProofArguments type)
   let lemma ← HeterogeneousEquality.normalizeLemma ⟨{ fact with type }, parameters⟩
   SubtypeRelativization.relativize lemma

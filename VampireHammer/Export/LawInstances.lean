@@ -238,6 +238,36 @@ private def identityLawsOf (op unit : Expr) : MetaM (Array Lemma) := do
   return #[← lawOf s!"{labelPrefix}left identity {unit} of {description}" left,
     ← lawOf s!"{labelPrefix}right identity {unit} of {description}" right]
 
+/-- Both absorption laws `a * u = u` and `u * a = u` of a multiplication for
+one concrete source unit, from a synthesized `Lean.Grind.Semiring` instance of
+its carrier (`mul_zero`, `zero_mul`). No `Std` class states absorption. The
+law is stated with the problem's own operation and unit, and kept only if the
+semiring field proves it up to definitional equality. -/
+private def absorptionLawsOf (op unit : Expr) : MetaM (Array Lemma) := do
+  let .lam _ _ (.lam _ _ body _) _ := op | return #[]
+  unless body.isAppOf ``HMul.hMul || body.isAppOf ``Mul.mul do return #[]
+  let (carrier, _) ← carrierOf op
+  unless ← isDefEq (← instantiateMVars (← inferType unit)) carrier do return #[]
+  let some inst ← trySynthInstance? (← mkAppM ``Lean.Grind.Semiring #[carrier]) | return #[]
+  let description := describeOp op
+  let mut facts := #[]
+  for (field, unitLeft) in [(``Lean.Grind.Semiring.mul_zero, false), (``Lean.Grind.Semiring.zero_mul, true)] do
+    let saved ← saveState
+    try
+      let field ← mkAppOptM field #[carrier, inst]
+      let statement ← withLocalDeclD `a carrier fun a => do
+        let applied := if unitLeft then mkAppN op #[unit, a] else mkAppN op #[a, unit]
+        mkForallFVars #[a] (← mkEq (← Core.betaReduce applied) unit)
+      unless ← withTransparency .instances (isDefEq (← inferType field) statement) <||>
+          isDefEq (← inferType field) statement do
+        saved.restore
+        continue
+      let side := if unitLeft then "left" else "right"
+      facts := facts.push ⟨⟨← mkExpectedTypeHint field statement, statement,
+        .leaf s!"{labelPrefix}{side} absorption {unit} of {description}"⟩, #[]⟩
+    catch _ => saved.restore
+  return facts
+
 /-- Whether one of the collected facts already states this law verbatim or up to
 definitional equality.  The structure fields of the caller's own instances often
 state the very laws the synthesized instances project, and a second copy only
@@ -290,7 +320,7 @@ def collect (sources : Array Lemma) (stated : Array Expr := #[]) :
           stated := stated.push candidate.type
       for unit in units do
         if facts.size >= maxFacts then break
-        for candidate in ← identityLawsOf op unit do
+        for candidate in (← identityLawsOf op unit) ++ (← absorptionLawsOf op unit) do
           if facts.size >= maxFacts then break
           unless ← alreadyStated candidate.type stated do
             facts := facts.push candidate

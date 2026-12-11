@@ -28,6 +28,7 @@ REAL_PROVER_FILES = {
     "ConstructorFactsTests.lean",
     "AttributeLemmaTests.lean",
     "GoalBinderTests.lean",
+    "GrindUnfoldModeTests.lean",
     "SortReplayTests.lean",
     "GoalDecompositionTests.lean",
     "AutomaticUnfoldingTests.lean",
@@ -46,6 +47,7 @@ REAL_PROVER_FILES = {
     "SiblingLemmasTests.lean",
     "FactoringExample.lean",
     "MathlibHammerTests.lean",
+    "MathlibRegressionTests.lean",
     "TranslationAlignmentTests.lean",
     "OptionalPremiseTests.lean",
     "PortfolioReplayTests.lean",
@@ -130,7 +132,8 @@ def run_test(path, output, timeout, vampire):
     if vampire:
         environment["VAMPIRE_BIN"] = str(Path(vampire).resolve())
     with log_path.open("w") as log:
-        # A timeout must also stop any Vampire processes started by Lean.
+        # A timeout stops Lake and Lean together. The prover runner manages
+        # the separate Vampire process group during elaboration.
         process = subprocess.Popen(
             command, cwd=PROJECT, stdout=log, stderr=subprocess.STDOUT,
             start_new_session=True, env=environment,

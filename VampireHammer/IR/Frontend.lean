@@ -81,8 +81,9 @@ structure Translation where
 
 /-- Whether the interpretation of a fact is definitionally equal to its source. -/
 private def roundTrips (sig : Signature) (fact : Fact) : MetaM Bool := do
-  let interpreted ← sig.interpFact fact
-  if ← withNewMCtxDepth <| isDefEq interpreted fact.statement then return true
+  -- Interpreted at the new depth: the metavariables of erased instances
+  -- (`Interp.erased`) are then assignable by the comparison.
+  if ← withNewMCtxDepth do isDefEq (← sig.interpFact fact) fact.statement then return true
   -- Up to the `Decidable` instances of conditionals, which replay bridges
   -- (`ite_eq_ite'`): interpretation synthesizes them again, possibly at an
   -- unfolded type (`Option α` for `WithTop α`).
@@ -92,8 +93,10 @@ private def roundTrips (sig : Signature) (fact : Fact) : MetaM Bool := do
       some (mkAppN e.getAppFn #[args[0]!, args[1]!,
         mkApp (mkConst ``Classical.propDecidable) args[1]!, args[3]!, args[4]!])
     else none
-  if (interpreted.find? (·.isConstOf ``ite)).isNone then return false
-  withNewMCtxDepth <| isDefEq (classical interpreted) (classical fact.statement)
+  withNewMCtxDepth do
+    let interpreted ← sig.interpFact fact
+    if (interpreted.find? (·.isConstOf ``ite)).isNone then return false
+    isDefEq (classical interpreted) (classical fact.statement)
 
 /-- The universe parameters in the sorts of a statement's prenex type
 parameters. -/
@@ -260,6 +263,24 @@ def proofArguments (_dialect : Dialect) : Array String :=
   #["--proof", "tptp_ac", "--replay", "on", "--proof_extra", "replay",
     "--skolemization", "syntactic", "--newcnf", "off"]
 
+/-- The SZS status reported in Vampire's output, if any. -/
+def szsStatus? (stdout : String) : Option String :=
+  stdout.splitOn "\n" |>.findSome? fun line =>
+    match line.splitOn "SZS status " with
+    | [_, rest] => (rest.splitOn " ").head?
+    | _ => none
+
+/-- The SZS status of Vampire's output. Outside the portfolio, Vampire prints
+none when it reaches its time limit; that reads as `Timeout`. -/
+def searchStatus (stdout : String) : String :=
+  (szsStatus? stdout).getD <|
+    if (stdout.splitOn "Termination reason: Time limit").length > 1 then "Timeout" else "Unknown"
+
+/-- Statuses that come with a refutation. -/
+def refutationStatuses : List String := ["Unsatisfiable", "Theorem", "ContradictoryAxioms"]
+
+private def proverFailedMessage : String := "vampire: prover process failed"
+
 /-- Run Vampire on a TPTP problem and return its standard output. The problem
 goes to stdin. Lean's cancellation and a wall-clock deadline beyond the time
 limit stop Vampire and its portfolio workers (`runProcess`); a missed deadline
@@ -279,13 +300,20 @@ def runVampire (executable text : String) (timeLimitMs : Nat := 10000)
   if let some path := path? then
     if let some dir := path.parent then IO.FS.createDirAll dir
     IO.FS.writeFile path (text ++ "\n")
+  let start ← IO.monoMsNow
   let output ← runProcess {
       cmd := executable
       args := #["--input_syntax", "tptp", "--time_limit",
         if timeLimitMs == 0 then "0" else s!"{max 1 (timeLimitMs / 100)}d"] ++ extraArgs }
     (text ++ "\n") (proverDeadline timeLimitMs)
+  VampireHammer.timingLog s!"PROVER {tag} {(← IO.monoMsNow) - start}ms"
+  trace[vampire.timing] "Vampire{if tag.isEmpty then "" else s!" ({tag})"}: {(← IO.monoMsNow) - start} ms"
   if let some path := path? then
     IO.FS.writeFile (path.toString ++ ".out") output.stdout
+  if output.exitCode != 0 && searchStatus output.stdout == "Unknown" then
+    let diagnostic := if output.stderr.trimAscii.isEmpty then output.stdout else output.stderr
+    let message := diagnostic.trimAscii.toString
+    throwError "{proverFailedMessage}: {executable} exited with code {output.exitCode}{if message.isEmpty then "" else s!"\n{message}"}"
   return output.stdout
 
 /-- Decode Vampire's output for `problem`, rendered as `output`. -/
@@ -297,6 +325,48 @@ def decodeProof (problem : Problem) (output : Output) (stdout : String) :
   | .ok file => return do
     let items ← Proof.items file
     Proof.decodeItems problem output items
+
+/-- Vampire can print TFF proofs as FOF when the problem's sorts appear only
+as vacuous binders or as bare Boolean variables. A tautology with a Boolean
+argument makes the sort visible to the proof printer and retains binder types. -/
+private def typedProofRendering (problem : Problem) (dialect : Dialect) :
+    MetaM (Problem × Output) := do
+  let predicate := mkApp (mkConst ``id [Level.one]) (mkSort .zero)
+  let proof ← withLocalDeclD `p (mkSort .zero) fun p =>
+    mkLambdaFVars #[p] (mkApp (mkConst ``Iff.rfl) (mkApp predicate p))
+  let symbol := problem.sig.consts.size
+  let decl : ConstDecl := {
+    name := "proof_type_marker", tyParams := 0, type := .arrow .prop .prop
+    interp := some { value := predicate } }
+  let sig := { problem.sig with consts := problem.sig.consts.push decl }
+  let p := Tm.app (.const symbol []) (.bvar 0)
+  let body := Tm.app (.builtin .all [.prop])
+    (.lam .prop (Tm.mkAppN (.builtin .iff []) #[p, p]))
+  let fact : Fact := {
+    name := `proof_type_marker, role := .axiom, body, statement := ← inferType proof, proof? := some proof }
+  let problem := { problem with sig, facts := problem.facts.push fact }
+  match problem.toTPTP dialect with
+  | .ok output => return (problem, output)
+  | .error error => throwError "vampire: cannot retain proof binder types: {error}"
+
+/-- Retry an undecodable FOF proof from a first-order typed rendering. -/
+private def decodeSearchProof (problem : Problem) (output : Output) (stdout : String)
+    (retry? : Option (Output → MetaM String)) : MetaM (Problem × Output × Proof.DecodedProof) := do
+  match ← decodeProof problem output stdout with
+  | .ok decoded => return (problem, output, decoded)
+  | .error error =>
+    let untypedBinders := (stdout.splitOn "\n").any (·.startsWith "fof(") &&
+      ((stdout.splitOn "! [").length > 1 || (stdout.splitOn "? [").length > 1)
+    if let some retry := retry? then
+      if !output.dialect.higherOrder && untypedBinders then
+        trace[vampire.routes] "retrying the {output.dialect} proof with explicit binder types"
+        let (problem, output) ← typedProofRendering problem output.dialect
+        let typed ← retry output
+        if refutationStatuses.contains (searchStatus typed) then
+          match ← decodeProof problem output typed with
+          | .ok decoded => return (problem, output, decoded)
+          | .error error => throwError "vampire: {error}"
+    throwError "vampire: {error}"
 
 /-- Vampire options for a proof the IR replay supports. `naming` is the
 formula-naming threshold. AVATAR stays on in every dialect: the replay binds
@@ -326,22 +396,6 @@ def replayArguments (options : Options) (dialect : Dialect) (abstraction : Bool 
       #["--induction", "struct", "--term_algebra_exhaustiveness_axiom", "off"] else #[]
   portfolio ++ proofArguments dialect ++ extensionality ++ induction ++ #["--naming", naming] ++
     ((vampire.irOptions.get options).splitOn " " |>.filter (· ≠ "") |>.toArray)
-
-/-- Statuses that come with a refutation. -/
-def refutationStatuses : List String := ["Unsatisfiable", "Theorem", "ContradictoryAxioms"]
-
-/-- The SZS status reported in Vampire's output, if any. -/
-def szsStatus? (stdout : String) : Option String :=
-  stdout.splitOn "\n" |>.findSome? fun line =>
-    match line.splitOn "SZS status " with
-    | [_, rest] => (rest.splitOn " ").head?
-    | _ => none
-
-/-- The SZS status of Vampire's output. Outside the portfolio, Vampire prints
-none when it reaches its time limit; that reads as `Timeout`. -/
-def searchStatus (stdout : String) : String :=
-  (szsStatus? stdout).getD <|
-    if (stdout.splitOn "Termination reason: Time limit").length > 1 then "Timeout" else "Unknown"
 
 /-! ## Tactics -/
 
@@ -373,6 +427,9 @@ syntax (name := vampireIR) "vampire" (irOnly)? (irSetting)* (irFacts)? (irSettin
 
 private def resolveNames (ids : Array Ident) : TacticM (Array Name) :=
   ids.mapM fun id => realizeGlobalConstNoOverloadWithInfo id
+
+private partial def collectHintNames (names : Array Name) (term : Syntax) : Array Name :=
+  if term.isIdent then names.push term.getId else term.getArgs.foldl collectHintNames names
 
 /-- The premise request of a call. Without a fact list, every hypothesis
 (none with `only`). -/
@@ -454,19 +511,55 @@ private def sourceOf (lemma : Lemma) : Source :=
   { name := Name.mkSimple name.toString, statement := lemma.type, proof? := some lemma.proof
     role := if label == Export.Internal.negatedGoalLabel then .negatedConjecture else .axiom }
 
+/-- The preparation that the wide and alternative routes of one prepared goal
+share (`refuteMainGoal`): the collected premises with their bridge lemmas,
+and the enrichment that does not depend on the instance mode
+(`Export.Internal.EnrichParts`). The focused route keeps its own: it is
+rolled back, with the messages of its premise collection, when it fails. -/
+structure GoalCache where
+  premises : IO.Ref (Option (Premise.Collection × Array Premise.Premise))
+  parts : IO.Ref (Option Export.Internal.EnrichParts)
+
+def GoalCache.new : IO GoalCache := return { premises := ← IO.mkRef none, parts := ← IO.mkRef none }
+
+/-- Discard entries populated during an export whose Lean state was restored. -/
+private def GoalCache.clear (cache : GoalCache) : IO Unit := do
+  cache.premises.set none
+  cache.parts.set none
+
+/-- Whether the collected premises mention no metavariable (`GoalCache`). -/
+private def premisesClosed (collection : Premise.Collection) (specialized : Array Premise.Premise) :
+    Bool :=
+  let exprs := (collection.premises ++ specialized).flatMap (fun p => #[p.proof, p.statement]) ++
+    (collection.inhabitants ++ collection.hintInhabitants ++ collection.data).flatMap
+      (fun h => #[h.value, h.type])
+  exprs.all (!·.hasMVar)
+
 /-- The premises of a refutation of the main goal, given `negatedGoal : ¬ goal`
 in the local context: the base collection, enriched (`enrichFacts`).
 Also returns the closed inhabitants that hints supplied. -/
 def goalSources (request : Premise.Request) (negatedGoal : FVarId) (definitions : Array Name := #[])
-    (lemmasOut? : Option (IO.Ref (Array Lemma)) := none) (focused : Bool := false) :
+    (lemmasOut? : Option (IO.Ref (Array Lemma)) := none) (focused : Bool := false)
+    (cache? : Option GoalCache := none) :
     TacticM (Array Source × Array Expr) := do
   let opaqueSets := !vampire.irSetsAsPredicates.get (← getOptions)
+  let cache? := if focused then none else cache?
   let (collection, lemmas) ← withOptions (·.setBool `vampire.opaqueSets opaqueSets) do
-    let collection ← Premise.collect request negatedGoal
-    let .app _ target ← negatedGoal.getType | throwError "expected a negated goal"
     let onlyFacts := vampire.onlyFacts.get (← getOptions)
-    let specialized ← liftMetaM <| Export.BridgeLemmas.collect collection.premises target
-      (← Term.getDeclName?) (!onlyFacts)
+    let cached ← match cache? with
+      | some cache => cache.premises.get
+      | none => pure none
+    let (collection, specialized) ← match cached with
+      | some premises => pure premises
+      | none => do
+        let collection ← Premise.collect request negatedGoal
+        let .app _ target ← negatedGoal.getType | throwError "expected a negated goal"
+        let specialized ← liftMetaM <| Export.BridgeLemmas.collect collection.premises target
+          (← Term.getDeclName?) (!onlyFacts)
+        if let some cache := cache? then
+          if premisesClosed collection specialized then
+            cache.premises.set (some (collection, specialized))
+        pure (collection, specialized)
     let premises := if focused then collection.premises.filter fun premise =>
         match premise.origin with
         | .hint label => !specialized.any (·.origin == .specialized label false)
@@ -474,7 +567,7 @@ def goalSources (request : Premise.Request) (negatedGoal : FVarId) (definitions 
       else collection.premises
     let base := baseFacts { collection with premises := premises ++ specialized }
     let (lemmas, _) ← Export.Internal.enrichFacts base negatedGoal definitions
-      (constructorProjections := true) (focused := focused)
+      (constructorProjections := true) (focused := focused) (parts? := cache?.map (·.parts))
     pure (collection, lemmas)
   if let some out := lemmasOut? then out.set lemmas
   let inhabitants := collection.inhabitants.filterMap fun hint =>
@@ -526,6 +619,9 @@ private def foldedHeads (request : Premise.Request) : TacticM (Array Name) := do
     let head ← forallTelescope info.type fun _ body => pure body.getAppFn
     if let .const head _ := head then
       if (← getProjectionFnInfo? head).isSome then continue
+      -- Only definitions: a connective (`Eq`, `Iff`) as the head would stop
+      -- goal preparation for every equation or equivalence in the list.
+      unless (← getEnv).find? head |>.any (·.isDefinition) do continue
       unless heads.contains head do heads := heads.push head
   return heads
 
@@ -543,9 +639,17 @@ expanded copies and defining
 equations of definitions unfolded in the goal or used on only one side
 (`DefinitionAlignment`, e.g. `(f ⊔ g) x = f x ⊔ g x`), definitional inverses,
 and coercion facts (`CoercionNormalization`). `labels` recovers the sources'
-original labels, which tell local facts from premises. -/
+original labels, which tell local facts from premises.
+
+In the `grind` unfolding mode the facts stay folded above the reducible
+boundary, so this is where folded and unfolded forms meet: Lean's equation
+lemmas of the applied definitions (`equationClosure`, then on regardless of
+`vampire.irEquationClosure`) and the applied membership forms, on the focused
+route too, which there gets nothing else from here. All of them are put in
+the same reducible normal form as the other facts. -/
 private def alignedFacts (problem : Problem) (labels : Std.HashMap Name String)
-    (definitions : Array Name) : MetaM (Array Source) := do
+    (definitions : Array Name) (focused : Bool := false) : MetaM (Array Source) := do
+  let grind ← SourceNormalization.grindMode
   let ground := problem.facts.filter (·.tyParams.isEmpty)
   let facts := ground.map fun fact => ({ name := fact.name, statement := fact.statement } : Source)
   -- Structural instances unfold to what they lift or construct; first, so
@@ -562,7 +666,7 @@ private def alignedFacts (problem : Problem) (labels : Std.HashMap Name String)
     (unfoldings ++ memberships).filterMap fun source => do
       return ⟨⟨← source.proof?, source.statement, .leaf source.name.toString⟩, #[]⟩
   let goalDefinitions := " ".intercalate (definitions.toList.map toString)
-  let extra ← if lemmas.isEmpty then pure #[] else
+  let extra ← if lemmas.isEmpty || focused then pure #[] else
     -- The same view of sets as the collection (`goalSources`): with opaque
     -- sets, the plan must not open membership into an application.
     withOptions (fun options => (options.set `vampire.goalDefinitions goalDefinitions).setBool
@@ -576,18 +680,30 @@ private def alignedFacts (problem : Problem) (labels : Std.HashMap Name String)
   let goals := ground.filterMap fun fact =>
     if fact.role == .negatedConjecture then some ({ name := fact.name, statement := fact.statement } : Source)
     else none
-  let definitionEquations ← if vampire.irDefinitionEquations.get (← getOptions) then
+  let definitionEquations ← if !focused && vampire.irDefinitionEquations.get (← getOptions) then
       Instances.definitionEquations (facts ++ unfoldings ++ memberships ++ extra) goals
     else pure #[]
   -- Lean's equations of every definition all these facts apply, and the
   -- constructor forms of their closed values.
-  let closure ← if vampire.irEquationClosure.get (← getOptions) then
+  let closure ← if grind || vampire.irEquationClosure.get (← getOptions) then
       Instances.equationClosure (facts ++ unfoldings ++ memberships ++ extra ++ definitionEquations)
+        (propositions := grind) (realize := !focused)
     else pure #[]
   trace[vampire] "vampire: {extra.size} definition alignment and coercion facts, \
     {unfoldings.size} instance unfoldings, {memberships.size} membership \
     unfoldings, {definitionEquations.size} definition equations, {closure.size} equation closure facts"
-  return unfoldings ++ memberships ++ extra ++ definitionEquations ++ closure
+  -- `grind` mode: class operations at concrete instances with inline fields,
+  -- which no definition's equation lemma covers.
+  let fields ← if !grind then pure #[] else do
+    let equations ← UnfoldingPlan.fieldEquations ((facts ++ closure).map (·.statement))
+    pure <| equations.mapIdx fun i (statement, proof) =>
+      ({ name := Name.mkSimple s!"field_equation_{i}", statement, proof? := some proof } : Source)
+  trace[vampire] "vampire: {fields.size} field equations"
+  let result := unfoldings ++ memberships ++ extra ++ definitionEquations ++ closure ++ fields
+  if !grind then return result
+  result.mapM fun source => do
+    return { source with statement := ← (try SourceNormalization.unfoldReducible source.statement
+                                          catch _ => pure source.statement) }
 
 private partial def reflexiveFact (body : Tm) : Bool :=
   match body.getAppFnArgs with
@@ -649,12 +765,13 @@ Throws `goalDroppedMessage` if the negated goal cannot be translated with the
 other facts: without it, the problem has no refutation to find. -/
 private def exportGoalOnce (request : Premise.Request) (h : Expr) (definitions : Array Name := #[])
     (lemmasOut? : Option (IO.Ref (Array Lemma)) := none)
-    (variantsOut? : Option (IO.Ref (Array (Problem × Output))) := none) (focused : Bool := false) :
+    (variantsOut? : Option (IO.Ref (Array (Problem × Output))) := none) (focused : Bool := false)
+    (cache? : Option GoalCache := none) :
     TacticM (Translation × Output × Array Expr) := do
   let lemmasRef ← match lemmasOut? with
     | some ref => pure ref
     | none => IO.mkRef #[]
-  let (sources, inhabitants) ← goalSources request h.fvarId! definitions lemmasRef focused
+  let (sources, inhabitants) ← goalSources request h.fvarId! definitions lemmasRef focused cache?
   let labels := (← lemmasRef.get).foldl (fun m l => m.insert (sourceOf l).name l.deriv.toString) {}
   let options ← getOptions
   let instances := vampire.irInstances.get options
@@ -662,20 +779,43 @@ private def exportGoalOnce (request : Premise.Request) (h : Expr) (definitions :
   let fixedLevels ← Term.getLevelNames
   -- Focused facts also use the same constructor reductions before packing
   -- dependent terms or generating equations with a folded left side.
-  let sources ← if vampire.unfoldingPlan.get options then sources.mapM fun source => do
+  let mode := SourceNormalization.unfoldMode options
+  let sources ← if mode != .perFact then sources.mapM fun source => do
       return { source with statement := ← UnfoldingPlan.reduceConstructorFact source.statement }
     else pure sources
   -- The collected premises and hypotheses, before any generated law.
   let collected : Std.HashSet Name := sources.foldl (fun set source => set.insert source.name) {}
   let sources := sources ++ (← Structures.nonemptyLaws sources)
   -- Laws of the structures and sets the problem mentions (`IR/Structures`).
-  let sources ← if focused then pure sources else pure <|
+  -- The datatype laws, whose induction laws are instantiated at the goal's
+  -- motives (generalizing the hypotheses that mention the induction
+  -- variable), also on the focused route and with `only`: induction is the
+  -- one way to reason about a recursive datatype.
+  let datatypeLaws ← Datatypes.laws sources
+  let inductionLaws := datatypeLaws.filter fun law =>
+    match law.name with
+    | .str _ "induction_law" => true
+    | _ => false
+  let inductionInstances ← Instances.motiveInstances sources fixedLevels (laws := inductionLaws)
+  -- `Nat.rec` speaks of `Nat.zero` and `Nat.succ n`, the premises of `0` and
+  -- `n + 1`: with instances, the bridges between them are axioms, rendered
+  -- also without a datatype declaration.
+  let inductionInstances := if inductionInstances.isEmpty then #[] else
+    inductionInstances ++ (datatypeLaws.filter (·.role == .bridge)).map fun bridge =>
+      { bridge with role := .axiom, name := bridge.name.appendAfter "_fact" }
+  let sources ← if focused then pure (sources ++ inductionInstances)
+    else pure <|
     sources ++ (← Structures.structureLaws sources) ++ (← Structures.introLaws sources) ++
-    (← Datatypes.laws sources) ++ (← Datatypes.sumFacts sources) ++
+    datatypeLaws ++ (← Datatypes.sumFacts sources) ++
     (← Structures.constructorEquations sources) ++ (← Structures.numeralFacts sources) ++
-    (← Instances.motiveInstances sources fixedLevels)
+    inductionInstances
   let sources ← if focused || vampire.irSetsAsPredicates.get options then pure sources
     else pure (sources ++ (← Structures.setLaws sources))
+  -- `grind` mode: one reducible normal form for every fact, the generated
+  -- laws included, before anything is instantiated or translated.
+  let sources ← if mode != .grind then pure sources else sources.mapM fun source => do
+    return { source with statement := ← (try SourceNormalization.unfoldReducible source.statement
+                                          catch _ => pure source.statement) }
   -- Premises with binders the IR cannot quantify over (dependent instance
   -- binders, type families) are instantiated, the laws included.
   let sources ← if instances then Instances.groundUnrepresentable sources fixedLevels
@@ -696,8 +836,10 @@ private def exportGoalOnce (request : Premise.Request) (h : Expr) (definitions :
       pure (sources ++ (← Instances.instanceEquations sources fixedLevels))
   -- Specializing constants to their ground instances would hide the
   -- problem's operations from the polymorphic facts in the equations mode.
+  let erasedInstances := instances && !monomorphize && vampire.irEraseInstanceSorts.get options
   let translation ← translate sources { specializeInstances := instances && monomorphize
-                                        opaqueSets := !vampire.irSetsAsPredicates.get options }
+                                        opaqueSets := !vampire.irSetsAsPredicates.get options
+                                        erasedInstances }
     fixedLevels
   for (name, reason) in translation.rejected do
     let route := if focused then "focused route" else "wide route"
@@ -717,10 +859,12 @@ private def exportGoalOnce (request : Premise.Request) (h : Expr) (definitions :
   -- Align definitions over the ground facts; translate again with the new
   -- facts, so that they share the signature. Then render.
   let config : ReifyConfig := { specializeInstances := instances && monomorphize
-                                opaqueSets := !vampire.irSetsAsPredicates.get options }
+                                opaqueSets := !vampire.irSetsAsPredicates.get options
+                                erasedInstances }
   let finish (problem : Problem) : TacticM (Problem × Output) := do
-    let problem ← if focused || !vampire.irAlignDefinitions.get options then pure problem else do
-      let extra ← alignedFacts problem labels definitions
+    let aligns := vampire.irAlignDefinitions.get options && (!focused || mode == .grind)
+    let problem ← if !aligns then pure problem else do
+      let extra ← alignedFacts problem labels definitions focused
       if extra.isEmpty then pure problem else do
         let facts := problem.facts.map fun fact =>
           ({ name := fact.name, role := fact.role, statement := fact.statement, proof? := fact.proof? } : Source)
@@ -756,22 +900,24 @@ usual reason a goal no longer fits the other facts. If the goal is still
 dropped, the export fails rather than search a problem without a goal. -/
 private def exportGoal (request : Premise.Request) (h : Expr) (definitions : Array Name := #[])
     (lemmasOut? : Option (IO.Ref (Array Lemma)) := none)
-    (variantsOut? : Option (IO.Ref (Array (Problem × Output))) := none) (focused : Bool := false) :
+    (variantsOut? : Option (IO.Ref (Array (Problem × Output))) := none) (focused : Bool := false)
+    (cache? : Option GoalCache := none) :
     TacticM (Translation × Output × Array Expr) := do
   let saved ← saveState
-  try exportGoalOnce request h definitions lemmasOut? variantsOut? focused
+  try exportGoalOnce request h definitions lemmasOut? variantsOut? focused cache?
   catch error =>
     if error.isInterrupt || error.isRuntime then throw error
     unless (← error.toMessageData.toString).startsWith goalDroppedMessage &&
-        vampire.unfoldingPlan.get (← getOptions) do
+        SourceNormalization.unfoldMode (← getOptions) == .plan do
       throw error
     let messages := (← getThe Core.State).messages
     saved.restore
+    if let some cache := cache? then cache.clear
     modifyThe Core.State fun s => { s with messages }
     let route := if focused then "focused route" else "wide route"
     trace[vampire.routes] "{route}: {error.toMessageData}; exporting again without the unfolding plan"
     withOptions (·.setBool `vampire.unfoldingPlan false) <|
-      exportGoalOnce request h definitions lemmasOut? variantsOut? focused
+      exportGoalOnce request h definitions lemmasOut? variantsOut? focused cache?
 
 /-- Run an observational action on the prepared goal, then restore the goal. -/
 private def observePreparedGoal (request : Premise.Request)
@@ -837,7 +983,53 @@ validation or replay). -/
 private def searchFailed (error : Exception) : MetaM Bool := do
   let message ← error.toMessageData.toString
   return message.startsWith budgetExhaustedMessage ||
+    message.startsWith proverFailedMessage ||
     message.startsWith "vampire: Vampire did not find a proof"
+
+/-- Whether a replay failure lost a refutation that is sound only for nonempty
+sorts: Skolemization lifting an existential out of a disjunction, `rectify`
+dropping a vacuous quantifier, or a difference witness. With sorts lacking
+inhabitation evidence, the same refutation replays under `Nonempty`
+assumptions (`replayAssumingInhabitants`); failing that, the retry
+(`refuteWithAssumptions`) searches again under them. -/
+private def lostForInhabitants (error : Exception) : IO Bool := do
+  let message ← error.toMessageData.toString
+  let mentions (s : String) := (message.splitOn s).length > 1
+  return mentions "could not prenex" || mentions "(rectify) proving" ||
+    mentions "for a difference witness"
+
+/-- Replay `decoded` again, assuming `Nonempty τ` for each of `types` (sorts
+without inhabitation evidence), and discharge each assumption the proof uses by
+proving its empty case in Lean (`EmptyDomains.discharge`); unused ones are
+dropped. The refutation Vampire found stays valid, since Vampire's domains are
+nonempty: only the Skolem witnesses need an element. None if the replay or an
+empty case fails. -/
+private def replayAssumingInhabitants (problem : Problem) (output : Output)
+    (decoded : Proof.DecodedProof) (fixedLevels : List Name) (inhabitants : Array Expr)
+    (types : Array Expr) (log? : Option RouteLog := none) : MetaM (Option Expr) := do
+  let saved ← saveState
+  try
+    let root ← mkFreshExprSyntheticOpaqueMVar (mkConst ``False)
+    let mut chain := #[]
+    let mut current := root.mvarId!
+    for type in types do
+      let (inner, assumed) ← EmptyDomains.assume current type
+      chain := chain.push (current, type, assumed)
+      current := inner
+    let proof ← current.withContext <|
+      Replay.replay problem output decoded fixedLevels inhabitants
+    current.assign proof
+    for (outer, type, assumed) in chain.reverse do
+      if let some _ ← EmptyDomains.discharge outer type assumed then
+        routeMessage log? m!"the empty case of {type} is not closed in Lean"
+        saved.restore
+        return none
+    return some (← instantiateMVars root)
+  catch error =>
+    if error.isInterrupt || error.isRuntime then throw error
+    routeMessage log? m!"replay under Nonempty {types} failed: {error.toMessageData}"
+    saved.restore
+    return none
 
 /-- Search, decode, validate and replay one rendering of the problem: a proof
 of `False`. Each search draws its time from `clock`. A higher-order search
@@ -849,7 +1041,7 @@ private partial def refuteRendering (executable : String) (problem : Problem) (o
     let route := s!"{route}/{output.dialect}"
     reportRendering log? route problem output
     let options ← getOptions
-    let search (abstraction : Bool) : MetaM String := do
+    let search (output : Output) (abstraction : Bool) : MetaM String := do
       let limit? ← clock.available
       if !(← clock.canSearch) then
         throwError "{budgetExhaustedMessage} ({output.dialect})"
@@ -859,22 +1051,21 @@ private partial def refuteRendering (executable : String) (problem : Problem) (o
         (tag := s!"{output.dialect}-{hash output.text % 100000}")
     let stdout ← routeStage log? route "search" do
       let first := alternate && output.dialect.higherOrder
-      let mut stdout ← search first
+      let mut stdout ← search output first
       let mut status := searchStatus stdout
       -- With its default, Vampire gives up on higher-order goals that need
       -- function extensionality (`(∀ x, f x = g x) → P f → P g`); retry with
       -- extensionality by abstraction. Not the default: its non-ground
       -- `negative_extensionality` steps are printed without a certificate.
       if output.dialect.higherOrder && status == "GaveUp" && (← clock.canSearch) then
-        stdout ← search !first
+        stdout ← search output !first
         status := searchStatus stdout
       unless refutationStatuses.contains status do
         throwError "vampire: Vampire did not find a proof ({output.dialect}, SZS status {status})"
       return stdout
-    let decoded ← routeStage log? route "proof decoding" do
-      match ← decodeProof problem output stdout with
-      | .ok decoded => pure decoded
-      | .error e => throwError "vampire: {e}"
+    let retry? ← if ← clock.canSearch then pure (some (fun output => search output false)) else pure none
+    let (problem, output, decoded) ← routeStage log? route "proof decoding" <|
+      decodeSearchProof problem output stdout retry?
     -- A universe-free TF1 proof over sorts outside `Type` has no polymorphic
     -- Lean counterpart. Its ground occurrences are the instances it uses:
     -- make the problem ground at those, prove it again in TF0/TH0, and
@@ -893,7 +1084,21 @@ private partial def refuteRendering (executable : String) (problem : Problem) (o
           clock log?
     routeStage log? route "replay" do
       decoded.validate problem
-      let proof ← Replay.replay problem output decoded fixedLevels inhabitants
+      let proof ← try Replay.replay problem output decoded fixedLevels inhabitants
+        catch error =>
+          if error.isInterrupt || error.isRuntime then throw error
+          unless vampire.deferInhabitants.get options && (← lostForInhabitants error) do throw error
+          -- Classes (`CompleteLattice ι`) are never the sort of a Skolem
+          -- witness; assuming them would only add empty cases.
+          let types ← (← Replay.missingSorts problem output inhabitants).filterM fun type =>
+            return (← isClass? type).isNone
+          routeMessage log? m!"{route} replaying again under Nonempty {types.extract 0 4}"
+          if types.isEmpty then throw error
+          let some proof ← replayAssumingInhabitants problem output decoded fixedLevels inhabitants
+              (types.extract 0 4) log?
+            | throw error
+          routeMessage log? m!"{route} replayed under Nonempty {types.extract 0 4}"
+          pure proof
       routeMessage log? m!"{route} replayed successfully"
       return proof
 
@@ -957,17 +1162,6 @@ private def slicedAttempts (higher lower : Array Nat) (clock : SearchClock)
         (sequence higher true false clock) then
       return proof
   throwError m!"vampire: all routed slices failed:\n{MessageData.joinSep (← failures.get).toList m!"\n"}"
-
-/-- Whether a replay failure lost a refutation that is sound only for nonempty
-sorts: Skolemization lifting an existential out of a disjunction, `rectify`
-dropping a vacuous quantifier, or a difference witness. With sorts lacking
-inhabitation evidence, the retry under `Nonempty` assumptions
-(`refuteWithAssumptions`) can replay it. -/
-private def lostForInhabitants (error : Exception) : IO Bool := do
-  let message ← error.toMessageData.toString
-  let mentions (s : String) := (message.splitOn s).length > 1
-  return mentions "could not prenex" || mentions "(rectify) proving" ||
-    mentions "for a difference witness"
 
 /-- Refute one of several renderings of the problem; every search draws from
 `clock`. With more than one processor and `vampire.parallel`, the attempts
@@ -1068,16 +1262,16 @@ the rest. -/
 private def refuteMainGoal (request : Premise.Request) (definitions : Array Name)
     (missing : IO.Ref (Array Expr)) (clock : SearchClock)
     (lostOn? : Option (IO.Ref (Option Bool)) := none)
-    (retryEquations? : Option Bool := none) : TacticM Unit := do
+    (retryAlternative? : Option Bool := none) : TacticM Unit := do
   let goal ← getMainGoal
   let fixedLevels ← Term.getLevelNames
   let (target, proof) ← withNegatedGoal fun target h => do
     let options ← getOptions
     -- With at most a second left, the wide route keeps all of it. A retry
     -- under `Nonempty` assumptions skips it: the lost refutation came from
-    -- a wide path (`retryEquations?`).
+    -- a wide path (`retryAlternative?`).
     if vampire.focusedSearch.get options && (← clock.available).all (· > 1000) &&
-        retryEquations?.isNone then
+        retryAlternative?.isNone then
       let saved ← saveState
       let focused ← observing do
         let lemmas ← IO.mkRef #[]
@@ -1098,8 +1292,10 @@ private def refuteMainGoal (request : Premise.Request) (definitions : Array Name
         saved.restore (restoreInfo := false)
     let lemmas ← IO.mkRef #[]
     let variants ← IO.mkRef #[]
+    -- The wide and equations routes share the goal's preparation.
+    let cache ← GoalCache.new
     let (translation, output, inhabitants) ← exportStage "wide route" <|
-      exportGoal request h definitions lemmas variants
+      exportGoal request h definitions lemmas variants (cache? := some cache)
     -- Easy goals are closed from the selected facts without Vampire.
     if vampire.directProof.get (← getOptions) then
       if let some direct ← Export.Internal.proveWithoutTranslation? target (← lemmas.get) then
@@ -1111,68 +1307,82 @@ private def refuteMainGoal (request : Premise.Request) (definitions : Array Name
     let mut attempts ← renderingAttempts translation.problem output (← variants.get)
     -- The sorts without inhabitation evidence, over every rendering: the
     -- proof that fails may come from any of them, with sorts of its own.
-    -- The alternative path of the monomorphizing default: the same goal with
-    -- polymorphic facts and instance equations (`vampire.irEquationsAttempt`).
+    -- The alternative instance mode (`vampire.irAlternativeAttempt`): the same
+    -- goal exported in the other `vampire.irInstanceMode`, by default ground
+    -- instances (`monomorphize`) behind the polymorphic `equations` export.
     -- It races the others in parallel mode; otherwise it is exported and
     -- searched only once they have failed, with the time they left (at least
-    -- `vampire.irEquationsShare` percent of the clock).
+    -- `vampire.irAlternativeShare` percent of the clock).
     let options ← getOptions
+    let alternativeMode :=
+      if vampire.irInstanceMode.get options == "monomorphize" then "equations" else "monomorphize"
     -- Only a fact polymorphic over a class instance exports differently.
-    let instancePolymorphic ← (← lemmas.get).anyM fun lemma =>
-      forallTelescopeReducing lemma.type fun xs _ => xs.anyM fun x => do
+    -- A selected attribute lemma is a ground instance when monomorphizing,
+    -- but in the equations mode it is exported as its polymorphic theorem.
+    let classPolymorphic (type : Expr) : MetaM Bool :=
+      forallTelescopeReducing type fun xs _ => xs.anyM fun x => do
         return (← isClass? (← inferType x)).isSome
-    let equationsPath := vampire.irInstances.get options && instancePolymorphic &&
-      vampire.irInstanceMode.get options == "monomorphize" && vampire.irEquationsAttempt.get options
+    let instancePolymorphic ← (← lemmas.get).anyM fun lemma => do
+      if ← classPolymorphic lemma.type then return true
+      let .leaf label := lemma.deriv | return false
+      unless label.startsWith AttributeLemmas.labelPrefix do return false
+      let some name := lemma.proof.getAppFn.constName? | return false
+      let some info := (← getEnv).find? name | return false
+      classPolymorphic info.type
+    let alternativePath := vampire.irInstances.get options && instancePolymorphic &&
+      vampire.irAlternativeAttempt.get options
     let racing := vampire.parallel.get options &&
       Export.Internal.Processors.budget options > 1
-    let equationsAttempt : TacticM (Option (Array (Problem × Output))) := do
+    let alternativeAttempt : TacticM (Option (Array (Problem × Output))) := do
       let saved ← saveState
       try
         let alternativeVariants ← IO.mkRef #[]
-        let (alternative, rendering, _) ← exportStage "equations route" <|
-          withOptions (·.set `vampire.irInstanceMode "equations") <|
+        let (alternative, rendering, _) ← exportStage s!"{alternativeMode} route" <|
+          withOptions (·.set `vampire.irInstanceMode alternativeMode) <|
             exportGoal request h definitions (variantsOut? := some alternativeVariants)
+              (cache? := some cache)
         if rendering.text == output.text then return none
         -- Every rendering of the alternative export, as for the default one.
         return some (← renderingAttempts alternative.problem rendering (← alternativeVariants.get))
       catch error =>
         if error.isInterrupt || error.isRuntime then throw error
         saved.restore (restoreInfo := false)
-        trace[vampire.routes] "equations route: no export: {error.toMessageData}"
+        cache.clear
+        trace[vampire.routes] "{alternativeMode} route: no export: {error.toMessageData}"
         return none
-    if equationsPath && racing then
-      if let some alternative ← equationsAttempt then attempts := attempts ++ alternative
+    if alternativePath && racing then
+      if let some alternative ← alternativeAttempt then attempts := attempts ++ alternative
     let mut missingTypes := #[]
     for (problem, rendering) in attempts do
       for type in ← Replay.missingSorts problem rendering inhabitants do
         unless ← missingTypes.anyM (isDefEq · type) do missingTypes := missingTypes.push type
     missing.set missingTypes
-    -- In sequential mode the other renderings leave the equations path
-    -- `vampire.irEquationsShare` percent of a finite clock: a timeout there
+    -- In sequential mode the other renderings leave the alternative path
+    -- `vampire.irAlternativeShare` percent of a finite clock: a timeout there
     -- would otherwise spend all of it.
     -- A refutation lost for want of inhabitants (its Skolemization could
     -- not prenex an existential over a sort without evidence) is retried
     -- under `Nonempty` assumptions (`refuteWithAssumptions`), first on the
     -- path that found it.
-    let noteLost (onEquations : Bool) : TacticM Unit := do
+    let noteLost (onAlternative : Bool) : TacticM Unit := do
       if let some lostOn := lostOn? then
-        if (← lostOn.get).isNone then lostOn.set (some onEquations)
-    let sequentialEquations := equationsPath && !racing
-    -- The retry of a refutation the equations path lost starts there.
-    let equationsFirst ← if sequentialEquations && retryEquations? == some true then
-        equationsAttempt
+        if (← lostOn.get).isNone then lostOn.set (some onAlternative)
+    let sequentialAlternative := alternativePath && !racing
+    -- The retry of a refutation the alternative path lost starts there.
+    let alternativeFirst ← if sequentialAlternative && retryAlternative? == some true then
+        alternativeAttempt
       else pure none
-    if let some alternative := equationsFirst then
-      trace[vampire.routes] "retrying the equations route first"
+    if let some alternative := alternativeFirst then
+      trace[vampire.routes] "retrying the {alternativeMode} route first"
       match ← observing (refuteAttempts alternative inhabitants fixedLevels clock) with
       | .ok proof => return (target, ← mkLambdaFVars #[h] proof)
       | .error error =>
         if error.isInterrupt || error.isRuntime then throw error
         unless ← clock.canSearch do throw error
     let available := (← clock.available).getD 0
-    let reserve := if sequentialEquations && clock.finite && equationsFirst.isNone &&
-        retryEquations? != some false then
-        available * vampire.irEquationsShare.get options / 100
+    let reserve := if sequentialAlternative && clock.finite && alternativeFirst.isNone &&
+        retryAlternative? != some false then
+        available * vampire.irAlternativeShare.get options / 100
       else 0
     let attemptsResult ← observing <|
       if reserve > 0 then
@@ -1183,10 +1393,10 @@ private def refuteMainGoal (request : Premise.Request) (definitions : Array Name
       | .error error =>
         if error.isInterrupt || error.isRuntime then throw error
         if ← lostForInhabitants error then noteLost false; throw error
-        if !sequentialEquations || equationsFirst.isSome then throw error
+        if !sequentialAlternative || alternativeFirst.isSome then throw error
         unless ← clock.canSearch do throw error
-        let some alternative ← equationsAttempt | throw error
-        trace[vampire.routes] "trying the equations route after: {error.toMessageData}"
+        let some alternative ← alternativeAttempt | throw error
+        trace[vampire.routes] "trying the {alternativeMode} route after: {error.toMessageData}"
         match ← observing (refuteAttempts alternative inhabitants fixedLevels clock) with
         | .ok proof => pure proof
         | .error alternativeError =>
@@ -1233,7 +1443,7 @@ private partial def refuteWithAssumptions (request : Premise.Request) (definitio
     try
       setGoals [current]
       refuteMainGoal request definitions (← IO.mkRef #[]) clock
-        (retryEquations? := ← lostOn.get)
+        (retryAlternative? := ← lostOn.get)
       for (outer, type, assumed) in chain.reverse do
         if let some empty ← EmptyDomains.discharge outer type assumed then
           trace[vampire] "vampire: proving the case where {type} is empty"
@@ -1329,8 +1539,7 @@ private partial def proveMainGoal (request : Premise.Request) (inherited : Array
   let processors := Export.Internal.Processors.budget options
   if candidate && vampire.parallel.get options && processors > 1 then
     return ← raceDecomposition request definitions depth limit clock processors
-  let reserve ← if candidate && clock.finite && !vampire.parallel.get options &&
-      vampire.decompositionReserve.get options > 0 then
+  let reserve ← if candidate then
     pure ((← clock.available).getD 0 * min 100 (vampire.decompositionReserve.get options) / 100)
   else pure 0
   let saved ← saveState
@@ -1389,25 +1598,34 @@ elab_rules : tactic
     let request ← requestOf facts settings only.isSome
     observePreparedGoal request fun request h definitions => do
       let (translation, output, _) ← exportGoal request h definitions
-      let stdout ← runVampire (← vampireExecutable) output.text
-        (extraArgs := proofArguments output.dialect ++ datatypeArguments output)
+      let executable ← vampireExecutable
+      let search (output : Output) (tag := "") := runVampire executable output.text
+        (extraArgs := proofArguments output.dialect ++ datatypeArguments output) (tag := tag)
+      let stdout ← search output
       let status := (szsStatus? stdout).getD "Unknown"
       unless refutationStatuses.contains status do
         logInfo m!"vampire: {output.dialect}, SZS status {status}, no proof"
         return
-      let proof ← match ← decodeProof translation.problem output stdout with
-        | .ok proof => pure proof
-        | .error e => throwError "vampire: {e}"
-      proof.validate translation.problem
+      let (problem, _, proof) ← decodeSearchProof translation.problem output stdout
+        (some fun output => search output "typed-proof")
+      proof.validate problem
       logInfo m!"vampire: {output.dialect}, SZS status {status}, \
         {proof.steps.size} steps, {proof.symbols.size} prover symbols"
   | `(tactic| vampire $[$only]? $before* $[$facts]? $after*) => withCallOptions only.isSome (before ++ after) do
     let settings := before ++ after
     let request ← requestOf facts settings only.isSome
-    -- The call as written: the request part of the cache key.
+    -- Include name resolution so declarations added in the same scope can
+    -- shadow a hint without changing its spelling.
     let text := toString (only.map (·.raw.prettyPrint)) ++ toString (facts.map (·.raw.prettyPrint)) ++
       toString (settings.map (·.raw.prettyPrint))
+    let text ← if vampire.cache.get (← getOptions) then do
+      let names := request.terms.foldl (fun names term => collectHintNames names term.raw) #[]
+      let resolutions ← names.mapM fun name => resolveGlobalName name (enableLog := false)
+      pure s!"{text}{repr resolutions}{repr request.unfold}{repr request.defeq}"
+    else pure text
     Cache.withCache text do
+      -- Before any race: the index must not be built inside a worker.
+      AttributeLemmas.warmRewriteIndex
       -- One search clock for the whole call, after the call's own settings.
       proveMainGoal request #[] 0 (← SearchClock.create (← getOptions))
 

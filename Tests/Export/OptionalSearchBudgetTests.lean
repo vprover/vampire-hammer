@@ -127,3 +127,46 @@ example (P Q : Prop) (p : P) (step : P → Q) : Q := by
 example {α : Type} {β : α → Type} (x y : α) (h : x = y)
     (f : (a : α) → β a) : HEq (f x) (f y) := by
   vampire [h]
+
+elab "check_polymorphic_normalization" : tactic => do
+  let name := ``Function.Injective.comp
+  let some folded ← withOptions (·.set `vampire.unfoldMode "grind") <|
+    VampireHammer.AttributeLemmas.polymorphicLemma? name
+    | throwError "could not collect the folded theorem"
+  let some expanded ← withOptions (fun options =>
+      (options.set `vampire.unfoldMode "plan").setBool `vampire.unfoldingPlan false) <|
+        VampireHammer.AttributeLemmas.polymorphicLemma? name
+    | throwError "could not collect the expanded theorem"
+  unless (folded.type.find? (·.isConstOf ``Function.Injective)).isSome &&
+      (expanded.type.find? (·.isConstOf ``Function.Injective)).isNone do
+    throwError "theorem normalization did not follow the current unfolding mode"
+
+example : True := by
+  check_polymorphic_normalization
+  trivial
+
+-- Stand-ins for the optional Mathlib tactics let this exercise the oracle
+-- interface without making Mathlib a dependency of the fixture suite.
+elab "norm_num" : tactic => do evalTactic (← `(tactic| decide))
+elab "positivity" : tactic => do evalTactic (← `(tactic| omega))
+
+elab "check_oracle_facts " source:term " against " expected:term " and " unexpected:term : tactic =>
+  withMainContext do
+    let source ← Term.elabTerm source none
+    let expected ← Term.elabTerm expected (some (mkSort .zero))
+    let unexpected ← Term.elabTerm unexpected (some (mkSort .zero))
+    let sourceLemma : VampireHammer.Lemma := ⟨⟨source, ← inferType source, .leaf "oracle test"⟩, #[]⟩
+    let facts ← VampireHammer.Export.TacticOracles.collect #[sourceLemma]
+    unless ← facts.anyM (isDefEq expected ·.type) do
+      throwError "oracle did not prove {expected}"
+    if ← facts.anyM (isDefEq unexpected ·.type) then
+      throwError "oracle unexpectedly produced {unexpected}"
+
+example (_h : ¬ (1 + 1 = 2) → False) : True := by
+  check_oracle_facts _h against (1 + 1 = 2) and (¬ (1 + 1 = 2))
+  trivial
+
+set_option vampire.tacticOracleLimit 1 in
+example (x : Nat) (_h : x + 1 = x + 1) : True := by
+  check_oracle_facts _h against (0 < x + 1) and (x + 1 ≠ 0)
+  trivial

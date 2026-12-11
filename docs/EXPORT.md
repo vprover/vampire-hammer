@@ -103,15 +103,16 @@ never applies. Before translation:
   parameters. Instance binders over those types only (`[Preorder α]` after
   `a b : α`) move up with them, so that monomorphization, which only looks
   at the leading type and instance binders, sees them too.
-* **Monomorphization** (default, `Instances.monomorphize`): each polymorphic
+* **Monomorphization** (`irInstanceMode "monomorphize"`, the alternative route; `Instances.monomorphize`): each polymorphic
   fact is instantiated at the instance prefixes it matches (at most 8), and
   a ground instance prefix becomes one symbol (`c0_hAdd`).
 * **Canonical instances** (`Instances.canonicalize`): closed instance terms
   that are equal at instance transparency become the first one met.
 
-The alternative **equations** mode keeps facts polymorphic and exports the
-equations between their instance terms and the problem's instead. It is the
-*equations route* below.
+The **equations** mode (`irInstanceMode "equations"`, the default) keeps
+facts polymorphic and exports the equations between their instance terms and
+the problem's instead. The other mode is searched as the *alternative route*
+below (`vampire.irAlternativeAttempt`).
 
 ## 4. Translation to the IR
 
@@ -220,7 +221,7 @@ one search clock (10 s in the benchmark).
 | --- | --- | --- |
 | Focused | the collected facts and the hints' bridge lemmas only, no generated laws or ground facts; duplicate and reflexive facts pruned | at most 1 s |
 | Wide | everything above, in each rendering: native, ground variant, first-order encoding | the rest |
-| Equations | the wide export in the equations instance mode | raced in parallel, or a share of the clock after the wide route in sequential mode |
+| Alternative | the wide export in the other instance mode (`monomorphize` by default) | raced in parallel, or a share of the clock after the wide route in sequential mode |
 | Routed slices | the sequential schedule of the wide renderings: higher-order first, then first-order, then higher-order with another strategy | fixed shares of the clock |
 
 If every route fails, the goal may be retried:

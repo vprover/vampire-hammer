@@ -59,18 +59,22 @@ register_option vampire.irEncodingFirst : Bool := {
 }
 
 register_option vampire.irInstanceMode : String := {
-  defValue := "monomorphize"
+  defValue := "equations"
   descr := "vampire with irInstances: \"monomorphize\" instantiates facts with instance arguments where they meet the problem and specializes constants to their ground instances; \"equations\" keeps facts polymorphic and exports the definitional equalities between instance terms (proved by rfl)"
 }
 
-register_option vampire.irEquationsAttempt : Bool := {
-  defValue := true
-  descr := "vampire with irInstanceMode \"monomorphize\": also search the \"equations\" export of the goal, racing the other renderings in parallel mode and after they fail otherwise"
+register_option vampire.irEraseInstanceSorts : Bool := {
+  defValue := false
+  descr := "vampire with irInstanceMode \"equations\": sorts do not depend on instances (`@MulAction G α inst` is the sort `MulAction(G, α)`), so a fact over dependent instance binders (`[Group G] [MulAction G α]`) stays polymorphic; replay recovers each instance from the instance terms recorded with the symbols (`IR.Annotations`) or by unification within its step"
 }
 
-register_option vampire.irEquationsShare : Nat := {
+register_option vampire.irAlternativeAttempt : Bool := {
+  defValue := true
+  descr := "vampire with irInstances, when a selected fact is polymorphic over a class instance: also search the goal's export in the other irInstanceMode (\"monomorphize\" behind the default \"equations\", and the reverse), racing the other renderings in parallel mode and after they fail otherwise"
+}
+register_option vampire.irAlternativeShare : Nat := {
   defValue := 30
-  descr := "vampire with irEquationsAttempt in sequential mode: percentage of the search budget the other renderings leave for the \"equations\" export"
+  descr := "vampire with irAlternativeAttempt in sequential mode: percentage of the search budget the other renderings leave for the alternative instance mode's export"
 }
 
 register_option vampire.irSetsAsPredicates : Bool := {
@@ -179,6 +183,14 @@ namespace VampireHammer
 
 initialize registerTraceClass `vampire
 initialize registerTraceClass `vampire.routes
+/-- Wall time of the premise enrichment phases and of each prover run. -/
+initialize registerTraceClass `vampire.timing
+
+/-- TEMPORARY (benchmark): append `line` to the file `VAMPIRE_TIMING_LOG` names, if set. -/
+def timingLog (line : String) : IO Unit := do
+  if let some path ← IO.getEnv "VAMPIRE_TIMING_LOG" then
+    let handle ← IO.FS.Handle.mk path .append
+    handle.putStrLn line
 
 end VampireHammer
 

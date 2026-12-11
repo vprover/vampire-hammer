@@ -76,7 +76,10 @@ def introduceFirstOrderGoal (initial : MVarId) (folded : Array Name := #[]) :
       let target ← instantiateMVars (← goal.getType)
       let some (type, _, _) := target.eq? | return false
       if ← isProp type then return false
-      return (← whnf type).isForall
+      -- Only a function type up to reducible unfolding: a carrier defined as
+      -- one (`Matrix n n k`) has its own operations and laws, which the
+      -- pointwise goal would bypass (`(A * B) i j` unfolds to a sum).
+      return (← whnfR type).isForall
     unless functionEquality do return (binders, goal, exposedDefinitions)
     let [pointwise] ← goal.withContext <| goal.apply (← mkConstWithFreshMVarLevels ``funext)
       | throwError "Function extensionality did not produce a single pointwise goal"

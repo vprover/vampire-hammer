@@ -21,11 +21,29 @@ open Lean Meta
 parameters are re-inferred by unifying the declared binder sorts with the
 sorts of the arguments; a parameter that stays undetermined keeps its original
 name. -/
-def Interp.instantiate (interp : Interp) (args : Array Expr) : MetaM Expr := do
+def Interp.instantiate (interp : Interp) (args : Array Expr) (filled : Nat := 0) : MetaM Expr := do
+  -- Erased instance arguments: the instance that synthesis finds from the
+  -- local instances in scope (a fact's `[Group α]` binder, an earlier
+  -- argument of a symbol), else a metavariable, which unification with the
+  -- source statement (or a replayed proof) assigns.
+  let fillErased (e : Expr) : MetaM Expr := do
+    let mut e := e
+    for _ in [:interp.erased - filled] do
+      let .lam _ domain body _ := e
+        | throwError "IR interpretation: {interp.value} lacks an erased instance parameter"
+      let domain ← instantiateMVars domain
+      let synthesized ← if domain.hasExprMVar || domain.hasLooseBVars then pure none else
+        try synthInstance? domain catch _ => pure none
+      if domain.hasLooseBVars then
+        throwError "IR interpretation: erased instance parameter of {interp.value} over open type {domain}"
+      e := body.instantiate1 (← match synthesized with
+        | some inst => pure inst
+        | none => mkFreshExprMVar domain)
+    return e
   -- Head-β-reduce, so that a λ meaning (such as the encoding's
   -- `fun α β => α → β`) yields the plain type or term.
   if interp.levelParams.isEmpty then
-    return (mkAppN interp.value args).headBeta
+    return ← fillErased (mkAppN interp.value args).headBeta
   let mvars ← interp.levelParams.mapM fun _ => mkFreshLevelMVar
   let value := interp.value.instantiateLevelParams interp.levelParams mvars
   let mut type ← inferType value
@@ -39,7 +57,7 @@ def Interp.instantiate (interp : Interp) (args : Array Expr) : MetaM Expr := do
     if let .mvar id := level then
       unless ← isLevelMVarAssigned id do
         assignLevelMVar id (.param param)
-  return (← instantiateMVars (mkAppN value args)).headBeta
+  fillErased (← instantiateMVars (mkAppN value args)).headBeta
 
 /-- `@ite α c inst a b` with the `Decidable c` instance found by instance
 synthesis, or the classical one. Reifying a source conditional and
@@ -74,7 +92,8 @@ structure Resolver where
 def Signature.resolver (sig : Signature) : Resolver where
   tycon c _ args := do
     let some decl := sig.tycons[c]? | throwError "IR interpretation: unknown type constructor {c}"
-    decl.interp.instantiate args
+    -- Arguments past the arity are erased instances, from annotations.
+    decl.interp.instantiate args (args.size - decl.arity)
   const c _ args := do
     let some decl := sig.consts[c]? | throwError "IR interpretation: unknown constant {c}"
     let some interp := decl.interp
@@ -94,7 +113,12 @@ partial def interpTy (r : Resolver) (tyEnv : Array Expr) : Ty → MetaM Expr
     | none => throwError "IR interpretation: type variable {i} is out of scope"
   | .prop => pure (.sort .zero)
   | .arrow d c => do
-    return .forallE `a (← interpTy r tyEnv d) (← interpTy r tyEnv c) .default
+    let domain ← interpTy r tyEnv d
+    -- The codomain is interpreted with the argument in scope: an erased
+    -- instance there (`MulAction(α, β)` after `Group(α)`) is a metavariable
+    -- that unification may assign in terms of it (`x.toMonoid`), making the
+    -- arrow dependent. Without one, the arrow stays non-dependent.
+    withLocalDeclD `a domain fun x => do mkForallFVars #[x] (← interpTy r tyEnv c)
   | .con c args => do
     r.tycon c args (← if r.typeArgs then args.toArray.mapM (interpTy r tyEnv) else pure #[])
 
@@ -158,6 +182,32 @@ partial def interpBuiltin (r : Resolver) (tyEnv bound : Array Expr) (b : Builtin
   | .ite => r.ite (← ty) (← arg 0) (← arg 1) (← arg 2)
 
 end
+
+/-- Interpret a type with the annotations of its instance-erased sorts
+(`Annotations`): an annotated occurrence passes its interpreted instances to
+`Resolver.tycon` after the type arguments; an occurrence without one (such
+as a sort the annotations no longer line up with) is left to the resolver. -/
+partial def interpAnnotatedTy (r : Resolver) (tyEnv : Array Expr) (annotations : Annotations)
+    (ty : Ty) : MetaM Expr := do
+  if annotations.isEmpty then return ← interpTy r tyEnv ty
+  return (← (go #[] ty).run 0).1
+where
+  go (bound : Array Expr) : Ty → StateT Nat MetaM Expr
+    | .arrow d c => do
+      let domain ← go bound d
+      withLocalDeclD `a domain fun x => do mkForallFVars #[x] (← go (bound.push x) c)
+    | .con c args => do
+      let i ← get
+      let insts ← match annotations[i]? with
+        | some (occurrence, insts) =>
+          if occurrence == .con c args then
+            set (i + 1)
+            insts.toArray.mapM fun t => (interpTm r tyEnv bound t : MetaM Expr)
+          else pure #[]
+        | none => pure #[]
+      let argExprs ← if r.typeArgs then args.toArray.mapM (go bound) else pure #[]
+      r.tycon c args (argExprs ++ insts)
+    | ty => interpTy r tyEnv ty
 
 end Interpret
 

@@ -33,6 +33,54 @@ example : P 0 := by
   fail_if_success vampire only []
   vampire only [registered]
 
+section
+set_option Elab.async false
+
+namespace CacheSelected
+theorem selected : P 0 := registered
+end CacheSelected
+
+namespace CacheUnrelated
+theorem selected : True := trivial
+end CacheUnrelated
+
+open CacheSelected in
+example : P 0 := by
+  vampire only [selected]
+
+-- The same hint text resolves to a different fact under this `open`.
+open CacheUnrelated in
+example : P 0 := by
+  fail_if_success vampire only [selected]
+  exact registered
+
+namespace CacheShadowing
+open CacheSelected
+
+example : P 0 := by
+  vampire only [selected]
+
+theorem selected : True := trivial
+
+example : P 0 := by
+  fail_if_success vampire only [selected]
+  exact registered
+end CacheShadowing
+
+example : P 0 := by
+  let x := 0
+  have h : P x := registered
+  run_tac VampireHammer.IR.Cache.withCache "local let" do
+    evalTactic (← `(tactic| assumption))
+
+example : P 0 := by
+  let x := 0
+  have h : P x := registered
+  run_tac do
+    unless ← VampireHammer.IR.Cache.lookup? "local let" do
+      throwError "Expected a cache hit with a local let declaration"
+end
+
 example (p : Prop) (h : p) : p := by
   fail_if_success vampire only
   fail_if_success vampire only []

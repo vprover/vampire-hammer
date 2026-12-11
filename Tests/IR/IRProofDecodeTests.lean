@@ -11,6 +11,11 @@ private def expect (condition : Bool) (message : String) : MetaM Unit :=
 
 private def contains (text part : String) : Bool := (text.splitOn part).length > 1
 
+/-- error: vampire: prover process failed: false exited with code 1 -/
+#guard_msgs in
+run_meta do
+  discard <| runVampire "false" ""
+
 private def elabProp (stx : TermElabM Syntax) : MetaM Expr := do
   Term.TermElabM.run' do instantiateMVars (← Term.elabTerm (← stx) none)
 

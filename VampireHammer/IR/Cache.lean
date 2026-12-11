@@ -10,11 +10,10 @@ unchanged call (for example after an edit elsewhere in the file) does not run
 Vampire again. Nothing of the search is stored, only the final Lean proof.
 
 The key is the goal closed over its whole local context, the declaration's
-universe parameters, the request as written, and the `vampire` options that
-differ from their defaults. The proof is stored λ-abstracted over the locals
-and applied to them again on a hit. A hit is type-checked against the current
-goal before it is used; a proof that no longer checks (because a constant it
-uses changed) is a miss and is dropped.
+universe parameters, the request and its resolved names, the name resolution context, and
+the `vampire` options that differ from their defaults. The proof is stored
+abstracted over the locals and applied to them again on a hit. The result is
+type-checked against the current goal. A proof that fails this check is dropped.
 -/
 
 namespace VampireHammer.IR.Cache
@@ -25,6 +24,8 @@ private structure Key where
   goal : Expr
   levels : List Name
   request : String
+  namespaceName : Name
+  openDecls : List OpenDecl
   options : Array (Name × DataValue)
   deriving BEq
 
@@ -63,9 +64,10 @@ private def keyOf (request : String) : TacticM (Option (Key × Array Expr)) := d
     -- whose name differs between otherwise identical theorems.
     let locals := (← getLCtx).foldl (init := #[]) fun acc decl =>
       if decl.isImplementationDetail then acc else acc.push decl.toExpr
-    let closed ← instantiateMVars (← mkForallFVars locals target)
-    if closed.hasMVar then return none
+    let closed ← instantiateMVars (← mkForallFVars locals target (usedLetOnly := false))
+    if closed.hasMVar || closed.hasFVar then return none
     return some ({ goal := closed, levels := ← Term.getLevelNames, request
+                   namespaceName := ← getCurrNamespace, openDecls := ← getOpenDecls
                    options := ← relevantOptions }, locals)
 
 /-- Close the main goal with a cached proof, if there is one that checks. -/
@@ -76,12 +78,18 @@ def lookup? (request : String) : TacticM Bool := do
   let some entry := found | return false
   let goal ← getMainGoal
   goal.withContext do
-    let proof := entry.proof.beta locals
+    -- Let declarations bind their stored values in the cached expression.
+    let args ← locals.filterM fun fvar => return !(← fvar.fvarId!.isLetVar)
+    let proof := entry.proof.betaRev args.reverse (useZeta := true)
+    let saved ← saveState
     let ok ← try
         Meta.check proof
         isDefEq (← inferType proof) (← goal.getType)
-      catch _ => pure false
+      catch error =>
+        if error.isInterrupt || error.isRuntime then throw error
+        pure false
     unless ok do
+      saved.restore
       entries.atomically (modify fun es => es.filter (!·.key == key))
       return false
     trace[vampire] "vampire: cached proof"
@@ -102,6 +110,7 @@ def withCache (request : String) (k : TacticM Unit) : TacticM Unit := do
     trace[vampire] "vampire: proof not cached (metavariables or sorry): {proof.hasMVar} {proof.hasSorry}"
     return
   let closed ← goal.withContext (mkLambdaFVars locals proof)
+  if closed.hasFVar then return
   entries.atomically <| modify fun es =>
     let es := es.filter (!·.key == key)
     let es := if es.size ≥ capacity then es.extract 1 es.size else es

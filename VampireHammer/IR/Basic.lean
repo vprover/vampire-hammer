@@ -180,13 +180,30 @@ do not determine keeps its original name. -/
 structure Interp where
   levelParams : List Name := []
   value : Expr
+  /-- Trailing parameters of `value` that the IR does not record: instance
+  arguments of an instance-erased sort (`vampire.irEraseInstanceSorts`).
+  Interpretation fills them with metavariables, for unification to assign. -/
+  erased : Nat := 0
   deriving Inhabited
+
+/-- The instance arguments of the instance-erased sorts in a type
+(`vampire.irEraseInstanceSorts`), which the IR type itself does not record:
+for each such occurrence `.con c args`, in the order of a left-to-right
+traversal, the IR terms of its erased instances. A term's bound variables are
+the arguments of the enclosing arrows, innermost `0`, so the annotations make
+the type a dependent function type: `Group(G) → MulAction(G, A){toMonoid(#0)}`. -/
+abbrev Annotations := Array (Ty × List Tm)
 
 structure TyConDecl where
   /-- Readable hint used in TPTP names and diagnostics. -/
   name : String
   arity : Nat
   interp : Interp
+  /-- The IR sorts of the erased instance parameters (`interp.erased` of them),
+  over the type parameters, each in the scope of the earlier ones, and their
+  annotations (as a curried type ending in `prop`). -/
+  erasedTypes : List Ty := []
+  erasedAnnotations : Annotations := #[]
   deriving Inhabited
 
 structure ConstDecl where
@@ -200,11 +217,18 @@ structure ConstDecl where
   interp : Option Interp
   /-- Reification hid an application inside this symbol. -/
   opaqueApplication : Bool := false
+  /-- The instances of the erased sorts in `type` (`Annotations`). -/
+  annotations : Annotations := #[]
   deriving Inhabited
 
 structure Signature where
   tycons : Array TyConDecl := #[]
   consts : Array ConstDecl := #[]
+  /-- The instances of the ground occurrences of instance-erased sorts
+  (`vampire.irEraseInstanceSorts`), by sort and type arguments, as closed IR
+  terms: `none` when two occurrences differ. Replay uses them for the
+  occurrences that no annotation covers. -/
+  groundInstances : Std.HashMap (Nat × List Ty) (Option (List Tm)) := {}
   deriving Inhabited
 
 inductive Role where

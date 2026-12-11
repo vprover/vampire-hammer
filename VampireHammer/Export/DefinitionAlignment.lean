@@ -323,7 +323,10 @@ def extend (facts : Array Lemma) : MetaM (Array Lemma) := do
   let options ← getOptions
   let goalDefinitions := (vampire.goalDefinitions.get options).splitOn " "
     |>.filter (!·.isEmpty) |>.map String.toName |>.toArray
-  let aligned ← if vampire.unfoldingPlan.get options then
+  -- `grind` mode: no expanded copies; the definitions' equation lemmas
+  -- connect folded and unfolded facts.
+  let aligned ← if SourceNormalization.unfoldMode options == .grind then pure #[]
+    else if vampire.unfoldingPlan.get options then
       UnfoldingPlan.expandInstantiated facts goalDefinitions
     else if vampire.alignInstantiatedDefinitions.get options then alignDefinitions facts
     else pure #[]

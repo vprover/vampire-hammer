@@ -30,10 +30,22 @@ where
     else k acc
   termination_by n - i
 
-/-- The Lean type of a proof symbol, quantified over its type parameters. -/
-def proofSymbolType (sig : Signature) (decl : ConstDecl) : MetaM Expr :=
+/-- The Lean type of a proof symbol, quantified over its type parameters,
+and the number of instance parameters after them: an erased instance
+(`vampire.irEraseInstanceSorts`) that no argument of the symbol determines,
+such as the `Monoid α` of a `MulAction(α, β)` argument when the `Group α` it
+comes from is not an argument, is an implicit parameter of the symbol. -/
+def proofSymbolType (sig : Signature) (decl : ConstDecl) : MetaM (Expr × Nat) :=
   withLocalTypes decl.tyParams fun αs => do
-    mkForallFVars αs (← sig.interpTy αs decl.type)
+    let type ← instantiateMVars (← sig.interpTy αs decl.type)
+    let mvars ← getMVarsNoDelayed type
+    if mvars.isEmpty then return (← mkForallFVars αs type, 0)
+    let types ← mvars.mapM fun m => do instantiateMVars (← m.getType)
+    let decls := types.mapIdx fun i t =>
+      (Name.mkSimple s!"inst{i}", BinderInfo.instImplicit, fun (_ : Array Expr) => pure t)
+    withLocalDecls decls fun insts => do
+      for (m, x) in mvars.zip insts do m.assign x
+      return (← mkForallFVars (αs ++ insts) (← instantiateMVars type), insts.size)
 
 /-- Run `k` with every proof symbol bound to a local hypothesis of its
 interpreted type, and the signature updated to interpret it as that local. -/
@@ -45,9 +57,13 @@ where
     if h : i < proof.symbols.size then
       let symbol := proof.symbols[i]
       let decl := sig.consts[symbol.const]!
-      let type ← proofSymbolType sig decl
+      let (type, instances) ← proofSymbolType sig decl
       withLocalDeclD (Name.mkSimple symbol.name) type fun x => do
-        let decl := { decl with interp := some { value := x } }
+        -- Its instance parameters are erased: filled by unification at each use.
+        let value ← if instances == 0 then pure x else
+          forallBoundedTelescope type (decl.tyParams + instances) fun xs _ =>
+            mkLambdaFVars xs (mkAppN x xs)
+        let decl := { decl with interp := some { value, erased := instances } }
         go (i + 1) { sig with consts := sig.consts.set! symbol.const decl } (locals.push x)
     else k sig locals
   termination_by proof.symbols.size - i

@@ -147,7 +147,7 @@ any instance is dropped. -/
 def Problem.monomorphize (p : Problem) (fixedLevels : List Name) (limit : Nat := 8)
     (rounds : Nat := 3) (select : Fact → Bool := fun _ => true)
     (extraGround : Array Occurrence := #[]) : MetaM Problem := do
-  let polymorphic := p.facts.filter fun f => f.tyParams.size > 0 && select f
+  let polymorphic := p.facts.zipIdx.filter fun (f, _) => f.tyParams.size > 0 && select f
   -- Polymorphic facts that are not selected stay polymorphic.
   let kept := p.facts.filter fun f => f.tyParams.size > 0 && !select f
   if polymorphic.isEmpty then return p
@@ -166,8 +166,8 @@ def Problem.monomorphize (p : Problem) (fixedLevels : List Name) (limit : Nat :=
     | .con c _ => classTycons.contains c
     | _ => false
   let mut ground := p.facts.filter (·.tyParams.isEmpty)
-  let mut done : Std.HashSet (Name × Array Ty) := {}
-  let mut instantiated : Std.HashSet Name := {}
+  let mut done : Std.HashSet (Nat × Array Ty) := {}
+  let mut instantiated : Std.HashSet Nat := {}
   for _ in [:rounds] do
     let groundOccurrences := ground.foldl (fun acc f =>
       (occurrences f.body).foldl (fun acc o =>
@@ -192,24 +192,24 @@ def Problem.monomorphize (p : Problem) (fixedLevels : List Name) (limit : Nat :=
             | none => acc
         | _ => acc) acc) #[]
     let mut added := #[]
-    for fact in polymorphic do
+    for (fact, index) in polymorphic do
       let patterns := (occurrences fact.body).filter fun o => o.hasVar && o.informative
       trace[vampire] "IR ground instances of {fact.name}: {(substitutions fact.tyParams.size patterns groundOccurrences limit).size} candidate(s) from patterns {patterns.map fun o => match o with | .const c tys => s!"{p.sig.consts[c]!.name}{repr tys}" | .builtin b tys => s!"{repr b}{repr tys}" | .type t => s!"{repr t}"}"
       for viaConstants in [false, true] do
-        if viaConstants && (instantiated.contains fact.name || constantTypes.isEmpty) then break
+        if viaConstants && (instantiated.contains index || constantTypes.isEmpty) then break
         let occurrences := if viaConstants then groundOccurrences ++ constantTypes else groundOccurrences
         for tys in substitutions fact.tyParams.size patterns occurrences limit do
           -- Type parameters range over carrier types, never over class types.
           if tys.any isClassType then continue
-          if done.contains (fact.name, tys) then continue
-          done := done.insert (fact.name, tys)
+          if done.contains (index, tys) then continue
+          done := done.insert (index, tys)
           let saved ← saveState
           match ← (try fact.instantiate p.sig tys fixedLevels catch _ => pure none) with
           | some instance_ =>
             match p.sig.checkFact instance_ with
             | .ok _ =>
               added := added.push instance_
-              instantiated := instantiated.insert fact.name
+              instantiated := instantiated.insert index
             | .error e => trace[vampire] "IR ground instance of {fact.name} at {repr tys} is ill-typed: {e}"
           | none =>
             trace[vampire] "IR ground instance of {fact.name} at {repr tys} does not instantiate"

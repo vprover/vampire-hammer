@@ -14,7 +14,8 @@ example {α : Type} (p q : α → Prop) (a : α) (h₁ : ∀ x, p x → q x) (h�
 theorem ir_vampire_append_nil {α : Type u} (xs : List α) : xs ++ [] = xs := List.append_nil xs
 
 -- A polymorphic library lemma is used at `Nat` without monomorphization.
--- (With `irInstances`, its `++` instance makes it monomorphized: TF0.)
+-- (With `irInstances` and `irInstanceMode "monomorphize"`, its `++` instance makes it
+-- monomorphized: TF0.)
 /-- info: vampire: tf1, SZS status Unsatisfiable -/
 #guard_msgs (info, drop warning) in
 set_option vampire.irInstances false in
@@ -28,15 +29,19 @@ example (f : Nat → Nat) (h : ∀ g : Nat → Nat, g = fun x => g x) : f = fun 
   vampire_status [h]
   sorry
 
-/-- info: vampire: tf0, SZS status Unsatisfiable -/
+-- Polymorphic export (`irInstanceMode "equations"`) keeps `ite` polymorphic: TF1.
+/-- info: vampire: tf1, SZS status Unsatisfiable -/
 #guard_msgs (info, drop warning) in
 example (c : Prop) [Decidable c] (a b : Nat) (h : c) : (if c then a else b) = a := by
   vampire_status [*]
   sorry
 
 -- The premise enrichment supplies `Nat`'s laws, so this needs no explicit premise.
+-- The rewrite index would add `List.length_add_eq_lengthTRAux`, whose
+-- `lengthTRAux` equation needs a higher-order dialect.
 /-- info: vampire: tf0, SZS status Unsatisfiable -/
 #guard_msgs (info, drop warning) in
+set_option vampire.rewriteIndexLemmas false in
 example (xs : List Nat) : xs.length + 0 = xs.length := by
   vampire_status
   sorry
@@ -64,7 +69,7 @@ theorem ir_vampire_cons_of_ne_nil {α : Type u} (xs : List α) (h : xs ≠ []) :
 
 -- Polymorphic Skolem functions. Without instances, so the lemma stays
 -- polymorphic.
-/-- info: vampire: tf1, SZS status Unsatisfiable, 11 steps, 4 prover symbols -/
+/-- info: vampire: tf1, SZS status Unsatisfiable, 11 steps, 8 prover symbols -/
 #guard_msgs (info, drop warning) in
 set_option vampire.irInstances false in
 example (zs : List Nat) (h : zs ≠ []) : ∃ y ys, zs = y :: ys := by
@@ -72,7 +77,7 @@ example (zs : List Nat) (h : zs ≠ []) : ∃ y ys, zs = y :: ys := by
   sorry
 
 -- The goal is prepared (eta-normalized) before export, hence the short proof.
-/-- info: vampire: th0, SZS status Unsatisfiable, 4 steps, 2 prover symbols -/
+/-- info: vampire: th0, SZS status Unsatisfiable, 4 steps, 3 prover symbols -/
 #guard_msgs (info, drop warning) in
 example (f : Nat → Nat) (h : ∀ g : Nat → Nat, g = fun x => g x) : f = fun y => f y := by
   vampire_decode [h]
@@ -81,7 +86,7 @@ example (f : Nat → Nat) (h : ∀ g : Nat → Nat, g = fun x => g x) : f = fun 
 theorem ir_vampire_map_cons {α β : Type u} (f : α → β) (x : α) (xs : List α) :
     (x :: xs).map f = f x :: xs.map f := rfl
 
-/-- info: vampire: th1, SZS status Unsatisfiable, 6 steps, 0 prover symbols -/
+/-- info: vampire: th1, SZS status Unsatisfiable, 10 steps, 5 prover symbols -/
 #guard_msgs (info, drop warning) in
 set_option vampire.irInstances false in
 example (zs : List Nat) (g : Nat → Nat) : (0 :: zs).map g = g 0 :: zs.map g := by

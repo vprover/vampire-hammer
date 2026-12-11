@@ -367,6 +367,7 @@ def encode (p : Problem) : MetaM (Option Problem) := do
   let app := orig.consts.size
   let appP := app + 1
   let sig : Signature := {
+    groundInstances := orig.groundInstances
     tycons := orig.tycons ++ #[{ name := "Arrow", arity := 2, interp := arrowInterp },
                                { name := "Pred", arity := 1, interp := predInterp }]
     consts := (orig.consts.map fun d => { d with type := encDeclType arrow pred d.type }) ++

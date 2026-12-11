@@ -368,10 +368,10 @@ theorem inh5 {α : Type} (xs : List α) (q : Prop) (h : ∀ ys : List α, ys ++ 
 
 /-! ## Instances
 
-By default (`irInstanceMode "monomorphize"`) a polymorphic fact with instance
-arguments is instantiated where it meets the problem, and constants are
-specialized to their ground instances. In the `"equations"` mode (also tried
-as an alternative attempt, `irEquationsAttempt`) the fact stays polymorphic,
+In the `"monomorphize"` mode (tried as the alternative attempt,
+`irAlternativeAttempt`) a polymorphic fact with instance arguments is
+instantiated where it meets the problem, and constants are specialized to
+their ground instances. In the default `"equations"` mode the fact stays polymorphic,
 and the definitional equalities between its instance terms where it meets the
 problem and the problem's own are exported as equations proved by `rfl`
 (`ins2`: `instHAdd(toAdd(I)) = instHAdd(instAddNat)` for the synthesized
@@ -392,10 +392,21 @@ theorem ins2 (a b c : Nat) : a + (b + c) = (c + b) + a := by
 info: tf0:
 tff(type_t0_Nat, type, t0_Nat: $tType).
 tff(type_c0_hAdd, type, c0_hAdd: ((t0_Nat * t0_Nat) > t0_Nat)).
-tff(type_c1_a, type, c1_a: t0_Nat).
-tff(type_c2_b, type, c2_b: t0_Nat).
-tff(f0__vampire_required_negate, negated_conjecture, (~ (c0_hAdd(c1_a, c2_b) = c0_hAdd(c2_b, c1_a)))).
+tff(type_c4_a, type, c4_a: t0_Nat).
+tff(type_c5_b, type, c5_b: t0_Nat).
+tff(type_c1_add, type, c1_add: ((t0_Nat * t0_Nat) > t0_Nat)).
+tff(type_c2_zero, type, c2_zero: t0_Nat).
+tff(type_c3_succ, type, c3_succ: (t0_Nat > t0_Nat)).
+tff(f0__vampire_required_negate, negated_conjecture, (~ (c0_hAdd(c4_a, c5_b) = c0_hAdd(c5_b, c4_a)))).
 tff(f1_ir_add_comm_0, axiom, (! [X0: t0_Nat] : (! [X1: t0_Nat] : (c0_hAdd(X0, X1) = c0_hAdd(X1, X0))))).
+tff(f2__specialized_ir_add_comm, axiom, (c0_hAdd(c4_a, c5_b) = c0_hAdd(c5_b, c4_a))).
+tff(f3_add_comm_, axiom, (c0_hAdd(c4_a, c5_b) = c0_hAdd(c5_b, c4_a))).
+tff(f4_add_comm_, axiom, (c0_hAdd(c5_b, c4_a) = c0_hAdd(c4_a, c5_b))).
+tff(f5_comm_, axiom, (c0_hAdd(c4_a, c5_b) = c0_hAdd(c5_b, c4_a))).
+tff(f6_comm_, axiom, (c0_hAdd(c5_b, c4_a) = c0_hAdd(c4_a, c5_b))).
+tff(f7_implementation_0, axiom, (! [X0: t0_Nat] : (! [X1: t0_Nat] : (c0_hAdd(X0, X1) = c1_add(X0, X1))))).
+tff(f8_equation_1, axiom, (! [X0: t0_Nat] : (c1_add(X0, c2_zero) = X0))).
+tff(f9_equation_2, axiom, (! [X0: t0_Nat] : (! [X1: t0_Nat] : (c1_add(X0, c3_succ(X1)) = c3_succ(c1_add(X0, X1)))))).
 -/
 #guard_msgs (info) in
 set_option vampire.irInstanceMode "monomorphize" in
@@ -407,20 +418,29 @@ example (a b : Nat) : a + b = b + a := by
 /--
 info: tf1:
 tff(type_t1_HAdd, type, t1_HAdd: ($tType * $tType * $tType) > $tType).
-tff(type_t0_Nat, type, t0_Nat: $tType).
+tff(type_t3_Nat, type, t3_Nat: $tType).
 tff(type_t2_Add, type, t2_Add: $tType > $tType).
-tff(type_t3_IRComm, type, t3_IRComm: $tType > $tType).
+tff(type_t0_IRComm, type, t0_IRComm: $tType > $tType).
 tff(type_c0_hAdd, type, c0_hAdd: !>[T0: $tType, T1: $tType, T2: $tType]: ((t1_HAdd(T0, T1, T2) * T0 * T1) > T2)).
 tff(type_c1_instHAdd, type, c1_instHAdd: !>[T0: $tType]: (t2_Add(T0) > t1_HAdd(T0, T0, T0))).
-tff(type_c2_instAddNat, type, c2_instAddNat: t2_Add(t0_Nat)).
-tff(type_c3_a, type, c3_a: t0_Nat).
-tff(type_c4_b, type, c4_b: t0_Nat).
-tff(type_c5_toAdd, type, c5_toAdd: !>[T0: $tType]: (t3_IRComm(T0) > t2_Add(T0))).
-tff(type_c6_instIRCommNat, type, c6_instIRCommNat: t3_IRComm(t0_Nat)).
-tff(f0__vampire_required_negate, negated_conjecture, (~ (c0_hAdd(t0_Nat, t0_Nat, t0_Nat, c1_instHAdd(t0_Nat, c2_instAddNat), c3_a, c4_b) = c0_hAdd(t0_Nat, t0_Nat, t0_Nat, c1_instHAdd(t0_Nat, c2_instAddNat), c4_b, c3_a)))).
-tff(f1_ir_add_comm, axiom, (! [T0: $tType] : (! [X0: t3_IRComm(T0)] : (! [X1: T0] : (! [X2: T0] : (c0_hAdd(T0, T0, T0, c1_instHAdd(T0, c5_toAdd(T0, X0)), X1, X2) = c0_hAdd(T0, T0, T0, c1_instHAdd(T0, c5_toAdd(T0, X0)), X2, X1))))))).
-tff(f2_instance_eq_0, axiom, (c1_instHAdd(t0_Nat, c5_toAdd(t0_Nat, c6_instIRCommNat)) = c1_instHAdd(t0_Nat, c2_instAddNat))).
-tff(f3_instance_eq_1, axiom, (c5_toAdd(t0_Nat, c6_instIRCommNat) = c2_instAddNat)).
+tff(type_c3_instAddNat, type, c3_instAddNat: t2_Add(t3_Nat)).
+tff(type_c7_a, type, c7_a: t3_Nat).
+tff(type_c8_b, type, c8_b: t3_Nat).
+tff(type_c2_toAdd, type, c2_toAdd: !>[T0: $tType]: (t0_IRComm(T0) > t2_Add(T0))).
+tff(type_c9_instIRCommNat, type, c9_instIRCommNat: t0_IRComm(t3_Nat)).
+tff(type_c4_add, type, c4_add: ((t3_Nat * t3_Nat) > t3_Nat)).
+tff(type_c5_zero, type, c5_zero: t3_Nat).
+tff(type_c6_succ, type, c6_succ: (t3_Nat > t3_Nat)).
+tff(f0__vampire_required_negate, negated_conjecture, (~ (c0_hAdd(t3_Nat, t3_Nat, t3_Nat, c1_instHAdd(t3_Nat, c3_instAddNat), c7_a, c8_b) = c0_hAdd(t3_Nat, t3_Nat, t3_Nat, c1_instHAdd(t3_Nat, c3_instAddNat), c8_b, c7_a)))).
+tff(f1_ir_add_comm, axiom, (! [T0: $tType] : (! [X0: t0_IRComm(T0)] : (! [X1: T0] : (! [X2: T0] : (c0_hAdd(T0, T0, T0, c1_instHAdd(T0, c2_toAdd(T0, X0)), X1, X2) = c0_hAdd(T0, T0, T0, c1_instHAdd(T0, c2_toAdd(T0, X0)), X2, X1))))))).
+tff(f2__specialized_ir_add_comm, axiom, (c0_hAdd(t3_Nat, t3_Nat, t3_Nat, c1_instHAdd(t3_Nat, c3_instAddNat), c7_a, c8_b) = c0_hAdd(t3_Nat, t3_Nat, t3_Nat, c1_instHAdd(t3_Nat, c3_instAddNat), c8_b, c7_a))).
+tff(f3_add_comm_, axiom, (! [X0: t3_Nat] : (! [X1: t3_Nat] : (c0_hAdd(t3_Nat, t3_Nat, t3_Nat, c1_instHAdd(t3_Nat, c3_instAddNat), X0, X1) = c0_hAdd(t3_Nat, t3_Nat, t3_Nat, c1_instHAdd(t3_Nat, c3_instAddNat), X1, X0))))).
+tff(f4_comm_, axiom, (! [T0: $tType] : (! [X0: t0_IRComm(T0)] : (! [X1: T0] : (! [X2: T0] : (c0_hAdd(T0, T0, T0, c1_instHAdd(T0, c2_toAdd(T0, X0)), X1, X2) = c0_hAdd(T0, T0, T0, c1_instHAdd(T0, c2_toAdd(T0, X0)), X2, X1))))))).
+tff(f5_instance_eq_0, axiom, (c1_instHAdd(t3_Nat, c2_toAdd(t3_Nat, c9_instIRCommNat)) = c1_instHAdd(t3_Nat, c3_instAddNat))).
+tff(f6_instance_eq_1, axiom, (c2_toAdd(t3_Nat, c9_instIRCommNat) = c3_instAddNat)).
+tff(f7_implementation_0, axiom, (! [X0: t3_Nat] : (! [X1: t3_Nat] : (c0_hAdd(t3_Nat, t3_Nat, t3_Nat, c1_instHAdd(t3_Nat, c3_instAddNat), X0, X1) = c4_add(X0, X1))))).
+tff(f8_equation_1, axiom, (! [X0: t3_Nat] : (c4_add(X0, c5_zero) = X0))).
+tff(f9_equation_2, axiom, (! [X0: t3_Nat] : (! [X1: t3_Nat] : (c4_add(X0, c6_succ(X1)) = c6_succ(c4_add(X0, X1)))))).
 -/
 #guard_msgs (info) in
 set_option vampire.irInstanceMode "equations" in

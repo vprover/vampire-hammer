@@ -204,6 +204,70 @@ partial def step? (e : Expr) (fuel : Nat := 4) : MetaM (Option (Name × Expr)) :
   let .const instanceName _ := (e.getArg! info.numParams).getAppFn | return none
   return some (name ++ instanceName, reduced)
 
+/-- *Field equations*, for the `grind` unfolding mode: a class operation at a
+concrete instance whose field is written inline (`S ≤ T` at `Subgroup G`,
+through `PartialOrder.ofSetLike`), stated as its field there,
+`∀ S T, S ≤ T ↔ ∀ ⦃x⦄, x ∈ S → x ∈ T`, with the explicit arguments
+generalized, by `rfl` (`Iff.rfl` for propositions). In `grind`, instances are
+unfolded during matching; this is the equation form of that step. An
+operation reaching a named definition instead (`s ≤ t` at `Set α` is
+`Set.Subset s t`) is left to that definition's equation lemmas. At most
+`limit` equations, as (statement, proof). -/
+def fieldEquations (facts : Array Expr) (limit : Nat := 32) : MetaM (Array (Expr × Expr)) := do
+  let original ← getLCtx
+  let found ← IO.mkRef (#[] : Array (Expr × Expr))
+  let seen ← IO.mkRef ({} : Std.HashSet Expr)
+  let local_ (e : Expr) : Bool := !e.hasAnyFVar (!original.contains ·)
+  -- `e` with its explicit non-type arguments generalized, as binders.
+  let generalize (e : Expr) (k : Array Expr → Expr → MetaM Unit) : MetaM Unit := do
+    let info ← getFunInfoNArgs e.getAppFn e.getAppNumArgs
+    let rec go (i : Nat) (xs : Array Expr) (acc : Expr) : MetaM Unit := do
+      if i < e.getAppNumArgs then
+        let a := e.getAppArgs[i]!
+        let explicit := info.paramInfo[i]?.any (·.binderInfo.isExplicit)
+        if explicit && !(← isType a) && !(← isProof a) then
+          -- The binder's type, which can depend on earlier generalized arguments.
+          let .forallE _ type _ _ ← whnf (← inferType acc) | return
+          withLocalDeclD `x type fun x => go (i + 1) (xs.push x) (mkApp acc x)
+        else go (i + 1) xs (mkApp acc a)
+      else k xs acc
+    go 0 #[] e.getAppFn
+  let visit (e : Expr) : MetaM Unit := do
+    let .const name _ := e.getAppFn | return
+    let some info ← getProjectionFnInfo? name | return
+    unless info.fromClass && e.getAppNumArgs > info.numParams + 1 do return
+    let shape ← do
+      let fi ← getFunInfoNArgs e.getAppFn e.getAppNumArgs
+      pure <| mkAppN e.getAppFn (← e.getAppArgs.mapIdxM fun i a => do
+        if fi.paramInfo[i]?.any (·.binderInfo.isExplicit) && !(← isType a) then
+          return mkConst `_ else return a)
+    if !local_ shape || (← seen.get).contains shape then return
+    seen.modify (·.insert shape)
+    let saved ← saveState
+    try
+      generalize e fun xs general => do
+        let some (key, body) ← step? general | return
+        -- An inline field: the key names no declaration of its own.
+        if (← getEnv).contains key then return
+        if (body.find? (·.isMVar)).isSome then return
+        let prop ← isProp general
+        let statement ← if prop then pure (mkIff general body) else mkEq general body
+        let proof ← if prop then pure (mkApp (mkConst ``Iff.refl) general) else mkEqRefl general
+        let statement ← mkForallFVars xs statement
+        let proof ← mkLambdaFVars xs (← mkExpectedTypeHint proof (← instantiateForall statement xs))
+        unless ← isDefEq (← inferType proof) statement do return
+        unless local_ statement do return
+        trace[vampire.unfold] "Field equation: {statement}"
+        found.modify (·.push (statement, proof))
+    catch _ => saved.restore
+  for fact in facts do
+    if (← found.get).size ≥ limit then break
+    let _ ← Meta.transform fact (pre := fun e => do
+      if (← found.get).size ≥ limit then return .done e
+      try visit e catch _ => pure ()
+      return .continue)
+  found.get
+
 /-- `∀ xs, a = a`, `∀ xs, a ↔ a` or `∀ xs, True`. -/
 def isTautology (type : Expr) : MetaM Bool :=
   forallTelescope type fun _ body => do
@@ -330,7 +394,13 @@ private def opensImplementation (name : Name) (e body : Expr) : MetaM Bool := do
   let introduces (constant : Name) : Bool :=
     (body.find? (·.isConstOf constant)).isSome && (e.find? (·.isConstOf constant)).isNone
   if choiceOperators.any introduces then return true
-  return isNoncomputable (← getEnv) name && introduces ``Subtype.val
+  -- Only imported names are asked whether they are noncomputable. For a
+  -- definition of the current file the answer is pending until its
+  -- compilation, which runs in the task pool. Asking from a raced worker
+  -- while the elaboration that waits for the race holds the pool's only
+  -- thread (`-j 1`) would never return.
+  let env ← getEnv
+  return introduces ``Subtype.val && (env.getModuleIdxFor? name).isSome && isNoncomputable env name
 
 /-- `type` in weak head normal form as the IR translation reads it: type
 definitions (`CostructuredArrow S T := Comma …`, `Set α := α → Prop`) are

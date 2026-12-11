@@ -12,6 +12,7 @@ import VampireHammer.Export.CoercionBridges
 import VampireHammer.Export.LawInstances
 import VampireHammer.Export.SiblingLemmas
 import VampireHammer.Export.SuggestedLemmas
+import VampireHammer.Export.TacticOracles
 import VampireHammer.Export.DataWitnesses
 
 /-!
@@ -347,6 +348,32 @@ structure BaseFacts where
   /-- Every non-proposition hint, for `DataWitnesses`. -/
   witnesses : Array DataWitnesses.Witness := #[]
 
+/-- The facts `enrichFacts` adds that do not depend on the instance mode: all
+but the attribute lemmas (`AttributeLemmas.collect`), each normalized. The
+routes of one goal (wide and equations) share them. -/
+structure EnrichParts where
+  requested : Array Lemma
+  structureLaws : Array Lemma
+  extLemmas : Array Lemma
+  oracleFacts : Array Lemma
+  siblingLemmas : Array Lemma
+  suggestedLemmas : Array Lemma
+  witnessFacts : Array Lemma
+  instanceDefinitions : Array Lemma
+  projectionDefinitions : Array Lemma
+  coercionBridges : Array Lemma
+  constructorLaws : Array Lemma
+  lawInstances : Array Lemma
+
+/-- Whether the parts mention no metavariable, so that they stay valid when a
+route's state is rolled back. -/
+def EnrichParts.closed (parts : EnrichParts) : Bool :=
+  let all := parts.requested ++ parts.structureLaws ++ parts.extLemmas ++ parts.oracleFacts ++
+    parts.siblingLemmas ++ parts.suggestedLemmas ++ parts.witnessFacts ++
+    parts.instanceDefinitions ++ parts.projectionDefinitions ++ parts.coercionBridges ++
+    parts.constructorLaws ++ parts.lawInstances
+  all.all fun lemma => !lemma.proof.hasMVar && !lemma.type.hasMVar
+
 /-- Supplement a base collection with the facts the problem needs beyond the
 requested ones: laws contained in local structure values (including the
 theorem's typeclass parameters), attribute, sibling and suggested lemmas, data
@@ -355,7 +382,8 @@ instances, coercion bridges, `Bool` and `decide` facts, and definition
 alignment. `constructorProjections` adds the projection laws of structure
 constructors. -/
 def enrichFacts (base : BaseFacts) (negHyp : FVarId) (exposedDefinitions : Array Name := #[])
-    (constructorProjections : Bool := false) (focused : Bool := false) :
+    (constructorProjections : Bool := false) (focused : Bool := false)
+    (parts? : Option (IO.Ref (Option EnrichParts)) := none) :
     TacticM (Array Lemma × Array Lemma) := do
   let nestedDefinitions ← liftMetaM <|
     SourceNormalization.collectLogicalDefinitions (← negHyp.getType)
@@ -364,7 +392,8 @@ def enrichFacts (base : BaseFacts) (negHyp : FVarId) (exposedDefinitions : Array
   let witnesses := base.witnesses
   let inhs := base.inhabitants
   let lemmas ← liftMetaM <| base.lemmas.mapM lowerDefeqNatCastsInLemma
-  if focused || vampire.onlyFacts.get (← getOptions) then
+  let onlyFacts := vampire.onlyFacts.get (← getOptions)
+  if focused || onlyFacts then
     -- The focused and only modes use the base facts without projecting
     -- instance laws or adding datatype and Bool facts here.
     let selected := (lemmas ++ hintInhabitants).foldl (fun ids lemma =>
@@ -374,6 +403,16 @@ def enrichFacts (base : BaseFacts) (negHyp : FVarId) (exposedDefinitions : Array
         if (← isProp (← id.getType)) && !selected.fvarSet.contains id then return false
       return true
     let lemmas ← liftMetaM <| lemmas.mapM SourceNormalization.normalizeLemma
+    -- The unfolding plan adds no facts, so it applies here as well: a
+    -- hypothesis `Monotone f` kept folded would be an atom that no other
+    -- fact of the problem can meet. Not with `only`: the user's facts are
+    -- taken as they are written.
+    if !onlyFacts && SourceNormalization.unfoldMode (← getOptions) == .plan then
+      let requested := exposedDefinitions ++ nestedDefinitions.filter (!exposedDefinitions.contains ·)
+      let lemmas ← liftMetaM do
+        let facts := lemmas.map fun lemma => (lemma.type, UnfoldingPlan.side lemma.deriv)
+        UnfoldingPlan.applyToLemmas (← UnfoldingPlan.plan facts requested) lemmas
+      return (lemmas, inhs)
     return (lemmas, inhs)
   -- Bridges match the functions as the user wrote them; normalization can
   -- expand `∏ i ∈ s, f i` into `Multiset`/`Quot` internals.
@@ -381,70 +420,100 @@ def enrichFacts (base : BaseFacts) (negHyp : FVarId) (exposedDefinitions : Array
   let requestedProofs := lemmas.map (·.proof)
   -- Relevance comes from the requested source problem. Exploring every
   -- universally quantified class law would pull in unrelated attributed facts.
+  -- The attribute lemmas depend on the instance mode (`AttributeLemmas.collect`);
+  -- everything else here is shared by the routes of one goal (`parts?`).
+  let start ← IO.monoMsNow
   let attributeLemmas ← liftMetaM <| AttributeLemmas.collect lemmas (← Term.getDeclName?)
-  -- Siblings anchor on the same requested facts; their selection is disabled by
-  -- default and measured independently of the attribute lemmas.
-  let siblingLemmas ← liftMetaM <| SiblingLemmas.collect lemmas (← Term.getDeclName?)
-  -- Library suggestions rank environment theorems by the symbols of the goal
-  -- and local hypotheses; disabled by default.
+  let afterAttribute ← IO.monoMsNow
   let declName? ← Term.getDeclName?
-  let suggestedLemmas ← liftMetaM do
-    let .app (.const ``Not _) target ← instantiateMVars (← negHyp.getType) | pure #[]
-    SuggestedLemmas.collect lemmas target declName?
-  -- Data arguments that monomorphization cannot choose, such as the
-  -- equivalence of `Equiv.isEmpty`, from non-proposition hints and local data.
-  let witnessFacts ← liftMetaM do
-    let premises := lemmas.filter fun lemma => match lemma.deriv with
-      | .leaf label => label.startsWith "❰"
-      | _ => false
-    let propositions ← (← getLCtx).getFVars.filterMapM fun x => do
-      let type ← instantiateMVars (← inferType x)
-      return if ← isProp type then some type else none
-    DataWitnesses.instantiate premises witnesses propositions
-  let requestedCount := lemmas.size
-  let structureLaws ← liftMetaM <|
-    (← collectLocalStructureLaws declName?).mapM lowerDefeqNatCastsInLemma
-  let lemmas ← liftMetaM <|
-    (lemmas ++ structureLaws ++ attributeLemmas ++ siblingLemmas ++ suggestedLemmas ++
-      witnessFacts).mapM SourceNormalization.normalizeLemma
-  -- Premises instantiated at witnesses count as requested: their bundled
-  -- values need the same projection and constructor equations.
-  let requested := lemmas.extract 0 requestedCount ++
-    lemmas.extract (lemmas.size - witnessFacts.size) lemmas.size
-  -- Logically defined local operations keep their symbol; the definition is
-  -- an extra fact. Its constructors (`Low`, `High`) also need their laws.
-  let instanceDefinitions ← liftMetaM <|
-    (← InstanceDefinitions.collect requested).mapM SourceNormalization.normalizeLemma
-  -- `(e.symm).toFun y` and `e.invFun y` are one term for Lean but two symbols
-  -- for the prover; the defining equation of the projection relates them.
-  let projectionDefinitions ← liftMetaM <|
-    (← ProjectionDefinitions.collect requested).mapM SourceNormalization.normalizeLemma
-  let constructorLaws ← liftMetaM <| ConstructorFacts.collect (requested ++ instanceDefinitions)
-    (projections := constructorProjections)
-  -- Law-instance facts pass through the same checked normalization as the
-  -- structure laws: both are projected theorems rather than source hypotheses.
-  -- Besides the requested facts, the fields of the caller's own local
-  -- instances anchor the search: an operation such as `Nat` addition can occur
-  -- inside an instance field (`natCast_succ`) without occurring in any
-  -- hypothesis or goal.  Anchoring on those fields keeps every operation of
-  -- the problem context covered by its `Std` laws without a built-in theory.
-  let anchoredFacts := lemmas.extract 0 (requestedCount + structureLaws.size)
-  -- The structure laws remain in the problem as axioms, so a law they already
-  -- states (the `one_mul` and `mul_one` fields of a local `MulOneClass`, say)
-  -- needs no synthesized copy.  The requested facts are deliberately not in
-  -- that baseline: the goal is negated rather than kept, so even a law it
-  -- states must still be exported as an axiom.
-  let statedLaws := (lemmas.extract requestedCount (requestedCount + structureLaws.size)).map (·.type)
-  let lawInstances ← liftMetaM <| LawInstances.collect anchoredFacts statedLaws
-  let lawInstances ← liftMetaM <| lawInstances.mapM SourceNormalization.normalizeLemma
-  -- Generic laws such as `map_prod (f : F)` need a coercion `⇑f` of the
-  -- problem; relate bundled maps to the plain functions of the goal.
-  let coercionBridges ← liftMetaM do
-    let bridges := (← CoercionBridges.hintBridges hintValues sourceLemmas) ++
-      (← CoercionBridges.collect sourceLemmas)
-    bridges.mapM SourceNormalization.normalizeLemma
-  let lemmas := lemmas ++ instanceDefinitions ++ projectionDefinitions ++ coercionBridges ++
-    constructorLaws ++ lawInstances
+  let cached ← match parts? with
+    | some ref => ref.get
+    | none => pure none
+  let parts ← match cached with
+    | some parts => pure parts
+    | none => do
+      -- `@[ext]` theorems at the problem's equations, and facts proved by tactic
+      -- oracles (`positivity`, `norm_num`) about its terms.
+      let extLemmas ← liftMetaM <| AttributeLemmas.extLemmas lemmas
+      let afterExt ← IO.monoMsNow
+      let oracleFacts ← TacticOracles.collect lemmas
+      let afterOracles ← IO.monoMsNow
+      VampireHammer.timingLog s!"ENRICH attr={attributeLemmas.size}/{afterAttribute - start}ms ext={extLemmas.size}/{afterExt - afterAttribute}ms oracle={oracleFacts.size}/{afterOracles - afterExt}ms"
+      trace[vampire.timing] "attribute lemmas: {attributeLemmas.size} in {afterAttribute - start} ms, \
+        ext lemmas: {extLemmas.size} in {afterExt - afterAttribute} ms, \
+        oracle facts: {oracleFacts.size} in {afterOracles - afterExt} ms"
+      -- Siblings anchor on the same requested facts; their selection is disabled by
+      -- default and measured independently of the attribute lemmas.
+      let siblingLemmas ← liftMetaM <| SiblingLemmas.collect lemmas declName?
+      -- Library suggestions rank environment theorems by the symbols of the goal
+      -- and local hypotheses; disabled by default.
+      let suggestedLemmas ← liftMetaM do
+        let .app (.const ``Not _) target ← instantiateMVars (← negHyp.getType) | pure #[]
+        SuggestedLemmas.collect lemmas target declName?
+      -- Data arguments that monomorphization cannot choose, such as the
+      -- equivalence of `Equiv.isEmpty`, from non-proposition hints and local data.
+      let witnessFacts ← liftMetaM do
+        let premises := lemmas.filter fun lemma => match lemma.deriv with
+          | .leaf label => label.startsWith "❰"
+          | _ => false
+        let propositions ← (← getLCtx).getFVars.filterMapM fun x => do
+          let type ← instantiateMVars (← inferType x)
+          return if ← isProp type then some type else none
+        DataWitnesses.instantiate premises witnesses propositions
+      let structureLaws ← liftMetaM <|
+        (← collectLocalStructureLaws declName?).mapM lowerDefeqNatCastsInLemma
+      let normalize (lemmas : Array Lemma) : TacticM (Array Lemma) :=
+        liftMetaM <| lemmas.mapM SourceNormalization.normalizeLemma
+      let requestedLemmas ← normalize lemmas
+      let structureLaws ← normalize structureLaws
+      let witnessFacts ← normalize witnessFacts
+      -- Premises instantiated at witnesses count as requested: their bundled
+      -- values need the same projection and constructor equations.
+      let requested := requestedLemmas ++ witnessFacts
+      -- Logically defined local operations keep their symbol; the definition is
+      -- an extra fact. Its constructors (`Low`, `High`) also need their laws.
+      let instanceDefinitions ← normalize (← liftMetaM <| InstanceDefinitions.collect requested)
+      -- `(e.symm).toFun y` and `e.invFun y` are one term for Lean but two symbols
+      -- for the prover; the defining equation of the projection relates them.
+      let projectionDefinitions ← normalize (← liftMetaM <| ProjectionDefinitions.collect requested)
+      let constructorLaws ← liftMetaM <| ConstructorFacts.collect (requested ++ instanceDefinitions)
+        (projections := constructorProjections)
+      -- Law-instance facts pass through the same checked normalization as the
+      -- structure laws: both are projected theorems rather than source hypotheses.
+      -- Besides the requested facts, the fields of the caller's own local
+      -- instances anchor the search: an operation such as `Nat` addition can occur
+      -- inside an instance field (`natCast_succ`) without occurring in any
+      -- hypothesis or goal.  Anchoring on those fields keeps every operation of
+      -- the problem context covered by its `Std` laws without a built-in theory.
+      let anchoredFacts := requestedLemmas ++ structureLaws
+      -- The structure laws remain in the problem as axioms, so a law they already
+      -- states (the `one_mul` and `mul_one` fields of a local `MulOneClass`, say)
+      -- needs no synthesized copy.  The requested facts are deliberately not in
+      -- that baseline: the goal is negated rather than kept, so even a law it
+      -- states must still be exported as an axiom.
+      let statedLaws := structureLaws.map (·.type)
+      let lawInstances ← normalize (← liftMetaM <| LawInstances.collect anchoredFacts statedLaws)
+      -- Generic laws such as `map_prod (f : F)` need a coercion `⇑f` of the
+      -- problem; relate bundled maps to the plain functions of the goal.
+      let coercionBridges ← normalize (← liftMetaM do
+        return (← CoercionBridges.hintBridges hintValues sourceLemmas) ++
+          (← CoercionBridges.collect sourceLemmas))
+      let parts : EnrichParts := {
+        requested := requestedLemmas, structureLaws, witnessFacts
+        extLemmas := ← normalize extLemmas, oracleFacts := ← normalize oracleFacts
+        siblingLemmas := ← normalize siblingLemmas, suggestedLemmas := ← normalize suggestedLemmas
+        instanceDefinitions, projectionDefinitions, coercionBridges, constructorLaws, lawInstances }
+      if let some ref := parts? then
+        if parts.closed then ref.set (some parts)
+      pure parts
+  if cached.isSome then
+    trace[vampire.timing] "attribute lemmas: {attributeLemmas.size} in {afterAttribute - start} ms \
+      (the other enrichment shared with an earlier route)"
+  let attributeLemmas ← liftMetaM <| attributeLemmas.mapM SourceNormalization.normalizeLemma
+  let lemmas := parts.requested ++ parts.structureLaws ++ attributeLemmas ++ parts.extLemmas ++
+    parts.oracleFacts ++ parts.siblingLemmas ++ parts.suggestedLemmas ++ parts.witnessFacts ++
+    parts.instanceDefinitions ++ parts.projectionDefinitions ++ parts.coercionBridges ++
+    parts.constructorLaws ++ parts.lawInstances
   -- `Bool` is an uninterpreted sort for the prover; the former lean-auto `boolFacts`
   -- state its constants but not that they are its only values.
   let mentionsBool := lemmas.any fun lemma => (lemma.type.find? (·.isConstOf ``Bool)).isSome
@@ -464,6 +533,9 @@ def enrichFacts (base : BaseFacts) (negHyp : FVarId) (exposedDefinitions : Array
     else lemmas
   let lemmas := lemmas.map fun lemma =>
     if requestedProofs.contains lemma.proof then lemma else FactReporting.markLemma lemma
+  -- `grind` mode: the facts stay folded above the reducible boundary, which
+  -- `normalizeLemma` already opened; equation lemmas relate the rest.
+  if ← SourceNormalization.grindMode then return (lemmas, inhs)
   if vampire.unfoldingPlan.get (← getOptions) then
     -- One decision per definition for the whole problem; see `UnfoldingPlan`.
     let requested := exposedDefinitions ++ nestedDefinitions.filter (!exposedDefinitions.contains ·)

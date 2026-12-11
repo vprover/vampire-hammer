@@ -26,6 +26,19 @@ private def translateStatements (statements : Array (Name × Expr)) : MetaM Tran
 
 theorem ir_append_nil {α : Type u} (xs : List α) : xs ++ [] = xs := List.append_nil xs
 
+-- Two distinct premises can have the same display name (e.g. shadowed local hypotheses).
+run_meta do
+  let appendType := (← getConstInfo `ir_append_nil).type
+  let reverseType := (← getConstInfo `List.reverse_reverse).type
+  let groundType ← Term.TermElabM.run' <|
+    Term.elabTerm (← `(∀ xs : List Nat, xs = xs)) none
+  let t ← translateStatements
+    #[(`same, appendType), (`same, reverseType), (`ground, ← instantiateMVars groundType)]
+  expect t.rejected.isEmpty "a shared-name premise was rejected"
+  let ground ← t.problem.monomorphize []
+  expect ((ground.facts.filter (·.name == `same)).size == 2)
+    "grounding lost a polymorphic premise with a shared name"
+
 private def QuotList (α : Type u) : Type u :=
   Quot (fun xs ys : List α => xs = ys)
 

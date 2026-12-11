@@ -202,6 +202,38 @@ def elabHint (term : Term) : TacticM (Expr × Expr × Array Name) := do
     let expr := result.expr.instantiateLevelParams result.paramNames.toList (fresh.toList.map .param)
     return (expr, ← inferType expr, fresh)
 
+/-- The identifier at the head of a hint (`mem_top` of `mem_top g`), if any. -/
+private def hintHead? (term : Term) : Option Name :=
+  let stx := term.raw
+  if stx.isIdent then some stx.getId
+  else if stx.getKind == ``Lean.Parser.Term.app && stx[0].isIdent then some stx[0].getId
+  else none
+
+/-- Declarations named like the head of a hint that failed to elaborate, in
+the namespaces of the constants that the goal and the local hypotheses
+mention: `Subgroup.mem_top` for `mem_top g` under `open Filter`, where the
+identifier resolved to `Filter.mem_top`. At most `limit`. -/
+def hintSuggestions (term : Term) (goal : Expr) (limit : Nat := 3) : MetaM (Array Name) := do
+  let some head := hintHead? term | return #[]
+  let resolved ← try resolveGlobalConst (mkIdent head) catch _ => pure []
+  let mut types := #[goal]
+  for decl in ← getLCtx do
+    unless decl.isImplementationDetail do types := types.push (← instantiateMVars decl.type)
+  let mut namespaces : Array Name := #[]
+  for type in types do
+    for c in type.getUsedConstants do
+      for n in [c, c.getPrefix] do
+        unless n.isAnonymous || namespaces.contains n do namespaces := namespaces.push n
+  let env ← getEnv
+  let mut found := #[]
+  for n in namespaces do
+    if found.size ≥ limit then break
+    let candidate := n ++ head
+    if env.contains candidate && !resolved.contains candidate && !found.contains candidate &&
+        !isPrivateName candidate then
+      found := found.push candidate
+  return found
+
 /-! ## Collection -/
 
 /-- Collect the base premises for a refutation of the goal. `negatedGoal` is
@@ -243,7 +275,12 @@ def collect (request : Request) (negatedGoal : FVarId) : TacticM Collection := d
   -- Explicit hints.
   for term in request.terms do
     let elaborated ← try some <$> elabHint term catch error =>
-      if request.lenient && !error.isInterrupt && !error.isRuntime then pure none else throw error
+      if error.isInterrupt || error.isRuntime then throw error
+      if request.lenient then pure none else
+      let suggestions ← try hintSuggestions term (← negatedGoal.getType) catch _ => pure #[]
+      if suggestions.isEmpty then throw error
+      let names := ", ".intercalate (suggestions.toList.map fun n => s!"`{n}`")
+      throwErrorAt term "{error.toMessageData}\n\nvampire: the fact `{term}` did not elaborate; did you mean {names}?"
     let some (proof, type, levelParams) := elaborated | continue
     if seen.contains proof then continue
     seen := seen.push proof

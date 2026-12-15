@@ -357,8 +357,8 @@ Each polymorphic source is matched against the ground instance prefixes as in
 `monomorphize`. For a match, the source is instantiated in Lean only to read
 off its ground instance prefixes. Each of them that is definitionally equal (at
 instance transparency) to a ground prefix of the problem with the same head
-but differs syntactically gives, for every instance argument that differs,
-the equation `argument of the lemma = argument of the problem`, proved by
+but differs syntactically can also give, for each pair of definitionally
+equal instance arguments of the same type, an equation proved by
 `rfl`. For `add_comm` and a goal on `ℕ`:
 `instHAdd(toAdd(I)) = instHAdd(instAddNat)`, with `I` the synthesized
 `AddCommMagma ℕ` instance. Superposition into the lemma unifies its instance
@@ -366,6 +366,9 @@ variable with `I` and rewrites its operation to the goal's. Returns only the
 equations (at most `limit` matches per source). -/
 def instanceEquations (sources : Array Source) (fixedLevels : List Name) (limit : Nat := 8) :
     MetaM (Array Source) := do
+  let canEquate (l r : Expr) : MetaM Bool :=
+    withNewMCtxDepth <| withTransparency .instances do
+      return (← isDefEq l r) && (← isDefEq (← inferType l) (← inferType r))
   let ground ← groundPrefixes sources
   -- The problem's own instance terms, by class type: an instantiated fact may
   -- reach one of them by another path (a lattice's `toSemilatticeInf` where
@@ -396,7 +399,7 @@ def instanceEquations (sources : Array Source) (fixedLevels : List Name) (limit 
           let lemmaArgs := lemmaPrefix.getAppArgs
           let groundArgs := g.getAppArgs
           unless lemmaArgs.size == groundArgs.size do continue
-          unless ← withNewMCtxDepth <| withTransparency .instances (isDefEq lemmaPrefix g) do continue
+          unless ← canEquate lemmaPrefix g do continue
           -- A prefix that is a whole value (a numeral `@OfNat.ofNat ℤ 2 inst`)
           -- may be one atom for the reifier, which then never shows its
           -- instance argument: equate the two values themselves too.
@@ -412,6 +415,11 @@ def instanceEquations (sources : Array Source) (fixedLevels : List Name) (limit 
             unless info.paramInfo[i]?.any (·.binderInfo.isInstImplicit) do continue
             let (l, r) := (lemmaArgs[i]!, groundArgs[i]!)
             if l == r || seen.contains (l, r) then continue
+            -- Equal applications need not have equal arguments. In particular
+            -- the zero and one of AddChar coincide, but their dictionaries
+            -- have types OfNat _ 0 and OfNat _ 1. Check both the index and
+            -- the argument before forming a homogeneous equality.
+            unless ← canEquate l r do continue
             let statement ← mkEq l r
             let proof ← mkExpectedTypeHint (← mkEqRefl l) statement
             unless ← isDefEq (← inferType proof) statement do continue

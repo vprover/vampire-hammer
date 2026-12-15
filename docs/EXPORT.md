@@ -47,6 +47,10 @@ flowchart TD
 One call exports the goal several times, as **routes** (below). Each route
 runs the stages with different settings.
 
+The optional [clause feedback experiment](CLAUSE_FEEDBACK.md) can extend a
+checked wide export after a short Vampire search. It is disabled by default
+and for all `vampire only` calls.
+
 ## 1. Collecting the facts
 
 `goalSources` gathers the facts of the refutation.

@@ -17,4 +17,10 @@ binary is not on `PATH`. Build settings include `vampireJobs`,
 `vampireRepository` and `vampireStatic`. Use the default dynamic linking mode on
 macOS. The `vampireRevision` constant in `lakefile.lean` pins the prover commit.
 
+`lake build vampireFeedback` builds the optional [clause feedback experiment](../docs/CLAUSE_FEEDBACK.md).
+It applies [hooks.patch](vampire-feedback/hooks.patch) to a local clone of
+the pinned sources and compiles the sampler in [vampire-feedback/](vampire-feedback/).
+The experiment uses POSIX pipes and the existing portfolio worker processes.
+The instrumented executable lives at `.lake/vampire/feedback-build/vampire`.
+
 mathlib is an optional test and benchmark dependency, enabled with `-Kmathlib=true`.

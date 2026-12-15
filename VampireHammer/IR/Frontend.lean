@@ -15,6 +15,7 @@ import VampireHammer.IR.ProofSelectorProjection
 import VampireHammer.IR.Encoding
 import VampireHammer.IR.Cache
 import VampireHammer.IR.SearchClock
+import VampireHammer.IR.ClauseFeedback
 import VampireHammer.IR.Monomorphize
 import VampireHammer.IR.Interpret
 import VampireHammer.IR.TPTP
@@ -432,7 +433,8 @@ unlimited); Vampire receives it in deciseconds. -/
 def runVampire (executable text : String) (timeLimitMs : Nat := 10000)
     (extraArgs : Array String := #["--proof", "off"]) (tag : String := "")
     (allowLostPortfolioOutput : Bool := false)
-    (report? : Option FailureReport.Recorder := none) (route : String := "search") : CoreM String := do
+    (report? : Option FailureReport.Recorder := none) (route : String := "search")
+    (feedback : Bool := false) : CoreM String := do
   let base := vampire.outputPath.get (← getOptions)
   let path? : Option System.FilePath := if base.isEmpty then none
     else if tag.isEmpty then some base
@@ -445,6 +447,7 @@ def runVampire (executable text : String) (timeLimitMs : Nat := 10000)
   let start ← IO.monoMsNow
   let output ← FailureReport.stage report? route .process <| runProcess {
       cmd := executable
+      env := #[("VAMPIRE_HAMMER_FEEDBACK", if feedback then some "1" else none)]
       args := #["--input_syntax", "tptp", "--time_limit",
         if timeLimitMs == 0 then "0" else s!"{SearchClock.proverDeciseconds timeLimitMs}d"] ++ extraArgs }
     (text ++ "\n") (proverDeadline timeLimitMs)
@@ -517,13 +520,13 @@ private def decodeSearchProof (problem : Problem) (output : Output) (stdout : St
     throwError "vampire: {error}"
 
 /-- Vampire options for a proof the IR replay supports. `naming` is the
-formula-naming threshold. AVATAR stays on in every dialect: the replay binds
+formula-naming threshold. Outside the feedback probe AVATAR stays on in every dialect: the replay binds
 split atoms and checks the SAT trail. A split component over a type variable
 is a type quantifier inside a formula, outside the IR's rank-1 fragment; the
 decoder keeps such a component out of the IR, and the replay binds the atom to
 `∀ ᾱ, component` in Lean (`Proof.Step.avatarComponent?`). -/
 def replayArguments (options : Options) (dialect : Dialect) (abstraction : Bool := false)
-    (datatypes : Bool := false) : Array String :=
+    (datatypes : Bool := false) (feedback : Bool := false) : Array String :=
   let extra := (vampire.irOptions.get options).splitOn " " |>.filter (· ≠ "") |>.toArray
   let explicitExt := (Array.range extra.size).reverse.findSome? fun i =>
     if extra[i]! == "--func_ext" || extra[i]! == "-fe" then extra[i + 1]? else none
@@ -533,8 +536,15 @@ def replayArguments (options : Options) (dialect : Dialect) (abstraction : Bool 
   -- Every dialect uses Vampire's portfolio on the available cores (Vampire
   -- picks a higher-order schedule for THF). Scheduled strategies decode their
   -- own options, so the replay requirements are forced again inside every worker.
+  -- During the probe keep predicates that could connect to missing premises.
+  -- Maximal-literal selection allows backward resolution from a negative goal.
+  -- AVATAR component clauses can lose the goal ancestry used by the sampler.
+  let probe := if feedback then
+      #[("unused_predicate_definition_removal", "off"), ("selection", "0"), ("avatar", "off")]
+    else #[]
   let forced := "proof=tptp_ac:replay=on:skolemization=syntactic:shuffle_input=off:newcnf=off" ++
     ":proof_extra=replay:naming=" ++ naming ++
+    String.join (probe.toList.map fun (name, value) => s!":{name}={value}") ++
     (if let some mode := functionExt then ":func_ext=" ++ mode else "") ++
     (if datatypes then ":induction=struct:term_algebra_exhaustiveness_axiom=off" else "")
   let portfolio := if vampire.use_portfolio.get options then
@@ -548,7 +558,8 @@ def replayArguments (options : Options) (dialect : Dialect) (abstraction : Bool 
   let extensionality := if retryExt then #["--func_ext", "abstraction"] else #[]
   let induction := if datatypes then
       #["--induction", "struct", "--term_algebra_exhaustiveness_axiom", "off"] else #[]
-  portfolio ++ proofArguments dialect ++ extensionality ++ induction ++ #["--naming", naming] ++ extra
+  portfolio ++ proofArguments dialect ++ extensionality ++ induction ++ #["--naming", naming] ++
+    (probe.flatMap fun (name, value) => #[s!"--{name}", value]) ++ extra
 
 /-! ## Tactics -/
 
@@ -615,12 +626,16 @@ def withCallOptions (only : Bool) (settings : Array (TSyntax ``irSetting)) (k : 
   for setting in settings do
     let `(irSetting| ($key:ident := $value)) := setting | continue
     -- `timeout` is the older spelling of `timeLimit`.
-    let field := if key.getId == `timeout then `timeLimit else key.getId
+    -- Option names and Boolean values in a tactic quotation can carry the
+    -- calling macro's scopes. Strip them before looking up the option.
+    let field := key.getId.eraseMacroScopes
+    let field := if field == `timeout then `timeLimit else field
     let name := `vampire ++ field
     let some decl := (← getOptionDecls).find? name
       | throwErrorAt key "unknown setting `{key.getId}`: there is no option `{name}`"
     let value : DataValue ← match decl.defValue, value.raw with
       | .ofBool _, .ident _ _ v _ =>
+        let v := v.eraseMacroScopes
         if v == `true then pure (.ofBool true) else if v == `false then pure (.ofBool false)
         else throwErrorAt value "`{key.getId}` expects `true` or `false`"
       | .ofNat _, stx => match stx.isNatLit? with
@@ -1368,6 +1383,18 @@ private structure FocusedGroundRetry where
   saved : Meta.SavedState
   run : SearchClock → MetaM Expr
 
+-- The focused Lean state is rolled back on failure. Only names and weights
+-- cross that boundary, never expressions, clause text or solver assertions.
+private inductive ProbeState where
+  | pending
+  | attempted
+  | failed (verdict : String) (evidence? : Option (Nat × Std.HashMap Name Nat))
+
+private structure ClauseProbe where
+  executable : String
+  cap : Nat
+  state : IO.Ref ProbeState
+
 /-- Search, decode, validate and replay one rendering of the problem: a proof
 of `False`. Each search draws its time from `clock`. A higher-order search
 starts with the alternate strategy (extensionality by abstraction) if
@@ -1377,12 +1404,19 @@ private partial def refuteRendering (executable : String) (problem : Problem) (o
     (models : ModelVerdicts) (report : FailureReport.Recorder)
     (log? : Option RouteLog := none) (alternate : Bool := false)
     (groundRetry? : Option (IO.Ref (Option FocusedGroundRetry)) := none)
-    (timeout? : Option (IO.Ref (Option Nat)) := none) : MetaM Expr := do
+    (timeout? : Option (IO.Ref (Option Nat)) := none)
+    (probe? : Option ClauseProbe := none) : MetaM Expr := do
     let route := s!"{route}/{output.dialect}"
     reportRendering log? route problem output
     let options ← getOptions
+    let probe? ← probe?.filterM fun probe => do
+      let .pending ← probe.state.get | return false
+      probe.state.set .attempted
+      return true
+    let executable := (probe?.map (·.executable)).getD executable
     let arguments (output : Output) (abstraction : Bool) :=
       replayArguments options output.dialect abstraction (datatypes := !output.datatypes.isEmpty)
+        (feedback := probe?.isSome)
     let search (output : Output) (abstraction : Bool) (recordTimeout : Bool := true) : MetaM String := do
       let extraArgs := arguments output abstraction
       let query := (output.text, extraArgs)
@@ -1396,14 +1430,14 @@ private partial def refuteRendering (executable : String) (problem : Problem) (o
         let message := s!"{budgetExhaustedMessage} ({output.dialect})"
         FailureReport.record (some report) route (.budget (limit?.getD 0)) (original := message)
         throwError message
-      let tag := s!"{output.dialect}-{hash output.text % 100000}"
+      let tag := (if probe?.isSome then "feedback-" else "") ++ s!"{output.dialect}-{hash output.text % 100000}"
       let portfolio := (Array.range extraArgs.size).reverse.findSome? (fun i =>
         if extraArgs[i]! == "--mode" || extraArgs[i]! == "-m" then extraArgs[i + 1]? else none)
       let portfolio := portfolio == some "portfolio" || portfolio == some "casc"
       let run (limit? : Option Nat) (args : Array String) (tag : String) (portfolio : Bool) :=
         clock.timed <| runVampire executable output.text (limit?.getD 0)
           (extraArgs := args) (tag := tag) (allowLostPortfolioOutput := portfolio)
-          (report? := some report) (route := route)
+          (report? := some report) (route := route) (feedback := probe?.isSome)
       let mut stdout ← run limit? extraArgs tag portfolio
       let mut allowance := limit?
       if portfolio && lostPortfolioOutput stdout then
@@ -1438,6 +1472,10 @@ private partial def refuteRendering (executable : String) (problem : Problem) (o
         stdout ← search output !first
         status := searchStatus stdout
       unless refutationStatuses.contains status do
+        if let some probe := probe? then
+          let evidence? := (ClauseFeedback.parse? stdout).map fun clues =>
+            (clues.size, ClauseFeedback.symbols problem output clues)
+          probe.state.set (.failed status evidence?)
         throwError (noProofMessage output.dialect status)
       return stdout
     let retry? ← if ← clock.canSearch then pure (some (fun output => search output false (recordTimeout := false))) else pure none
@@ -1764,6 +1802,98 @@ private def refuteStagedFocus (request : Premise.Request) (target h : Expr)
   saved.restore (restoreInfo := false)
   return none
 
+private def enrichmentConfig (options : Options) : ReifyConfig :=
+  let instances := vampire.irInstances.get options
+  let specialize := vampire.irInstanceMode.get options == "monomorphize"
+  { specializeInstances := instances && specialize
+    opaqueSets := !vampire.irSetsAsPredicates.get options
+    erasedInstances := instances && !specialize && vampire.irEraseInstanceSorts.get options }
+
+/-- Extend the checked signature in place, keeping every original fact and
+the negated goal. Only successfully translated Lean proofs can be added. -/
+private def feedbackAttempts (base : Translation) (output : Output)
+    (weights : Std.HashMap Name Nat) (fixedLevels : List Name) :
+    TacticM (Array (Problem × Output)) := do
+  let options ← getOptions
+  let extras ← ClauseFeedback.select base.problem weights (← Term.getDeclName?)
+    (vampire.feedbackLemmas.get options)
+  if extras.isEmpty then return #[]
+  let config := enrichmentConfig options
+  let observations := base.problem.facts.map fun f =>
+    ({ name := f.name, statement := f.statement, proof? := f.proof?, role := f.role } : Source)
+  let sources ← extras.mapM fun lemma => do
+    let source := sourceOf lemma
+    if config.specializeInstances then
+      let found ← Instances.specializeAgainst source observations fixedLevels (limit := 1)
+      if let some instance_ := found[0]? then return instance_
+    return source
+  let enriched ← base.enrich sources config fixedLevels
+  logTranslation "clause feedback" "enriched" (base.problem.facts.size + sources.size) enriched
+  let facts := enriched.problem.facts
+  let added := facts.extract base.problem.facts.size facts.size
+  if added.isEmpty then return #[]
+  let (problem, rendering) ← renderProblem enriched.problem
+  if rendering.text == output.text then return #[]
+  trace[vampire.routes] "clause feedback added {added.map (·.name)}"
+  renderingAttempts problem rendering #[]
+
+private inductive FeedbackResult where
+  | proved (proof : Expr)
+  | retry (attempts : Array (Problem × Output))
+  | skip
+
+private def prepareProbe (options : Options) (clock : SearchClock) : TacticM (Option ClauseProbe) := do
+  if !vampire.clauseFeedback.get options || vampire.onlyFacts.get options ||
+      vampire.feedbackLemmas.get options == 0 then return none
+  let requested := vampire.feedbackSeconds.get options * 1000
+  let cap := min requested (((← clock.available).map (· / 2)).getD requested)
+  if cap < SearchClock.minSearchMs then return none
+  let configured := vampire.executable.get options
+  let executable ← if configured.isEmpty then do
+      let some path ← defaultFeedbackExecutable?
+        | throwError "vampire: clause feedback needs `lake build vampireFeedback` or a patched `vampire.executable`"
+      pure path
+    else pure configured
+  return some { executable, cap, state := ← IO.mkRef .pending }
+
+/-- Reuse the failed focused search when one ran. Otherwise probe the wide
+export once, leaving at least half the finite clock for ordinary search. -/
+private def probeClauses (probe : ClauseProbe) (base : Translation) (output : Output)
+    (inhabitants : Array Expr) (fixedLevels : List Name) (clock : SearchClock)
+    (models : ModelVerdicts) (report : FailureReport.Recorder) : TacticM FeedbackResult := do
+  let saved ← saveState
+  if let .pending ← probe.state.get then
+    let cap := min probe.cap (((← clock.available).map (· / 2)).getD probe.cap)
+    if cap < SearchClock.minSearchMs then return .skip
+    let result ← observing <| clock.slice cap fun slice =>
+      refuteRendering probe.executable base.problem output inhabitants fixedLevels "clause feedback"
+        slice models report (probe? := some probe)
+    match result with
+    | .ok proof => return .proved proof
+    | .error error =>
+      if error.isInterrupt || error.isRuntime then throw error
+      saved.restore (restoreInfo := false)
+  let .failed status evidence? ← probe.state.get | return .skip
+  let some (count, weights) := evidence? | do
+    if !(vampire.executable.get (← getOptions)).isEmpty && FailureReport.isModelVerdict status then
+      logWarning m!"vampire: {probe.executable} returned {status} without a feedback block. \
+        Use the instrumented build from `lake build vampireFeedback` for clause feedback."
+    else
+      trace[vampire.routes] "clause feedback: {status}, no feedback block from {probe.executable}"
+    return .skip
+  trace[vampire.routes] "clause feedback: {status}, {count} clauses"
+  if weights.isEmpty || !(← clock.canSearch) then return .skip
+  let augmented ← observing <| exportCheckpoint 20000 <| exportStage "clause feedback" <|
+    feedbackAttempts base output weights fixedLevels
+  match augmented with
+  | .ok (some attempts) => if !attempts.isEmpty then return .retry attempts
+  | .ok none => pure ()
+  | .error error =>
+    if error.isInterrupt || error.isRuntime then throw error
+    trace[vampire.routes] "clause feedback export failed: {error.toMessageData}"
+  saved.restore (restoreInfo := false)
+  return .skip
+
 private def canFocus (options : Options) (clock : SearchClock) (reserve : Nat := 0) : BaseIO Bool := do
   return vampire.focusedSearch.get options && (← clock.available).all (· > 1000 + reserve)
 
@@ -1781,13 +1911,15 @@ private def refuteMainGoal (request : Premise.Request) (definitions : Array Name
   let (target, proof) ← withNegatedGoal (report? := some report) fun target h => do
     let options ← getOptions
     let models : ModelVerdicts ← IO.mkRef {}
+    let probe? ← if retryAlternative?.isNone then prepareProbe options clock else pure none
     -- With at most a second left, the wide route keeps all of it. A retry
     -- under `Nonempty` assumptions skips it: the lost refutation came from
     -- a wide path (`retryAlternative?`).
     if (← canFocus options clock) && retryAlternative?.isNone then
       let saved ← saveState
       let groundRetry ← IO.mkRef none
-      let focused ← observing <| clock.slice 1000 fun focusedClock => do
+      let focusedCap := min 1000 ((probe?.map (·.cap)).getD 1000)
+      let focused ← observing <| clock.slice focusedCap fun focusedClock => do
         let lemmas ← IO.mkRef #[]
         let selected ← IO.mkRef #[]
         let allowance := vampire.irStagedExportHeartbeats.get options
@@ -1805,7 +1937,7 @@ private def refuteMainGoal (request : Premise.Request) (definitions : Array Name
               return mkApp h direct
           let executable ← FailureReport.stage (some report) "focused route" .process vampireExecutable
           refuteRendering executable translation.problem output inhabitants fixedLevels "focused route"
-            focusedClock models report (groundRetry? := some groundRetry)
+            focusedClock models report (groundRetry? := some groundRetry) (probe? := probe?)
         if staged then
           let beforeProbe ← saveState
           let input? ← FailureReport.withScope report fun probeReport =>
@@ -1820,12 +1952,7 @@ private def refuteMainGoal (request : Premise.Request) (definitions : Array Name
               checkpointState.restore (restoreInfo := false)
               if (← models.get).toArray.any (fun ((text, _), _) => text == output.text) &&
                   (← focusedClock.canSearch) then
-                let instances := vampire.irInstances.get options
-                let specialize := vampire.irInstanceMode.get options == "monomorphize"
-                let config : ReifyConfig :=
-                  { specializeInstances := instances && specialize
-                    opaqueSets := !vampire.irSetsAsPredicates.get options
-                    erasedInstances := instances && !specialize && vampire.irEraseInstanceSorts.get options }
+                let config := enrichmentConfig options
                 let executable ← FailureReport.stage (some report) "focused targeted route" .process vampireExecutable
                 let selectedSources ← selected.get
                 if let some proof ← focusedClock.slice 200 (fun clock =>
@@ -1875,6 +2002,11 @@ private def refuteMainGoal (request : Premise.Request) (definitions : Array Name
     -- problem. The first proof that replays is used; if none does, the
     -- native rendering's failure is reported.
     let mut attempts ← renderingAttempts translation.problem output (← variants.get)
+    if let some probe := probe? then
+      match ← probeClauses probe translation output inhabitants fixedLevels clock models report with
+      | .proved proof => return (target, ← mkLambdaFVars #[h] proof)
+      | .retry enriched => attempts := enriched ++ attempts
+      | .skip => pure ()
     -- The sorts without inhabitation evidence, over every rendering: the
     -- proof that fails may come from any of them, with sorts of its own.
     -- The alternative instance mode (`vampire.irAlternativeAttempt`): the same

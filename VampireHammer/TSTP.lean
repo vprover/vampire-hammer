@@ -63,6 +63,12 @@ def defaultVampireExecutable : IO String := do
   catch _ => pure ()
   return "vampire"
 
+/-- The optional instrumented build kept beside the regular Vampire binary. -/
+def defaultFeedbackExecutable? : IO (Option String) := do
+  let some lakeDir := (← packageBuildDir `VampireHammer).parent | return none
+  let executable := lakeDir / "vampire" / "feedback-build" / "vampire"
+  return if ← executable.pathExists then some executable.toString else none
+
 /-- Parse a raw Vampire TSTP output file. Vampire's `%` status and statistics
 comments are valid TPTP comments, so the whole stdout file is supplied intact.
 Concurrent parses use independent C scanner buffers, errors, and results. -/

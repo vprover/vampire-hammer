@@ -89,6 +89,17 @@ private def prepareVampireSubmodules (source : FilePath) : LogIO Unit := do
   proc { cmd := "git", args := #["-C", source.toString, "submodule", "update", "--init",
     "--checkout", "--", "cadical", "viras"] }
 
+private def compileVampire (source build : FilePath) : LogIO Unit := do
+  let jobs ← vampireJobs
+  logInfo s!"building Vampire in {build} with {jobs} parallel jobs"
+  proc { cmd := "cmake", args := #["-S", source.toString, "-B", build.toString,
+    "-DCMAKE_BUILD_TYPE=Release",
+    s!"-DCMAKE_RUNTIME_OUTPUT_DIRECTORY_RELEASE={build}",
+    if vampireStatic then "-DBUILD_SHARED_LIBS=OFF" else "-DBUILD_SHARED_LIBS=ON",
+    "-DTHREADS_PREFER_PTHREAD_FLAG=ON"] }
+  proc { cmd := "cmake", args := #["--build", build.toString, "--config", "Release", "--target", "vampire",
+    "--parallel", toString jobs] }
+
 /-- Fetch the pinned Vampire commit (shallow), initialize its required
 submodules, and build a Release binary. The build is
 redone when the pinned commit or linking mode changes. -/
@@ -118,15 +129,41 @@ target vampire pkg : FilePath := Job.async do
   if (← executable.pathExists) && (← stamp.pathExists) then
     if (← IO.FS.readFile stamp).trimAscii.toString == wanted then
       return executable
-  let jobs ← vampireJobs
-  logInfo s!"building Vampire {wanted} with {jobs} parallel jobs"
   prepareVampireSubmodules source
-  proc { cmd := "cmake", args := #["-S", source.toString, "-B", build.toString,
-    "-DCMAKE_BUILD_TYPE=Release",
-    s!"-DCMAKE_RUNTIME_OUTPUT_DIRECTORY_RELEASE={build}",
-    if vampireStatic then "-DBUILD_SHARED_LIBS=OFF" else "-DBUILD_SHARED_LIBS=ON",
-    "-DTHREADS_PREFER_PTHREAD_FLAG=ON"] }
-  proc { cmd := "cmake", args := #["--build", build.toString, "--config", "Release", "--target", "vampire",
-    "--parallel", toString jobs] }
+  compileVampire source build
   IO.FS.writeFile stamp (wanted ++ "\n")
   return executable
+
+/-- Clone only the pinned objects, so the experimental hooks never touch the
+ordinary Vampire checkout, its submodules or its binary. -/
+private def localCheckout (base dest : FilePath) (rev : String) : LogIO Unit := do
+  unless ← (dest / ".git").pathExists do
+    proc { cmd := "git", args := #["clone", "--quiet", "--no-checkout", base.toString, dest.toString] }
+  unless (← gitHead? dest) == some rev && (← (dest / ".git" / "index").pathExists) do
+    proc { cmd := "git", args := #["-C", dest.toString, "checkout", "--detach", rev] }
+
+/-- Optional failed-search experiment. Reuse the stock build's local source
+and dependency cache. CMake tracks changes to the feedback implementation. -/
+target vampireFeedback pkg : FilePath := do
+  let base ← vampire.fetch
+  base.mapM fun _ => do
+    let root := pkg.lakeDir / "vampire"
+    let stock := root / "source"
+    let source := root / "feedback-source"
+    let build := root / "feedback-build"
+    let executable := build / "vampire"
+    unless buildVampire do return executable
+    let files ← IO.FS.realPath (pkg.dir / "vendor" / "vampire-feedback")
+    localCheckout stock source vampireRevision
+    for sub in #["cadical", "viras"] do
+      localCheckout (stock / sub) (source / sub) (← gitOutput stock #["rev-parse", s!"HEAD:{sub}"])
+    let patch := (files / "hooks.patch").toString
+    let args := #["-C", source.toString, "apply"]
+    let applied ← IO.Process.output { cmd := "git", args := args ++ #["--check", "--reverse", patch] }
+    if applied.exitCode != 0 then
+      proc { cmd := "git", args := args.push patch }
+    for file in #["ClauseFeedback.cpp", "ClauseFeedback.hpp"] do
+      proc { cmd := "cmake", args := #["-E", "copy_if_different", (files / file).toString,
+        (source / "Saturation" / file).toString] }
+    compileVampire source build
+    return executable

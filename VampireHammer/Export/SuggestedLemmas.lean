@@ -72,13 +72,28 @@ private def dependsOn (env : Environment) (downstream : Std.HashSet Nat) (target
     if seen.contains name then continue
     seen := seen.insert name
     if name == target then return true
-    let some module := env.getModuleIdxFor? name | continue
-    unless downstream.contains module.toNat do continue
+    if let some module := env.getModuleIdxFor? name then
+      unless downstream.contains module.toNat do continue
     if let some info := env.find? name then
       pending := pending ++ info.type.getUsedConstants
       if let some value := info.value? (allowOpaque := true) then
         pending := pending ++ value.getUsedConstants
   return false
+
+/-- Filter out the target, its dependents and modules importing the target's
+module. Also check local declarations when reproving a theorem in this file. -/
+def availableBefore (env : Environment) (exclude? : Option Name) : Name → Bool := Id.run do
+  let some target := exclude? | return fun _ => true
+  let origin? := env.getModuleIdxFor? target
+  let downstream := downstreamModules env target
+  return fun name => Id.run do
+    if name == target then return false
+    if let some module := env.getModuleIdxFor? name then
+      unless downstream.contains module.toNat do return true
+      unless origin? == some module do return false
+    else if origin?.isSome then
+      return false
+    return !dependsOn env downstream target (mkConst name)
 
 private def collectCore (lemmas : Array Lemma) (target : Expr) (exclude? : Option Name)
     (limit : Nat) : MetaM (Array Lemma) := do
@@ -92,10 +107,7 @@ private def collectCore (lemmas : Array Lemma) (target : Expr) (exclude? : Optio
     { maxSuggestions := 2 * limit, caller := some "vampire",
       filter := fun name => return exclude? != some name }
   let env ← getEnv
-  let downstream := match exclude? with
-    | some target => downstreamModules env target
-    | none => {}
-  let origin? := exclude?.bind env.getModuleIdxFor?
+  let available := availableBefore env exclude?
   let mut result := #[]
   for suggestion in suggestions do
     if result.size >= limit then break
@@ -106,16 +118,9 @@ private def collectCore (lemmas : Array Lemma) (target : Expr) (exclude? : Optio
       let lemma ← Lemma.ofConst name (.leaf s!"{labelPrefix}{name}")
       lemma.preprocess
     let some lemma := lemma? | continue
-    -- Theorems of modules importing the target's module are refused, so only
-    -- premises available before the target are used. A declaration of the
-    -- target's own module is refused when it depends on the target.
-    if let some module := env.getModuleIdxFor? name then
-      if downstream.contains module.toNat then
-        if origin? != some module then continue
-        if let some target := exclude? then
-          if dependsOn env downstream target lemma.proof then
-            trace[vampire.premises] "Rejected suggestion {name}: depends on {target}"
-            continue
+    unless available name do
+      trace[vampire.premises] "Rejected suggestion {name} for target {exclude?}"
+      continue
     let heads? ← SiblingLemmas.attempt 2_000_000 <| AttributeLemmas.domainHeads lemma.type
     let some heads := heads? | continue
     unless heads.toArray.all knownDomains.contains do

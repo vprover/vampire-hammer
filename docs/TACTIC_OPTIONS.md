@@ -61,6 +61,7 @@ Set `vampire.outputPath` to keep the TPTP input and Vampire's output.
 | `vampire.autoUnfoldLimit` | `32` | Maximum automatic definition expansions per source fact |
 | `vampire.cache` | `true` | Reuse completed Lean proofs through the in-memory and disk caches |
 | `vampire.cacheDir` | `""` | Override the directory for persistent proof entries. Relative paths resolve from Lean’s working directory. |
+| `vampire.clauseFeedback` | `false` | [Use clauses from a short Vampire search](CLAUSE_FEEDBACK.md) to select additional Lean theorems. Requires `lake build vampireFeedback`. Disabled by `only`. |
 | `vampire.coercionBridges` | `true` | Relate coerced bundled maps to the plain functions of the problem (from bundled-map hints and `@[simp]` coercion lemmas) |
 | `vampire.coercionLaws` | `true` | Add checked injectivity and pointwise extensionality laws for observed coercions and projections in the wide export, using structure fields, constructor equality or Mathlib lemmas |
 | `vampire.datatypes` | `true` | Race an extra first-order search that declares the recursive inductive types the problem mentions as Vampire datatypes, with structural induction (needs a Vampire build that parses TPTP `datatype` units; otherwise that search fails and the others proceed) |
@@ -80,6 +81,8 @@ Set `vampire.outputPath` to keep the TPTP input and Vampire's output.
 | `vampire.executable` | `""` | Path to the Vampire executable (empty: the package-built Vampire, else `vampire` on PATH) |
 | `vampire.exposeGoalBinders` | `true` | Expose definitionally hidden universal binders before negating the goal. For a quantified property of a composite map, expose the selected evidence for each stage when available |
 | `vampire.extLemmas` | `true` | Select `@[ext]` theorems at the types of the problem's equations, instantiated at their sides |
+| `vampire.feedbackLemmas` | `8` | Maximum additional theorems selected per feedback round. Zero disables the probe and the upper bound is 32. |
+| `vampire.feedbackSeconds` | `2` | Seconds allocated to the feedback probe, capped at half of the remaining finite search budget. Zero disables the probe. |
 | `vampire.grindMaxHeartbeats` | `100000` | Heartbeat limit (in thousands) for each `grind` fallback step; 0 uses only the enclosing limit |
 | `vampire.instanceDefinitions` | `true` | Add the defining equivalence of proposition-valued class operations whose instance is declared in the current module and reduces to a logical formula |
 | `vampire.irAlignDefinitions` | `true` | Enable the post-translation alignment pass over ground facts, including applicable equation, unfolding, coercion, and inverse facts |

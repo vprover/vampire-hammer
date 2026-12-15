@@ -209,6 +209,21 @@ register_option vampire.timeLimit : Nat := {
   descr := "External proof-search allowance in seconds, per attempt in parallel mode and shared by all searches of a call in sequential mode (0 means unlimited; routedSlices and decompositionReserve require a positive budget)"
 }
 
+register_option vampire.clauseFeedback : Bool := {
+  defValue := false
+  descr := "Probe Vampire for goal-derived clauses and use their symbols to select additional theorems (disabled by only)"
+}
+
+register_option vampire.feedbackSeconds : Nat := {
+  defValue := 2
+  descr := "Seconds for the clause feedback probe, capped at half the remaining search budget (0 disables)"
+}
+
+register_option vampire.feedbackLemmas : Nat := {
+  defValue := 8
+  descr := "Maximum additional theorems selected from clause feedback (0 disables, maximum 32)"
+}
+
 register_option vampire.focusedSearch : Bool := {
   defValue := true
   descr := "Try local and specialized premises with a one-second search before widening the premise set"

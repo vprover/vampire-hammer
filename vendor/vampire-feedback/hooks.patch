@@ -1,0 +1,65 @@
+diff --git a/CASC/PortfolioMode.cpp b/CASC/PortfolioMode.cpp
+index 9c19bca..40765b1 100644
+--- a/CASC/PortfolioMode.cpp
++++ b/CASC/PortfolioMode.cpp
+@@ -24,2 +24,3 @@
+ #include "Debug/TimeProfiling.hpp"
++#include "Saturation/ClauseFeedback.hpp"
+ #include "Lib/Timer.hpp"
+@@ -396,2 +397,3 @@ std::optional<fs::path> PortfolioMode::runSchedule(Schedule schedule) {
+   int remainingTime;
++  ClauseFeedback::beginPortfolio();
+   bool scheduleRepeat = false;
+@@ -425,2 +427,3 @@ std::optional<fs::path> PortfolioMode::runSchedule(Schedule schedule) {
+     auto [ process, signalled, code ] = Sys::waitForChildTermination(-1);
++    ClauseFeedback::collectWorker();
+
+@@ -466,2 +469,3 @@ std::optional<fs::path> PortfolioMode::runSchedule(Schedule schedule) {
+
++  ClauseFeedback::endPortfolio(successful != 0);
+   if(!successful)
+diff --git a/Lib/Timer.cpp b/Lib/Timer.cpp
+index 254bfbb..119dc64 100644
+--- a/Lib/Timer.cpp
++++ b/Lib/Timer.cpp
+@@ -25,2 +25,3 @@
+
++#include "Saturation/ClauseFeedback.hpp"
+ #include "Timer.hpp"
+@@ -105,2 +106,3 @@ static std::recursive_mutex EXIT_LOCK;
+   // probably OK as we don't output anything in other parts of Vampire during search
++  ClauseFeedback::report(std::cout);
+   reportSpiderStatus('t');
+diff --git a/Saturation/SaturationAlgorithm.cpp b/Saturation/SaturationAlgorithm.cpp
+index c6628ae..453bb99 100644
+--- a/Saturation/SaturationAlgorithm.cpp
++++ b/Saturation/SaturationAlgorithm.cpp
+@@ -21,2 +21,3 @@
+ #include "Lib/Stack.hpp"
++#include "Saturation/ClauseFeedback.hpp"
+ #include "Lib/Timer.hpp"
+@@ -373,2 +374,3 @@ void SaturationAlgorithm::onActiveAdded(Clause* c)
+ {
++  ClauseFeedback::observe(c);
+   if (env.options->showActive()) {
+diff --git a/Shell/UIHelper.cpp b/Shell/UIHelper.cpp
+index c052b78..848d3a4 100644
+--- a/Shell/UIHelper.cpp
++++ b/Shell/UIHelper.cpp
+@@ -28,2 +28,3 @@
+ #include "Lib/ScopedLet.hpp"
++#include "Saturation/ClauseFeedback.hpp"
+ #include "Lib/Timer.hpp"
+@@ -402,2 +403,4 @@ void UIHelper::outputResult(std::ostream& out)
+ {
++  if (env.statistics->terminationReason != TerminationReason::REFUTATION)
++    ClauseFeedback::report(out, env.statistics->terminationReason == TerminationReason::SATISFIABLE);
+   switch (env.statistics->terminationReason) {
+diff --git a/cmake/sources.cmake b/cmake/sources.cmake
+index 146adb4..8d81ccd 100644
+--- a/cmake/sources.cmake
++++ b/cmake/sources.cmake
+@@ -699,2 +699,3 @@ set(SOURCES
+     Saturation/ProvingHelper.hpp
++    Saturation/ClauseFeedback.cpp
+     Saturation/SaturationAlgorithm.cpp

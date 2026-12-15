@@ -75,7 +75,9 @@ class RunnerTests(unittest.TestCase):
 
     def test_python_discovery_covers_included_regressions(self):
         modules = {test_id.split('.')[0] for test_id in runner.test_ids(runner.python_tests())}
-        self.assertEqual(modules, {"test_run_tests", "test_benchmark_mathlib", "test_evaluate_premises"})
+        self.assertEqual(modules, {
+            "test_run_tests", "test_benchmark_mathlib", "test_evaluate_premises", "test_clause_feedback",
+        })
 
     def test_invalid_paths_and_ambiguous_basenames_are_rejected(self):
         with tempfile.TemporaryDirectory() as temporary:

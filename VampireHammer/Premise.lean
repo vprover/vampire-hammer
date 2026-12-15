@@ -255,11 +255,15 @@ def hintSuggestions (term : Term) (goal : Expr) (limit : Nat := 3) : MetaM (Arra
 
 /-! ## Collection -/
 
-/-- Collect the base premises for a refutation of the goal. `negatedGoal` is
-the hypothesis `¬ goal`; it is always a premise. -/
-def collect (request : Request) (negatedGoal : FVarId) : TacticM Collection := do
+/-- Collect the base premises for a refutation, including `negatedGoal`.
+The early direct check can request the original statements to match
+the goal before reducible unfolding. Explicit unfoldings still apply. -/
+def collect (request : Request) (negatedGoal : FVarId) (originalStatements := false) :
+    TacticM Collection := do
   let unfoldings ← orderUnfoldings (← request.unfold.mapM fun name => unfoldingOf name)
-  let prepare (e : Expr) : MetaM Expr := do unfold unfoldings (← normalize e)
+  let prepare (e : Expr) : MetaM Expr := do
+    if originalStatements && unfoldings.isEmpty then return ← instantiateMVars e
+    unfold unfoldings (← normalize e)
   let mut collection : Collection := {}
   let mut seen : Array Expr := #[]
   -- The negated goal.

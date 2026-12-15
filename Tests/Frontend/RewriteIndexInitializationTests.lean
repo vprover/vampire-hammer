@@ -62,8 +62,13 @@ example (p q : Prop) (hp : p) (hq : q) : p ∧ q := by
   fail_if_success vampire (parallel := false) (focusedSearch := false) (directProofHeartbeats := 0) [hp, hq]
   exact ⟨hp, hq⟩
 
+-- An explicit identifier can close the original goal before decomposition.
+-- Wrapping the same hint bypasses that probe and still exercises the race.
 example (p q : Prop) (h : p ∧ q) : p ∧ q := by
-  index_route 4 "unprepared race" vampire only [h]
+  index_route 4 "early" vampire only [h]
+
+example (p q : Prop) (h : p ∧ q) : p ∧ q := by
+  index_route 4 "unprepared race" vampire only [(h)]
 
 example (p q : Prop) (h : p ∧ q) : p ∧ q := by
   index_route 4 "unprepared race" vampire (rewriteIndexLemmasPerTerm := 0) [h]

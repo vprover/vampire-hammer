@@ -2187,12 +2187,13 @@ private def decompositionBranches? (goal : MVarId) (limit : Nat) : TacticM (Opti
 
 /-- Only facts usable in the original goal's context. A field may need
 instances of the user's hints at its newly introduced variables. -/
-private def selectedDirectFacts (request : Premise.Request) (specialize := false) :
+private def selectedDirectFacts (request : Premise.Request) (specialize := false)
+    (originalStatements := false) :
     TacticM (Array Lemma) :=
   withNegatedGoal fun target h => do
     let opaqueSets := !vampire.irSetsAsPredicates.get (← getOptions)
     let collection ← withOptions (·.setBool `vampire.opaqueSets opaqueSets)
-      (Premise.collect request h.fvarId!)
+      (Premise.collect request h.fvarId! (originalStatements := originalStatements))
     let specialized ← if specialize then
         Export.BridgeLemmas.collect collection.premises target none false
       else pure #[]
@@ -2265,18 +2266,20 @@ private def trySelectedFields (request : Premise.Request) (limit : Nat) : Tactic
   saved.restore
   return false
 
-/-- Before a race or a wide-only search would initialize the imported rewrite
-index, try just the requested facts. One checkpoint bounds collection and all
-branches together. Leave arbitrary hint elaborators to the normal route so
-that a failed probe cannot run them twice. -/
-private def tryDirectBeforeIndex (request : Premise.Request) (splitLimit : Nat) : TacticM Bool := do
+/-- Try the requested facts on the current goal. This can avoid function
+extensionality on a matching equality or initialization of the rewrite
+index before a race. One checkpoint bounds collection and all branches
+together. Leave arbitrary hint elaborators to the normal route so that a
+failed probe cannot run them twice. -/
+private def tryDirectBeforeIndex (request : Premise.Request) (splitLimit : Nat)
+    (originalStatements := false) : TacticM Bool := do
   let options ← getOptions
   let allowance := vampire.directProofHeartbeats.get options
   unless vampire.directProof.get options && allowance > 0 && request.terms.all (·.raw.isIdent) do
     return false
   let saved ← saveState
   let attempt ← observing <| exportCheckpoint allowance do
-    let facts ← selectedDirectFacts request
+    let facts ← selectedDirectFacts request (originalStatements := originalStatements)
     let close := closeDirect facts
     let goal ← getMainGoal
     unless ← close goal do
@@ -2425,9 +2428,17 @@ A goal the decomposition can split does not wait for the main attempt to fail:
 private partial def proveMainGoal (request : Premise.Request) (inherited : Array Name)
     (depth : Nat) (clock : SearchClock) (parent : FailureReport.Recorder) : TacticM Unit :=
   FailureReport.withScope parent fun report => do
+    let options ← getOptions
+    -- Preserve the conclusion a supplied rule can match. For example,
+    -- turning a function equality into a pointwise equality first hides
+    -- the match against a rule about the whole function. Keep the
+    -- original premises too, so both sides use the same notation. Leave
+    -- explicit unfolding requests and non-identifier hints to preparation.
+    if depth == 0 && vampire.onlyFacts.get options && !request.terms.isEmpty &&
+        request.terms.size ≤ 12 && request.unfold.isEmpty && request.defeq.isEmpty then
+      if ← tryDirectBeforeIndex request 0 (originalStatements := true) then return
     let (opened, request) ← prepareMainGoal request (report? := some report)
     let definitions := opened.foldl (fun names n => if names.contains n then names else names.push n) inherited
-    let options ← getOptions
     if depth == 0 && (← trySelectedPlan request) then return
     if vampire.irConstructorWitness.get options && (← clock.available).all (· >= 1200) then
       let saved ← saveState

@@ -148,13 +148,17 @@ private def dischargeSelectedPremises (goals : List MVarId) (facts : Array Lemma
     unless closed do return false
   return true
 
-private def selectedRules? (facts : Array Lemma) (limit : Nat) (planned : Array Name := #[]) :
+private def selectedRules? (facts : Array Lemma) (limit : Nat) (planned : Array Name := #[])
+    (propositions := false) :
     MetaM (Option SimpTheorems) := do
   let mut rules : SimpTheorems := {}
   let mut count := 0
   for fact in facts[:min facts.size limit] do
     let body := fact.type.getForallBody
-    if planned.isEmpty && !body.isAppOfArity ``Eq 3 && !body.isAppOfArity ``Iff 2 then continue
+    if planned.isEmpty && !propositions && body.eq?.isNone && body.iff?.isNone then continue
+    -- An extensionality rule with a variable on the left would ask
+    -- for the same pointwise equality that introduced this branch.
+    if propositions && body.eq?.any (fun (_, lhs, _) => lhs.isBVar) then continue
     let saved ← saveState
     try
       let proof ← if planned.isEmpty then pure fact.proof else do
@@ -173,11 +177,17 @@ private def dischargeSelected : Simp.Discharge := fun type => do
   if Simp.isEqnThmHypothesis type.cleanupAnnotations then return none
   Simp.dischargeDefault? type
 
-private def simplifySelectedBranch (goal : MVarId) (facts : Array Lemma) : MetaM Bool :=
+private def simplifySelectedBranch (goal : MVarId) (facts : Array Lemma)
+    (propositions := false) : MetaM Bool :=
     goal.withContext do
-  let some rules ← selectedRules? facts 16 | return false
+  let some rules ← selectedRules? facts 16 (propositions := propositions) | return false
   let ctx ← Simp.mkContext { maxSteps := 128, zetaDelta := false } #[rules]
   let some g := (← simpTarget goal ctx (discharge? := some dischargeSelected)).1 | return true
+  let saved ← saveState
+  try
+    g.refl
+    return true
+  catch _ => saved.restore
   dischargeSelectedPremises [g] facts
 
 /-- One further application can close a quantified premise of a selected
@@ -216,6 +226,10 @@ private def dischargeSelectedBranches (goals : List MVarId) (facts : Array Lemma
           if ← dischargeSelectedPremises pending selected then return true
         catch _ => pure ()
         saved.restore
+      -- Conditional equations can use guards introduced by the rule we
+      -- applied. Only these and the supplied facts enter the simp set.
+      if !extra.isEmpty && (← simplifySelectedBranch subgoal selected (propositions := true)) then
+        return true
       return false
     unless closed do
       beforeIntro.restore

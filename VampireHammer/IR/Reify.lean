@@ -460,6 +460,18 @@ private def validateApplication (term : Tm) : ReifyM Tm := do
       unsupported m!"{reason}"
   return term
 
+/-- A term in a type may be fixed by its carrier and local instances.
+For example, the index `RingHom.id 𝕜` of a linear map mentions the
+scalar type and its operations. It stays fixed as the map varies.
+Variables bound by the formula and genuine data indices must still
+go through the dependent application encoding. -/
+private def fixedIndex (index : Expr) : ReifyM Bool := do
+  let ctx ← read
+  for x in (collectFVars {} index).fvarIds do
+    if ctx.bound.contains x || ctx.tyVars.contains x then return false
+    let type ← instantiateMVars (← x.getType)
+    unless type.isSort || (← isClass? type).isSome do return false
+  return true
 
 mutual
 
@@ -906,8 +918,12 @@ partial def reifyApp (e : Expr) : ReifyM Tm := do
     -- A type argument that depends on terms (`Nonempty ↑(f '' s)`): one atom
     -- over those terms, the same for a bound `s` in a lemma, and over the
     -- other data it applies (`liftableData`).
+    -- If every index is fixed, keep the ordinary application. Hiding
+    -- `(S * T) x` in a symbol for `fun x => (S * T) x` would prevent
+    -- congruence from using an equality between the two map products.
     if ← args.anyM (fun a => do
-        return !a.hasLooseBVars && (← isType a) && !(← termsInType a).isEmpty) then
+        if a.hasLooseBVars || !(← isType a) then return false
+        return !(← (← termsInType a).allM fixedIndex)) then
       return ← atomTerm e (liftData := true)
     if let some t ← specializedApp? fn args then return t
     withFallback (do

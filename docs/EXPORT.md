@@ -407,6 +407,12 @@ between a source theorem and its exported assertions.
 
 * constants with type parameters stay polymorphic symbols, and instance
   arguments become ordinary arguments;
+* an index fixed by local types and class instances, such as the identity
+  ring homomorphism in a linear map type, still permits an ordinary
+  application. Keeping the map visible in `(S * T) x` lets equality
+  reasoning use `S * T = T * S`. Indices that depend on data or variables
+  bound by the formula retain the dependent encoding.
+  [Fixed-index tests](../Tests/IR/FixedIndexTests.lean)
 * anything else (a dependent application, a proof, a stuck match) becomes an
   **atom**: abstracted over the variables it mentions and declared as a
   constant whose meaning is that Lean term. An atom that is an instance of an
@@ -663,13 +669,28 @@ specialization step considers up to four unary type synonyms and six
 carriers already present in the goal. It checks the full application in
 Lean and does no search for additional theorems.
 
-With `vampire.directProof` enabled, `vampire only` can use one more
+With `vampire.directProof` enabled, `vampire only` first tries the selected
+facts on the original goal for one to twelve identifier hints without
+explicit unfolding instructions. A rule about whole functions can match
+there before function extensionality changes the goal to a pointwise
+equality. This check also keeps the original premise statements. For
+example, a rewrite mentioning `x ≠ 0` can match that exact notation
+before the exporter unfolds it to `¬ (x = 0)`.
+[Original goal tests](../Tests/Frontend/SelectedOriginalGoalTests.lean)
+
+The direct proof step can use one more
 selected rule to discharge each of up to four premises left by a direct
 application. For example, `sInf_le_sInf` requires a subset proof. After
 introducing an element and its membership proof, the tactic can apply a
 supplied monotonicity lemma to finish the branch. These local binders are
 available only within that branch. It can also discharge a reflexive
 equality or simplify a quantified premise with the selected equations.
+When the rule introduces an assumption, conditional rewrites can use
+that assumption alongside selected propositions. For example, measure
+extensionality introduces a set and a proof that it is measurable. The
+latter justifies rewriting the image measure at that set. An equality
+left by simplification can close by reflexivity.
+[Guarded rewrite tests](../Tests/Frontend/SelectedGuardTests.lean)
 
 For equality and equivalence goals, direct proof can also rewrite with
 selected equations and equivalences, including polymorphic ones. It starts

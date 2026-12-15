@@ -64,7 +64,7 @@ Set `vampire.outputPath` to keep the TPTP input and Vampire's output.
 | `vampire.clauseFeedback` | `false` | [Use clauses from a short Vampire search](CLAUSE_FEEDBACK.md) to select additional Lean theorems. Requires `lake build vampireFeedback`. Disabled by `only`. |
 | `vampire.coercionBridges` | `true` | Relate coerced bundled maps to the plain functions of the problem (from bundled-map hints and `@[simp]` coercion lemmas) |
 | `vampire.coercionLaws` | `true` | Add checked injectivity and pointwise extensionality laws for observed coercions and projections in the wide export, using structure fields, constructor equality or Mathlib lemmas |
-| `vampire.datatypes` | `true` | Race an extra first-order search that declares the recursive inductive types the problem mentions as Vampire datatypes, with structural induction (needs a Vampire build that parses TPTP `datatype` units; otherwise that search fails and the others proceed) |
+| `vampire.datatypes` | `true` | Declare recursive inductives as Vampire datatypes and enable structural induction. Run that rendering first in sequential wide search or race it with the other renderings in parallel. Requires support for TPTP `datatype` units. |
 | `vampire.dataWitnessHeartbeats` | `4000` | Shared heartbeat allowance for optional data-witness instantiation (0 disables it) |
 | `vampire.dataWitnesses` | `true` | Instantiate data arguments of explicit premises using hints, local bundled values and applications of their coercions or function-valued data fields |
 | `vampire.decomposeGoals` | `true` | Try bounded constructor and extensionality decomposition after the original export attempt |
@@ -75,7 +75,7 @@ Set `vampire.outputPath` to keep the TPTP input and Vampire's output.
 | `vampire.definitionLemmas` | `false` | Include compiler-generated defining equations in bounded premise discovery |
 | `vampire.definitionalInverses` | `true` | Within wide definition alignment, export Lean-checked inverse equations for observed unary functions and injectivity facts for eligible constructor projections |
 | `vampire.diagnosticCase` | `""` | Case identity attached to durable diagnostic events in batched benchmarks |
-| `vampire.directProof` | `true` | Try to close the goal from the selected facts without translation before calling Vampire |
+| `vampire.directProof` | `true` | Try to close the goal from the selected facts before calling Vampire. In `only` mode this includes [a second application and selected rewrites](EXPORT.md#using-the-supplied-premises-directly). |
 | `vampire.directProofHeartbeats` | `2000` | Shared heartbeat allowance for optional direct proof attempts (0 disables them) |
 | `vampire.diskCache` | `true` | Reuse cached Lean proofs across processes and builds |
 | `vampire.executable` | `""` | Path to the Vampire executable (empty: the package-built Vampire, else `vampire` on PATH) |

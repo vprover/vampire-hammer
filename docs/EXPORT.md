@@ -238,6 +238,12 @@ facts polymorphic and exports the equations between their instance terms and
 the problem's instead. The other mode is searched as the *alternative route*
 below (`vampire.irAlternativeAttempt`).
 
+Equal applications may use different dictionaries. For example, the zero
+and one of `AddChar A M` represent the same character, but `OfNat _ 0`
+and `OfNat _ 1` have different indices. Each dictionary equation requires
+definitional equality of both the types and the terms.
+[Tests](../Tests/IR/InstanceEquationTests.lean)
+
 The guarded carrier pass abstracts one final term index. Earlier arguments
 stay fixed, and a lifted operation's output index must be independent of its
 fiber argument. Proof-producing rewrites cover supported occurrences.
@@ -550,6 +556,9 @@ problem: TF0, TF1, TH0, then TH1.
 * In THF, conditionals become an axiomatized constant `ite`.
 * Recursive datatypes become Vampire `datatype` declarations (an extension of
   TPTP that needs the pinned Vampire), with structural induction switched on.
+  In a sequential wide search the datatype rendering runs first so that
+  a plain search cannot use the entire clock before constructor reasoning
+  starts. With several workers the renderings can race.
 * A problem that only TH0/TH1 can express is also encoded into first-order
   logic (`IR/Encoding.lean`: `Arrow`/`Pred` sorts, `app`, lifted λs,
   extensionality).
@@ -616,8 +625,34 @@ which proof replayed. [Focused search](../VampireHammer/IR/Frontend.lean) ·
 | Alternative | the wide export in the other instance mode (`monomorphize` by default) | raced in parallel, or a share of the clock after the wide route in sequential mode |
 | Routed slices | the sequential schedule of the wide renderings: higher-order first, then first-order, then higher-order with another strategy | fixed shares of the clock |
 
+### Using the supplied premises directly
+
+When a selected theorem needs a class instance, another supplied instance
+can identify the intended type. For example, an instance with conclusion
+`C (OrderDual α)` suggests instantiating the `[C β]` parameter of another
+theorem with `β := OrderDual α`. This can reverse an inequality. The
+specialization step considers up to four unary type synonyms and six
+carriers already present in the goal. It checks the full application in
+Lean and does no search for additional theorems.
+
+With `vampire.directProof` enabled, `vampire only` can use one more
+selected rule to discharge each of up to four premises left by a direct
+application. For example, `sInf_le_sInf` requires a subset proof. After
+introducing an element and its membership proof, the tactic can apply a
+supplied monotonicity lemma to finish the branch. These local binders are
+available only within that branch.
+
+For equality and equivalence goals, direct proof can also rewrite with
+selected equations and equivalences, including polymorphic ones. It starts
+with an empty simp set. If one side's head occurs on the other side, as in
+`op (map f x) = f (op x)`, it can also try the planned unfolding of the
+goal. Both steps share the existing `vampire.directProofHeartbeats` budget.
+[Tests](../Tests/Frontend/SelectedApplicationTests.lean)
+
 Sequential `vampire only` calls with identifier hints can try a direct proof
-of each field before the first full search. The tactic introduces the field
+of each field before the first full search. The same step is available for
+a property class when the user gives explicit identifier hints, as in
+`HasSheafCompose` with a composition lemma. The tactic introduces the field
 binders, specializes the supplied facts and checks each proof in Lean.
 For instance, a pointwise order hypothesis `h : f ≤ g` can supply `h i`.
 If any branch remains open, the tactic restores the original goal. This

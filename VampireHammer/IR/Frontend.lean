@@ -1758,9 +1758,14 @@ private def renderingAttempts (problem : Problem) (output : Output)
     if let some encoded ← encodedAttempt? problem rendering then
       attempts := if vampire.irEncodingFirst.get (← getOptions) then #[encoded] ++ attempts
         else attempts.push encoded
-  -- The datatype pass races the native rendering (`datatypeAttempt?`).
+  -- The native rendering can spend the entire serial clock on a weak
+  -- approximation (even on successor injectivity). Try the datatype
+  -- rendering first in serial search and retain the native fallback.
   if let some datatypeAttempt ← datatypeAttempt? problem output then
-    attempts := attempts.push datatypeAttempt
+    let options ← getOptions
+    attempts := if vampire.parallel.get options && Export.Internal.Processors.budget options > 1 then
+      attempts.push datatypeAttempt
+    else #[datatypeAttempt] ++ attempts
   return attempts
 
 private def refuteTargetedFocus (base : Translation) (output : Output)
@@ -2188,7 +2193,7 @@ private def closeDirect (facts : Array Lemma) (goal : MVarId) : TacticM Bool := 
   return true
 
 /-- On one core a whole-record search can consume the wall budget before
-its fields are ever considered. With a fixed set of premises, try the
+its fields are ever considered. With the supplied premises, try the
 constructor's proof fields using the given facts and the binders introduced
 for each field. No ATP search or premise discovery happens here. -/
 private def trySelectedFields (request : Premise.Request) (limit : Nat) : TacticM Bool := do
@@ -2412,9 +2417,14 @@ private partial def proveMainGoal (request : Premise.Request) (inherited : Array
       else pure false
     let processors := Export.Internal.Processors.budget options
     let race := candidate && vampire.parallel.get options && processors > 1
-    -- Keep normal calls on the focused route before premise indexing.
-    if candidate && !race && vampire.onlyFacts.get options then
-      if ← trySelectedFields request limit then return
+    -- For property classes an explicit lemma may already prove the field
+    -- under its binders, even when the carrier need not be inhabited.
+    -- Keep ordinary conjunctions on the focused route before indexing.
+    if candidate && !race then
+      let explicitClass := !request.terms.isEmpty &&
+        (← getMainTarget).getAppFn.constName?.any (isClass (← getEnv))
+      if vampire.onlyFacts.get options || explicitClass then
+        if ← trySelectedFields request limit then return
     let reserve ← if candidate then
       pure ((← clock.available).getD 0 * min 100 (vampire.decompositionReserve.get options) / 100)
     else pure 0

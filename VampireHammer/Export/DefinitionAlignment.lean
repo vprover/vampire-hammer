@@ -1,6 +1,7 @@
 import VampireHammer.Lemma
 import VampireHammer.SourceNormalization
 import VampireHammer.UnfoldingPlan
+import VampireHammer.Export.SearchBudget
 
 /-! Unfold definitions consistently across the instantiated problem.
 
@@ -111,6 +112,38 @@ private def eligible (name : Name) : MetaM Bool := do
 private def unfoldOnce (e : Expr) : MetaM (Option Expr) := do
   let some body ← withTransparency .all <| unfoldDefinition? e | return none
   return some (← Core.betaReduce body)
+
+/-- A premise such as `∀ u, Monotone (map u)` can remain polymorphic.
+The equations generated at ground occurrences then never see `Monotone`.
+Give the prover the application rule already proved by that premise, keeping
+its folded form for uses as a predicate. Only open a single definition at the
+conclusion, with its parameters still bound by the original theorem. -/
+def applicationRules (lemmas : Array Lemma) (limit : Nat := 8) : MetaM (Array Lemma) := do
+  let mut rules := #[]
+  let budget ← SearchBudget.create 4000
+  for lemma in lemmas do
+    if rules.size >= limit || (← budget.exhausted) then break
+    unless lemma.type.isForall do continue
+    let conclusion := lemma.type.getForallBody
+    let .const name _ := conclusion.getAppFn | continue
+    -- A fully generic class projection such as ∀ op r, C op r → P op r
+    -- expands to a higher-order rule about arbitrary operations. Look for
+    -- an actual application or a fixed argument, e.g. Monotone (map u).
+    if conclusion.getAppArgs.all (·.isBVar) then continue
+    let some (.defnInfo _) := (← getEnv).find? name | continue
+    let some (some type) ← budget.run (do
+        unless ← eligible name do return none
+        if (← getReducibilityStatus name) == .irreducible then return none
+        forallTelescope lemma.type fun xs body => do
+          let some rhs ← unfoldOnce body | return none
+          unless rhs.isForall && rhs.sizeWithoutSharing ≤ body.sizeWithoutSharing + maxGrowth do
+            return none
+          return some (← mkForallFVars xs rhs)) | continue
+    if lemmas.any (·.type == type) || rules.any (·.type == type) then continue
+    let proof := FactReporting.markUnfolded #[name] type (← mkExpectedTypeHint lemma.proof type)
+    let label := s!"application of {name} in {lemma.deriv}"
+    rules := rules.push ⟨⟨proof, type, .leaf label⟩, lemma.params⟩
+  return rules
 
 /-- The definition applied by `e` and `e` with one layer of it expanded.
 Class projections of concrete instances are reduced first; a proposition such
@@ -324,9 +357,21 @@ def extend (facts : Array Lemma)
   let options ← getOptions
   let goalDefinitions := (vampire.goalDefinitions.get options).splitOn " "
     |>.filter (!·.isEmpty) |>.map String.toName |>.toArray
-  -- `grind` mode: no expanded copies; the definitions' equation lemmas
-  -- connect folded and unfolded facts.
-  let aligned ← if SourceNormalization.unfoldMode options == .grind then pure #[]
+  -- The wide route can also expose projections through concrete definitions
+  -- (e.g. a matrix constructor hidden behind a coercion). Keep the original
+  -- facts and use the same checked expansions as the planning mode.
+  let aligned ← if SourceNormalization.unfoldMode options == .grind then do
+      if facts.size > 32 || !vampire.unfoldingPlan.get options then pure #[] else
+        let budget ← SearchBudget.create 12000
+        let some expanded ← budget.run (UnfoldingPlan.expandInstantiated facts goalDefinitions)
+          | pure #[]
+        -- Keep unary applications (including sets represented as predicates).
+        -- A plan over arbitrary binary operations and relations, as in a
+        -- covariance axiom, can make replay much larger even for two facts.
+        if expanded.size > 3 || expanded.any (fun copy =>
+            (copy.type.find? fun e => e.isApp && e.appFn!.isApp && e.getAppFn.isBVar).isSome) then
+          pure #[]
+        else pure expanded
     else if vampire.unfoldingPlan.get options then
       UnfoldingPlan.expandInstantiated facts goalDefinitions
     else if vampire.alignInstantiatedDefinitions.get options then alignDefinitions facts

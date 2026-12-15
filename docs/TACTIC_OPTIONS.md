@@ -85,7 +85,7 @@ Set `vampire.outputPath` to keep the TPTP input and Vampire's output.
 | `vampire.feedbackSeconds` | `2` | Seconds allocated to the feedback probe, capped at half of the remaining finite search budget. Zero disables the probe. |
 | `vampire.grindMaxHeartbeats` | `100000` | Heartbeat limit (in thousands) for each `grind` fallback step; 0 uses only the enclosing limit |
 | `vampire.instanceDefinitions` | `true` | Add the defining equivalence of proposition-valued class operations whose instance is declared in the current module and reduces to a logical formula |
-| `vampire.irAlignDefinitions` | `true` | Enable the post-translation alignment pass over ground facts, including applicable equation, unfolding, coercion, and inverse facts |
+| `vampire.irAlignDefinitions` | `true` | Enable implication rules for defined properties in `grind` mode and the alignment pass over ground facts, including equations, unfoldings, coercions and inverses |
 | `vampire.irAlternativeAttempt` | `true` | vampire with irInstances, when a selected fact is polymorphic over a class instance: also search the goal's export in the other irInstanceMode ("monomorphize" behind the default "equations", and the reverse), racing the other renderings in parallel mode and after they fail otherwise |
 | `vampire.irAlternativeShare` | `30` | vampire with irAlternativeAttempt in sequential mode: percentage of the search budget the other renderings leave for the alternative instance mode's export |
 | `vampire.irConstructorWitness` | `true` | Try a bounded search after a selected existential equality exposes a constructor for a local value in the goal. |
@@ -105,14 +105,14 @@ Set `vampire.outputPath` to keep the TPTP input and Vampire's output.
 | `vampire.irInstances` | `true` | vampire: monomorphize facts with instance arguments where they meet the problem, canonicalize instances, and specialize constants to their ground instance arguments |
 | `vampire.irNaming` | `8` | Vampire's formula-naming threshold for `vampire` (0 disables naming) |
 | `vampire.irOptions` | `""` | Additional Vampire options for `vampire`, separated by spaces |
-| `vampire.irSetsAsPredicates` | `false` | vampire: export sets as predicates `α → Prop` (membership as application, higher-order) instead of an opaque sort `Set α` with a membership predicate |
+| `vampire.irSetsAsPredicates` | `false` | Use predicates `α → Prop` for sets and function application for membership. The default uses opaque sets first. The sequential monomorphization retry in `only` mode may also try predicates. Set this option explicitly, even to `false`, to keep one representation across attempts. |
 | `vampire.lawInstances` | `true` | Discover Std law instances for source operations and add their laws as facts |
 | `vampire.normalizeCoercions` | `true` | Add copies of instantiated facts whose coercions are in simp normal form |
 | `vampire.normalizeProofArguments` | `true` | Reduce definitionally redundant proof arguments and reflexive equality transports |
 | `vampire.objectLaws` | `false` | Specialize quantified indices of local structure laws using matching local family types. Up to three copies per law and twelve per collection (experimental). |
 | `vampire.outputPath` | `""` | If set, save the TPTP input here and raw Vampire output beside it |
 | `vampire.parallel` | `true` | Race native HO and checked FO search after shared monomorphization, and concurrently try goal decomposition when enabled; overrides routedSlices |
-| `vampire.portfolioCores` | `0` | Maximum workers per portfolio (0 fills its processor allocation); parallel search gives each HO attempt one processor and divides the rest between direct and split searches |
+| `vampire.portfolioCores` | `0` | Maximum workers per portfolio. Zero fills the allocation, accounting for Linux CPU affinity when the Hammer loads. Parallel search gives each HO attempt one processor and divides the rest between direct and split searches. |
 | `vampire.rewriteIndexLemmas` | `true` | Also select equations and equivalences from the whole environment whose side matches a problem term (the index of `rw?`), not only attributed ones |
 | `vampire.rewriteIndexLemmasPerTerm` | `6` | Maximum rewrite-index candidates tried per problem term, the ones sharing most symbols with the problem first |
 | `vampire.routedSlices` | `true` | In sequential search with a finite `timeLimit`, time-slice a problem with both higher- and first-order renderings: native HO gets `sliceHoFirst` percent first, FO gets `sliceFo` percent plus what HO left unspent, and HO searches again with extensionality by abstraction and the rest only if FO ended early (a finite model, `GaveUp` or another failure, not a timeout) |
@@ -134,8 +134,8 @@ Set `vampire.outputPath` to keep the TPTP input and Vampire's output.
 | `vampire.focusedSearch` | `true` | When more than one second remains, spend up to one second trying local and specialized premises first. If a mixed-universe refutation leads to a timeout on its full grounded query, the tactic can retry that query once before wide search, using the smaller of 500 ms and one quarter of the remaining budget. |
 | `vampire.irStagedExport` | `true` | Try a smaller checked problem when focused preprocessing reaches its heartbeat allowance. A model can trigger an additional search with checked facts derived from unresolved selected premises. |
 | `vampire.irStagedExportHeartbeats` | `3000` | Lean heartbeat allowance for the initial focused export, in the same units as `maxHeartbeats`. Set to `0` to disable staged export. The focused attempts share one solver budget. |
-| `vampire.unfoldMode` | `"grind"` | How definitions reach the prover. `plan`: decide once per problem which definitions to unfold and unfold them in every fact (`VampireHammer.UnfoldingPlan`; with `vampire.unfoldingPlan false`, within each fact separately). `grind`: as `grind` does, unfold only `[reducible]` definitions, in every fact; every other definition stays folded and the prover gets Lean's equation lemmas (`getEqnsFor?`) of the definitions the problem applies |
-| `vampire.unfoldingPlan` | `true` | With `vampire.unfoldMode "plan"`: decide once per problem which definitions to unfold and unfold them in every fact (see `VampireHammer.UnfoldingPlan`), instead of within each fact separately |
+| `vampire.unfoldMode` | `"grind"` | In `grind` mode unfold only `[reducible]` definitions in source facts. Alignment can add equations, implication rules and small expanded copies. In `plan` mode unfold selected definitions throughout the problem. |
+| `vampire.unfoldingPlan` | `true` | In `plan` mode decide which definitions to unfold once per problem. Disabling the option makes that decision per fact. In `grind` mode allow the wide alignment pass to add small expansion plans. |
 | `vampire.use_portfolio` | `true` | Use Vampire portfolio mode, for first- and higher-order problems |
 
 ## Proof cache
@@ -162,6 +162,21 @@ you need fresh TPTP input and solver output. The
 [fixed-premise evaluator](../Tests/testdata/fixed-premises/README.md) disables
 caching so its results measure the configured prover search.
 
+## Single-core runs
+
+Disable concurrent search routes and cap the workers within each portfolio.
+
+```lean
+set_option vampire.parallel false
+set_option vampire.portfolioCores 1
+set_option vampire.cache false
+```
+
+The cache setting forces fresh queries for benchmarking. On Linux the
+automatic allocation also respects `Cpus_allowed_list` in `/proc/self/status`
+when Lean loads the Hammer. Pin the process before startup if using `taskset`.
+On systems without that field the default is the hardware thread count.
+
 ## Diagnosing definition alignment
 
 `vampire.definitionalInverses` is enabled by default. On the wide route,
@@ -172,6 +187,9 @@ adds checked injectivity facts when a function is definitionally equal to
 the sole field projection of a non-class structure.
 `vampire.irAlignDefinitions` controls the entire alignment pass over ground
 facts, including the equation and coercion stages that have their own settings.
+It also controls the earlier step that exposes implications inside quantified
+premises in `grind` mode. For example, a premise proving monotonicity can
+then be applied to an inequality. See [definition alignment](EXPORT.md#5-facts-over-the-ground-problem).
 
 To compare the inverse and projection-injectivity stage for one example,
 keep the selected premises and other options identical across both runs.

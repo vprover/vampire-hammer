@@ -21,15 +21,15 @@ register_option vampire.unfoldingPlan : Bool := {
   defValue := true
   descr := "With `vampire.unfoldMode \"plan\"`: decide once per problem which definitions to \
     unfold and unfold them in every fact (see `VampireHammer.UnfoldingPlan`), instead of within \
-    each fact separately"
+    each fact separately. In `grind` mode allow small plans as additional alignment facts"
 }
 register_option vampire.unfoldMode : String := {
   defValue := "grind"
   descr := "How definitions reach the prover. `plan`: decide once per problem which definitions \
     to unfold and unfold them in every fact (`VampireHammer.UnfoldingPlan`; with \
     `vampire.unfoldingPlan false`, within each fact separately). `grind`: as `grind` does, unfold \
-    only `[reducible]` definitions, in every fact; every other definition stays folded and the \
-    prover gets Lean's equation lemmas (`getEqnsFor?`) of the definitions the problem applies"
+    only `[reducible]` definitions in the source facts and retain other definitions as symbols. \
+    Alignment supplies their equations, implication rules and small expanded copies"
 }
 register_option vampire.opaqueSets : Bool := {
   defValue := false

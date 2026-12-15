@@ -114,7 +114,7 @@ register_option vampire.irAlternativeShare : Nat := {
 
 register_option vampire.irSetsAsPredicates : Bool := {
   defValue := false
-  descr := "vampire: export sets as predicates `α → Prop` (membership as application, higher-order) instead of an opaque sort `Set α` with a membership predicate"
+  descr := "vampire: export sets as predicates `α → Prop` (membership as application, higher-order) instead of an opaque sort `Set α` with a membership predicate. By default the sequential alternative in `only` mode may also try predicates. Set this option explicitly to fix the representation across routes"
 }
 
 register_option vampire.datatypes : Bool := {
@@ -124,7 +124,7 @@ register_option vampire.datatypes : Bool := {
 
 register_option vampire.irAlignDefinitions : Bool := {
   defValue := true
-  descr := "vampire: add definition alignment and coercion facts over the ground facts (expanded copies, defining equations, definitional inverses)"
+  descr := "vampire: expose quantified implications in grind mode and add definition alignment and coercion facts over ground facts"
 }
 
 register_option vampire.irDefinitionEquations : Bool := {
@@ -162,7 +162,7 @@ register_option vampire.use_portfolio : Bool := {
 
 register_option vampire.portfolioCores : Nat := {
   defValue := 0
-  descr := "Maximum workers per FO portfolio (0 fills its processor allocation); parallel search reserves one processor for HO and divides processors between direct and split searches"
+  descr := "Maximum workers per FO portfolio (0 fills its processor allocation, subject to Linux CPU affinity at startup). Parallel search reserves one processor for HO and divides processors between direct and split searches"
 }
 
 register_option vampire.parallel : Bool := {

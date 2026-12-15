@@ -192,6 +192,14 @@ never applies. Before translation:
   the original assertions. This connects a vector read to the list read
   used by a selected lemma, including its dependent index.
   [Regression](../Tests/Frontend/SubtypeOperationTests.lean)
+* **Indexed predicate introduction.** For a nonrecursive predicate with at
+  most four constructors, the exporter matches each constructor against
+  observed goal indices. If the indices determine all data arguments, the
+  remaining proof obligations become antecedents. For example, the left
+  constructor of `Prod.Lex r s x x` gives
+  `r x.1 x.1 → Prod.Lex r s x x`. Lean checks the constructor application.
+  The exporter adds at most eight such rules and needs no library theorem
+  characterizing the relation. [Tests](../Tests/IR/RelationIntroTests.lean)
 * **Indexed constructor inversion** (`vampire.irIndexedInversion`): at an
   observed indexed inductive type, the exporter checks which constructor
   branches cover the fiber. A Lean case split certifies the exported
@@ -379,12 +387,19 @@ between a source theorem and its exported assertions.
   hypothesis and `fun b => (a, b) ∈ R` of a lemma meet. Facts with binders
   (λs, dependent `∀`) are therefore translated first; if that order drops
   facts that the given order would keep, the given order is used;
-* sets stay an opaque sort `Set α` with a membership predicate (unless
-  `vampire.irSetsAsPredicates`).
+* by default sets have an opaque sort `Set α` with a membership predicate.
+  When `vampire only` runs sequentially with identifier hints and the
+  alternative attempt monomorphizes a problem containing sets, it can
+  collect the same premises afresh with sets represented as predicates.
+  A goal that already uses membership in `Set α` keeps the opaque representation.
+  An explicit `vampire.irSetsAsPredicates` setting fixes the representation
+  for all attempts.
 
 A bounded definitional equality check can canonicalize the sides of the
 negated goal's equality. If Lean confirms the sides agree, Vampire sees a
 reflexive equality and replay retains the original negated goal proof.
+A local assumption that reduces to `False` also exports as `False`, with
+the original local proof.
 
 An existential over types or type families can hide an entire conjunction
 inside an opaque atom. For example, from a selected
@@ -436,14 +451,28 @@ the retry fails, the tactic reports the original replay error.
 
 ## 5. Facts over the ground problem
 
-The prover does not see definitional unfolding. Over the ground facts
-(`alignedFacts`), the wide routes add:
+Vampire needs explicit facts to reason across Lean definitions. In
+`grind` mode, `vampire.irAlignDefinitions` first looks at quantified
+premises before grounding. For example, `∀ u, Monotone (map u)` can
+provide `∀ u f g, f ≤ g → map u f ≤ map u g`. This still works when
+the relevant application appears only under a binder. The exporter
+keeps the original and adds up to eight distinct rules, each obtained
+by unfolding the conclusion once. It skips conclusions whose arguments
+are all bound variables. [Tests](../Tests/Frontend/AppliedDefinitionTests.lean)
+
+The wide routes then add facts over the ground problem (`alignedFacts`).
 
 * **Definition alignment** (`DefinitionAlignment`): expanded copies and defining
   equations of definitions unfolded in the goal or used on one side only.
   The `vampire.definitionalInverses` switch also controls checked inverse
   equations for observed unary functions and injectivity facts for eligible
-  constructor projections. [Diagnosing definition alignment](TACTIC_OPTIONS.md#diagnosing-definition-alignment)
+  constructor projections. In `grind` mode with `vampire.unfoldingPlan`
+  enabled, problems of at most 32 facts can receive an additional expansion
+  plan. The exporter keeps the whole plan if it adds up to three facts
+  and none of them applies a bound variable to multiple arguments.
+  This still permits unary predicates. Larger expansions remain available
+  in `plan` mode.
+  [Diagnosing definition alignment](TACTIC_OPTIONS.md#diagnosing-definition-alignment)
 * **Coercion facts.** The wide export adds copies of facts with coercions
   in `simp` normal form. With `vampire.coercionLaws`, it examines unary
   coercions and projections occurring in the problem. A record with one
@@ -586,6 +615,14 @@ which proof replayed. [Focused search](../VampireHammer/IR/Frontend.lean) ·
 | Wide | everything above, in each rendering: native, ground variant, first-order encoding | the rest |
 | Alternative | the wide export in the other instance mode (`monomorphize` by default) | raced in parallel, or a share of the clock after the wide route in sequential mode |
 | Routed slices | the sequential schedule of the wide renderings: higher-order first, then first-order, then higher-order with another strategy | fixed shares of the clock |
+
+Sequential `vampire only` calls with identifier hints can try a direct proof
+of each field before the first full search. The tactic introduces the field
+binders, specializes the supplied facts and checks each proof in Lean.
+For instance, a pointwise order hypothesis `h : f ≤ g` can supply `h i`.
+If any branch remains open, the tactic restores the original goal. This
+step uses the direct proof heartbeat limit and requires decomposition and
+direct proof to be enabled.
 
 If every route fails, the goal may be retried:
 

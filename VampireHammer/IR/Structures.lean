@@ -2,6 +2,7 @@ import Lean
 import VampireHammer.IR.Instances
 import VampireHammer.Lemma
 import VampireHammer.UnfoldingPlan
+import VampireHammer.Export.SearchBudget
 
 /-!
 # Structure laws
@@ -169,6 +170,56 @@ def introLaws (sources : Array Source) (limit : Nat := 8) : MetaM (Array Source)
                               proof? := some (mkConst ctor levels) }
   trace[vampire] "IR introduction laws: {result.map (·.name)}"
   return result
+
+/-- Match a constructor against the observed indices of a relation. All data
+fields must be determined by the indices. Only proof obligations may remain,
+and those become antecedents of the exported implication. -/
+private def relationIntro? (ctor target : Expr) : MetaM (Option Expr) :=
+    withoutModifyingState <| withNewMCtxDepth do
+  let (fields, _, result) ← forallMetaTelescope (← inferType ctor)
+  unless ← withReducible <| isDefEq result target do return none
+  let rec finish (args : List Expr) (proof : Expr) : MetaM (Option Expr) := do
+    match args with
+    | [] => return some proof
+    | arg :: rest =>
+      let value ← instantiateMVars arg
+      if !value.hasMVar then return ← finish rest (mkApp proof value)
+      unless value.isMVar do return none
+      let premise ← instantiateMVars (← inferType value)
+      if premise.hasMVar || !(← isProp premise) then return none
+      withLocalDeclD `h premise fun h => do
+        let some body ← finish rest (mkApp proof h) | return none
+        return some (← mkLambdaFVars #[h] body)
+  finish fields.toList ctor
+
+/-- An indexed predicate can have several constructors and no defining
+equation. For example, at `Prod.Lex r s x x` the left constructor gives
+`r x.1 x.1 → Prod.Lex r s x x`. Use the constructor itself as the proof,
+without searching the environment for a characterization theorem. -/
+def relationIntros (sources : Array Source) (limit : Nat := 8) : MetaM (Array Source) := do
+  let env ← getEnv
+  let facts ← IO.mkRef (#[] : Array Source)
+  let budget ← Export.SearchBudget.create 1200
+  for source in sources do
+    unless source.role == .negatedConjecture do continue
+    source.statement.forEach fun e => do
+      unless e.isApp && !e.hasLooseBVars && !e.hasMVar do return
+      let .const name levels := e.getAppFn | return
+      let some (.inductInfo info) := env.find? name | return
+      unless info.numIndices > 0 && !info.isRec && info.ctors.length ≤ 4 &&
+          info.type.getForallBody.isProp && e.getAppNumArgs == info.numParams + info.numIndices do return
+      if name == ``Eq || name == ``HEq then return
+      let params := e.getAppArgs.extract 0 info.numParams
+      for ctor in info.ctors do
+        if (← facts.get).size >= limit || (← budget.exhausted) then return
+        let constructor := mkAppN (mkConst ctor levels) params
+        let some (some (statement, proof)) ← budget.run (do
+            let some proof ← relationIntro? constructor e | return none
+            check proof
+            return some (← inferType proof, proof)) | continue
+        let i := (← facts.get).size
+        facts.modify (·.push { name := .str ctor s!"intro_{i}", statement, proof? := some proof })
+  facts.get
 
 /-- Constructor heads at the parameters of a small, unindexed inductive.
 Return whether the type is a plain enumeration such as `Bool`. -/

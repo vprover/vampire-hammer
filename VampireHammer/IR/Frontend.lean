@@ -747,6 +747,9 @@ def goalSources (request : Premise.Request) (negatedGoal : FVarId) (definitions 
       Export.Internal.enrichFacts base negatedGoal definitions
         (constructorProjections := true) (focused := focused) (parts? := cache?.map (·.parts))
     pure (collection, lemmas)
+  let lemmas ← if (← SourceNormalization.grindMode) && vampire.irAlignDefinitions.get (← getOptions) then
+      pure (lemmas ++ (← Export.DefinitionAlignment.applicationRules lemmas))
+    else pure lemmas
   if let some out := lemmasOut? then out.set lemmas
   let inhabitants := collection.inhabitants.filterMap fun hint =>
     if hint.type.isForall || !hint.levelParams.isEmpty then none else some hint.value
@@ -1011,9 +1014,17 @@ private def reportRendering (log? : Option RouteLog) (route : String) (problem :
 /-- The message of an export that lost the negated goal. -/
 private def goalDroppedMessage : String := "vampire: the export dropped the negated goal"
 
-/-- Export a refutable negated equality when Lean can cheaply check its
-sides by reflexivity. Replay still checks the solver's refutation. -/
-private def foldDefinitionalGoal (source : Source) : MetaM Source := do
+/-- A local assumption can reduce to `False` through a projection, e.g.
+membership in a bottom presieve. A negated equality can be refutable by
+reflexivity. Check these conversions in Lean before exporting them. -/
+private def foldDefinitionalFact (source : Source) : MetaM Source := do
+  if source.role == .axiom && source.statement.isApp && source.proof?.any (·.isFVar) then
+    let budget ← Export.SearchBudget.create 192
+    let folded ← budget.run <| withNewMCtxDepth do
+      if (← whnfD source.statement).isConstOf ``False then
+        return {source with statement := mkConst ``False}
+      return source
+    return folded.getD source
   unless source.role == .negatedConjecture do return source
   let some proof := source.proof? | return source
   let .app (.const ``Not _) target := source.statement.headBeta.consumeMData | return source
@@ -1061,14 +1072,14 @@ private def exportGoalOnce (request : Premise.Request) (h : Expr) (definitions :
     let sources ← if mode != .perFact then sources.mapM fun source => do
         return { source with statement := ← UnfoldingPlan.reduceConstructorFact source.statement }
       else pure sources
-    let sources ← sources.mapM fun source => liftMetaM (foldDefinitionalGoal source)
+    let sources ← sources.mapM fun source => liftMetaM (foldDefinitionalFact source)
     let sources ← if focused then pure sources
       else sources.mapM fun source => liftMetaM (SubtypeProjection.encodeGoal source)
     pure sources
   -- The collected premises and hypotheses, before any generated law.
   let collected : Std.HashSet Name := sources.foldl (fun set source => set.insert source.name) {}
   let (sources, inhabitants) ← FailureReport.stage report? route .premiseNormalization do
-    let sources := sources ++ (← Structures.nonemptyLaws sources)
+    let sources := sources ++ (← Structures.nonemptyLaws sources) ++ (← Structures.relationIntros sources)
     -- Laws of the structures and sets the problem mentions (`IR/Structures`).
     -- The datatype laws, whose induction laws are instantiated at the goal's
     -- motives (generalizing the hypotheses that mention the induction
@@ -2054,14 +2065,30 @@ private def refuteMainGoal (request : Premise.Request) (definitions : Array Name
       vampire.irAlternativeAttempt.get options
     let racing := vampire.parallel.get options &&
       Export.Internal.Processors.budget options > 1
+    -- If the goal already uses set membership, keep its first-order predicate
+    -- in the monomorphic retry. For sets used indirectly, a sequential
+    -- fixed-premise retry can expose function application. Respect an
+    -- explicit choice of encoding. Collection normalizes sets, so do not
+    -- reuse the opaque collection or re-elaborate arbitrary tactic terms.
+    let predicateSets := alternativePath && !racing && alternativeMode == "monomorphize" &&
+      vampire.onlyFacts.get options && !options.contains `vampire.irSetsAsPredicates &&
+      (target.find? fun e => e.isAppOf ``Membership.mem &&
+        e.getAppArgs[1]?.any (·.isAppOf `Set)).isNone &&
+      request.terms.all (·.raw.isIdent) &&
+      (← lemmas.get).any (fun lemma => (lemma.type.find? (·.isConstOf `Set)).isSome)
     let alternativeAttempt : TacticM (Option (Array (Problem × Output))) := do
       let saved ← saveState
       try
         let alternativeVariants ← IO.mkRef #[]
+        let alternativeOptions := options.set `vampire.irInstanceMode alternativeMode
+        let alternativeOptions := if predicateSets then
+            alternativeOptions.setBool `vampire.irSetsAsPredicates true
+          else alternativeOptions
         let (alternative, rendering, _) ← exportStage s!"{alternativeMode} route" <|
-          withOptions (·.set `vampire.irInstanceMode alternativeMode) <|
+          withOptions (fun _ => alternativeOptions) <|
             exportGoal request h definitions (variantsOut? := some alternativeVariants)
-              (cache? := some cache) (report? := some report) (route := s!"{alternativeMode} route")
+              (cache? := if predicateSets then none else some cache)
+              (report? := some report) (route := s!"{alternativeMode} route")
         if rendering.text == output.text then return none
         -- Every rendering of the alternative export, as for the default one.
         return some (← renderingAttempts alternative.problem rendering (← alternativeVariants.get))
@@ -2139,6 +2166,59 @@ private def decompositionBranches? (goal : MVarId) (limit : Nat) : TacticM (Opti
   if let some branches ← GoalDecomposition.split? goal limit then return some branches
   GoalDecomposition.extensionality? goal limit (← Term.getDeclName?)
 
+/-- Only facts usable in the original goal's context. A field may need
+instances of the user's hints at its newly introduced variables. -/
+private def selectedDirectFacts (request : Premise.Request) (specialize := false) :
+    TacticM (Array Lemma) :=
+  withNegatedGoal fun target h => do
+    let opaqueSets := !vampire.irSetsAsPredicates.get (← getOptions)
+    let collection ← withOptions (·.setBool `vampire.opaqueSets opaqueSets)
+      (Premise.collect request h.fvarId!)
+    let specialized ← if specialize then
+        Export.BridgeLemmas.collect collection.premises target none false
+      else pure #[]
+    let base := baseFacts { collection with premises := specialized ++ collection.premises }
+    return base.lemmas.filter (!·.proof.containsFVar h.fvarId!)
+
+private def closeDirect (facts : Array Lemma) (goal : MVarId) : TacticM Bool := goal.withContext do
+  let target ← instantiateMVars (← goal.getType)
+  let some proof ← Export.Internal.proveWithoutTranslation? target facts | return false
+  if proof.hasMVar || proof.hasSorry || !(← isDefEq (← inferType proof) target) then return false
+  goal.assign proof
+  return true
+
+/-- On one core a whole-record search can consume the wall budget before
+its fields are ever considered. With a fixed set of premises, try the
+constructor's proof fields using the given facts and the binders introduced
+for each field. No ATP search or premise discovery happens here. -/
+private def trySelectedFields (request : Premise.Request) (limit : Nat) : TacticM Bool := do
+  let options ← getOptions
+  let allowance := vampire.directProofHeartbeats.get options
+  unless vampire.directProof.get options && allowance > 0 && request.terms.all (·.raw.isIdent) do
+    return false
+  let saved ← saveState
+  let tried ← observing <| exportCheckpoint allowance do
+    let remaining := (← getGoals).drop 1
+    let some branches ← GoalDecomposition.split? (← getMainGoal) limit | return false
+    let folded ← foldedHeads request
+    for branch in branches do
+      let (introduced, goal, _) ← GoalPreparation.introduceFirstOrderGoal branch folded
+      setGoals [goal]
+      let selected := { request with goalBinders := request.goalBinders ++ introduced }
+      let facts ← selectedDirectFacts selected (specialize := true)
+      unless ← closeDirect facts goal do
+        if (← GoalDecomposition.simplify goal facts).isSome then return false
+    setGoals remaining
+    return true
+  match tried with
+  | .ok (some true) =>
+    trace[vampire.routes] "selected facts closed all constructor fields"
+    return true
+  | .error error => if error.isInterrupt || error.isRuntime then throw error
+  | _ => pure ()
+  saved.restore
+  return false
+
 /-- Before a race or a wide-only search would initialize the imported rewrite
 index, try just the requested facts. One checkpoint bounds collection and all
 branches together. Leave arbitrary hint elaborators to the normal route so
@@ -2150,17 +2230,8 @@ private def tryDirectBeforeIndex (request : Premise.Request) (splitLimit : Nat) 
     return false
   let saved ← saveState
   let attempt ← observing <| exportCheckpoint allowance do
-    let facts ← withNegatedGoal fun _ h => do
-      let collection ← withOptions (·.setBool `vampire.opaqueSets (!vampire.irSetsAsPredicates.get options))
-        (Premise.collect request h.fvarId!)
-      -- These proofs will be used in the original goal's context.
-      return (baseFacts collection).lemmas.filter (!·.proof.containsFVar h.fvarId!)
-    let close (goal : MVarId) := goal.withContext do
-      let target ← instantiateMVars (← goal.getType)
-      let some proof ← Export.Internal.proveWithoutTranslation? target facts | return false
-      if proof.hasMVar || proof.hasSorry || !(← isDefEq (← inferType proof) target) then return false
-      goal.assign proof
-      return true
+    let facts ← selectedDirectFacts request
+    let close := closeDirect facts
     let goal ← getMainGoal
     unless ← close goal do
       if splitLimit == 0 then return false
@@ -2341,6 +2412,9 @@ private partial def proveMainGoal (request : Premise.Request) (inherited : Array
       else pure false
     let processors := Export.Internal.Processors.budget options
     let race := candidate && vampire.parallel.get options && processors > 1
+    -- Keep normal calls on the focused route before premise indexing.
+    if candidate && !race && vampire.onlyFacts.get options then
+      if ← trySelectedFields request limit then return
     let reserve ← if candidate then
       pure ((← clock.available).getD 0 * min 100 (vampire.decompositionReserve.get options) / 100)
     else pure 0

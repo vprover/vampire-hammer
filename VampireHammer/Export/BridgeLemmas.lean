@@ -39,11 +39,15 @@ private def hasInstanceBinder : Expr → Bool
   | .mdata _ body => hasInstanceBinder body
   | _ => false
 
-/-- Instantiate a selected premise at a known proposition. Its remaining
-parameters must be typeclass dictionaries; this does not search for proofs
-of an implication's hypotheses. -/
-private def instantiateInstancePremise? (hypothesis statement target : Expr) :
+/-- Specialize an existing proof at a known proposition. A pointwise
+hypothesis such as `h : f ≤ g` can supply `h i : f i ≤ g i` even when
+the pointwise order is hidden behind an instance. All data arguments
+must be determined by the required proposition. -/
+private def instantiateSelectedPremise? (hypothesis statement target : Expr) :
     MetaM (Option Expr) := do
+  let statement ← if hypothesis.isFVar && !statement.isForall then whnfD statement
+    else pure statement
+  unless statement.isForall do return none
   let (parameters, binders, conclusion) ← forallMetaTelescope statement
   unless parameters.size ≤ 16 && (← isDefEq conclusion target) do return none
   for (parameter, binder) in parameters.zip binders do
@@ -82,11 +86,13 @@ private partial def discharge (parameters : Array Expr) (index : Nat)
       if !type.hasMVar then
         for (hypothesis, statement) in hypotheses do
           if (← steps.get) == 0 then break
-          unless hasInstanceBinder statement do continue
+          unless hypothesis.isFVar || hasInstanceBinder statement ||
+              (statement.isForall && statement.getForallBody.getAppFn.constName? == type.getAppFn.constName?) do
+            continue
           steps.modify (· - 1)
           let saved ← saveState
           let budget ← SearchBudget.create 64
-          let specialized ← budget.run (instantiateInstancePremise? hypothesis statement type)
+          let specialized ← budget.run (instantiateSelectedPremise? hypothesis statement type)
           if let some (some specialized) := specialized then
             argument.mvarId!.assign specialized
             if let some result ← discharge parameters (index + 1) hypotheses proof
@@ -97,6 +103,25 @@ private partial def discharge (parameters : Array Expr) (index : Nat)
     -- lemmas can still be useful with some parameters left quantified.
     if requireHypothesis && (← isProp type) then return none
   discharge parameters (index + 1) hypotheses proof usedHypothesis requireHypothesis steps
+
+/-- Match `?outer ∘ ?inner` against the functions written in the goal
+`fun x => f (g x)`. Unrestricted unification can unfold `f` first and pick
+an internal operation instead, losing the connection to a premise about `f`.
+Check the complete conclusion and roll back an incompatible decomposition. -/
+private def matchConclusion (candidate pattern : Expr) : MetaM Bool := do
+  if candidate.getAppFn.constName? == pattern.getAppFn.constName? then
+    for (lhs, rhs) in candidate.getAppArgs.zip pattern.getAppArgs do
+      unless lhs.isAppOfArity ``Function.comp 5 && lhs.hasMVar do continue
+      let .lam _ _ body _ := rhs.consumeMData | continue
+      let .app outer arg := body.consumeMData | continue
+      let .app inner input := arg.consumeMData | continue
+      unless input.consumeMData == mkBVar 0 && !outer.hasLooseBVars && !inner.hasLooseBVars do
+        continue
+      let saved ← saveState
+      if (← isDefEq lhs.appArg! inner) && (← isDefEq lhs.appFn!.appArg! outer) &&
+          (← isDefEq candidate pattern) then return true
+      saved.restore
+  isDefEq candidate pattern
 
 private def specialize (proof : Expr) (patterns : Array Expr)
     (hypotheses : Array (Expr × Expr)) (requireHypothesis : Bool) : MetaM (Option Expr) := do
@@ -110,7 +135,7 @@ private def specialize (proof : Expr) (patterns : Array Expr)
         let attempt ← SearchBudget.create 160
         let result ← attempt.run <| withoutModifyingState do
           unless ← AttributeLemmas.matchingHead candidate pattern do return none
-          unless ← isDefEq candidate pattern do return none
+          unless ← matchConclusion candidate pattern do return none
           -- A partial match can pick an unrelated term of the right type.
           -- Require the selected hypotheses to support that instance.
           let requireHypothesis := requireHypothesis || candidate != body

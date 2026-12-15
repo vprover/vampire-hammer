@@ -27,6 +27,8 @@ REAL_PROVER_FILES = {
     "FoolConditionalTests.lean",
     "BoolBridgeTests.lean",
     "StructureLawTests.lean",
+    "RelationIntroTests.lean",
+    "AppliedDefinitionTests.lean",
     "HeterogeneousEqualityTests.lean",
     "DirectSubstitutionTests.lean",
     "ConstructorFactsTests.lean",

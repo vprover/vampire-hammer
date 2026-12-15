@@ -434,7 +434,7 @@ def runVampire (executable text : String) (timeLimitMs : Nat := 10000)
     (extraArgs : Array String := #["--proof", "off"]) (tag : String := "")
     (allowLostPortfolioOutput : Bool := false)
     (report? : Option FailureReport.Recorder := none) (route : String := "search")
-    (feedback : Bool := false) : CoreM String := do
+    (feedback : Bool := false) (feedbackKeys? : Option String := none) : CoreM String := do
   let base := vampire.outputPath.get (← getOptions)
   let path? : Option System.FilePath := if base.isEmpty then none
     else if tag.isEmpty then some base
@@ -444,10 +444,13 @@ def runVampire (executable text : String) (timeLimitMs : Nat := 10000)
   if let some path := path? then
     if let some dir := path.parent then IO.FS.createDirAll dir
     IO.FS.writeFile path (text ++ "\n")
+  let aware := feedback && vampire.terminationAwareFeedback.get (← getOptions)
+  let protocol := if aware then some "2" else if feedback then some "1" else none
   let start ← IO.monoMsNow
   let output ← FailureReport.stage report? route .process <| runProcess {
       cmd := executable
-      env := #[("VAMPIRE_HAMMER_FEEDBACK", if feedback then some "1" else none)]
+      env := #[("VAMPIRE_HAMMER_FEEDBACK", protocol),
+               ("VAMPIRE_HAMMER_FEEDBACK_SYMBOLS", if aware then feedbackKeys? else none)]
       args := #["--input_syntax", "tptp", "--time_limit",
         if timeLimitMs == 0 then "0" else s!"{SearchClock.proverDeciseconds timeLimitMs}d"] ++ extraArgs }
     (text ++ "\n") (proverDeadline timeLimitMs)
@@ -1395,6 +1398,21 @@ private structure ClauseProbe where
   cap : Nat
   state : IO.Ref ProbeState
 
+/-- Record the status immediately after the failed probe. A later direct
+proof can bypass retrieval and should still count in a paired comparison. -/
+private def recordFeedback (probe : ClauseProbe) (problem : Problem) (output : Output)
+    (status stdout : String) (aware : Bool) : MetaM Unit := do
+  let sample := ClauseFeedback.evidence problem output stdout aware (FailureReport.isModelVerdict status)
+  let evidence? := if sample.protocol == 0 then none else some (sample.clues, sample.weights)
+  probe.state.set (.failed status evidence?)
+  unless (← IO.getEnv "VAMPIRE_TIMING_LOG").isSome do return
+  let entry := Json.mkObj [
+    ("status", toJson status), ("strategy", toJson (if aware then "termination" else "current")),
+    ("protocol", toJson sample.protocol), ("clues", toJson sample.clues),
+    ("keys", toJson sample.weights.size), ("productive", toJson sample.productive),
+    ("unresolved", toJson sample.unresolved)]
+  VampireHammer.timingLog s!"FEEDBACK\t{entry.compress}"
+
 /-- Search, decode, validate and replay one rendering of the problem: a proof
 of `False`. Each search draws its time from `clock`. A higher-order search
 starts with the alternate strategy (extensionality by abstraction) if
@@ -1414,6 +1432,7 @@ private partial def refuteRendering (executable : String) (problem : Problem) (o
       probe.state.set .attempted
       return true
     let executable := (probe?.map (·.executable)).getD executable
+    let aware := probe?.isSome && vampire.terminationAwareFeedback.get options
     let arguments (output : Output) (abstraction : Bool) :=
       replayArguments options output.dialect abstraction (datatypes := !output.datatypes.isEmpty)
         (feedback := probe?.isSome)
@@ -1434,10 +1453,12 @@ private partial def refuteRendering (executable : String) (problem : Problem) (o
       let portfolio := (Array.range extraArgs.size).reverse.findSome? (fun i =>
         if extraArgs[i]! == "--mode" || extraArgs[i]! == "-m" then extraArgs[i + 1]? else none)
       let portfolio := portfolio == some "portfolio" || portfolio == some "casc"
+      let feedbackKeys? := if aware then ClauseFeedback.symbolFilter? problem output else none
       let run (limit? : Option Nat) (args : Array String) (tag : String) (portfolio : Bool) :=
         clock.timed <| runVampire executable output.text (limit?.getD 0)
           (extraArgs := args) (tag := tag) (allowLostPortfolioOutput := portfolio)
           (report? := some report) (route := route) (feedback := probe?.isSome)
+          (feedbackKeys? := feedbackKeys?)
       let mut stdout ← run limit? extraArgs tag portfolio
       let mut allowance := limit?
       if portfolio && lostPortfolioOutput stdout then
@@ -1473,9 +1494,7 @@ private partial def refuteRendering (executable : String) (problem : Problem) (o
         status := searchStatus stdout
       unless refutationStatuses.contains status do
         if let some probe := probe? then
-          let evidence? := (ClauseFeedback.parse? stdout).map fun clues =>
-            (clues.size, ClauseFeedback.symbols problem output clues)
-          probe.state.set (.failed status evidence?)
+          recordFeedback probe problem output status stdout aware
         throwError (noProofMessage output.dialect status)
       return stdout
     let retry? ← if ← clock.canSearch then pure (some (fun output => search output false (recordTimeout := false))) else pure none

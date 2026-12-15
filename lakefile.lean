@@ -157,11 +157,14 @@ target vampireFeedback pkg : FilePath := do
     localCheckout stock source vampireRevision
     for sub in #["cadical", "viras"] do
       localCheckout (stock / sub) (source / sub) (← gitOutput stock #["rev-parse", s!"HEAD:{sub}"])
-    let patch := (files / "hooks.patch").toString
     let args := #["-C", source.toString, "apply"]
-    let applied ← IO.Process.output { cmd := "git", args := args ++ #["--check", "--reverse", patch] }
-    if applied.exitCode != 0 then
-      proc { cmd := "git", args := args.push patch }
+    -- Apply the frontier callbacks separately so existing instrumented
+    -- checkouts can upgrade without resetting any local work.
+    for file in #["hooks.patch", "frontier.patch"] do
+      let patch := (files / file).toString
+      let applied ← IO.Process.output { cmd := "git", args := args ++ #["--check", "--reverse", patch] }
+      if applied.exitCode != 0 then
+        proc { cmd := "git", args := args.push patch }
     for file in #["ClauseFeedback.cpp", "ClauseFeedback.hpp"] do
       proc { cmd := "cmake", args := #["-E", "copy_if_different", (files / file).toString,
         (source / "Saturation" / file).toString] }

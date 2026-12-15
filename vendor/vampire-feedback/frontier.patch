@@ -1,0 +1,31 @@
+diff --git a/CASC/PortfolioMode.cpp b/CASC/PortfolioMode.cpp
+--- a/CASC/PortfolioMode.cpp
++++ b/CASC/PortfolioMode.cpp
+@@ -418,3 +418,4 @@
+       {
+         TIME_TRACE_NEW_ROOT("child process")
++        ClauseFeedback::beginWorker();
+         runSlice(code, remainingTime, scheduleRepeat);
+diff --git a/Saturation/SaturationAlgorithm.cpp b/Saturation/SaturationAlgorithm.cpp
+--- a/Saturation/SaturationAlgorithm.cpp
++++ b/Saturation/SaturationAlgorithm.cpp
+@@ -384,3 +384,4 @@
+ void SaturationAlgorithm::onActiveRemoved(Clause* c)
+ {
++  ClauseFeedback::forget(c);
+   ASS(c->store()==Clause::ACTIVE);
+@@ -411,3 +412,4 @@
+ void SaturationAlgorithm::onPassiveAdded(Clause* c)
+ {
++  ClauseFeedback::waiting(c);
+   if (env.options->showPassive()) {
+@@ -427,3 +429,4 @@
+ void SaturationAlgorithm::onPassiveRemoved(Clause* c)
+ {
++  ClauseFeedback::forget(c);
+   ASS(c->store()==Clause::PASSIVE);
+@@ -441,3 +444,4 @@
+ void SaturationAlgorithm::onPassiveSelected(Clause* c)
+ {
++  ClauseFeedback::forget(c);
+ }

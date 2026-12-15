@@ -17,8 +17,18 @@ structure Clue where
   text : String
   deriving BEq, Repr, Inhabited
 
-/-- The versioned, bounded comment block from the instrumented prover.
-`none` distinguishes a missing protocol from an empty sample. -/
+private def appendClue (clues : Array Clue) (record : String.Slice) : Array Clue := Id.run do
+  if clues.size == 8 then return clues
+  let digits := (record.takeWhile Char.isDigit).toString
+  unless digits.length ≤ 3 && (record.drop digits.length).startsWith " " do return clues
+  let some score := digits.toNat? | return clues
+  let text := (record.drop (digits.length + 1)).toString
+  if score == 0 || score > 300 || text.isEmpty || text.utf8ByteSize ≥ 384 then return clues
+  if clues.any (·.text == text) then return clues
+  return clues.push { score, text }
+
+/-- The original bounded comment block. A missing header and an empty sample
+are distinct, so a custom binary without the hooks can be diagnosed. -/
 def parse? (stdout : String) : Option (Array Clue) := do
   let mut started := false
   let mut result := #[]
@@ -27,28 +37,57 @@ def parse? (stdout : String) : Option (Array Clue) := do
       started := line == "% VH_FEEDBACK 1"
       continue
     unless line.startsWith "% VH_CLAUSE " do break
-    let record := line.drop "% VH_CLAUSE ".length
-    let digits := (record.takeWhile Char.isDigit).toString
-    unless digits.length ≤ 3 && (record.drop digits.length).startsWith " " do continue
-    let some score := digits.toNat? | continue
-    let text := (record.drop (digits.length + 1)).toString
-    if score == 0 || score > 300 || text.isEmpty || text.utf8ByteSize ≥ 384 then continue
-    if result.any (fun clue : Clue => clue.text == text) then continue
-    result := result.push { score, text }
+    result := appendClue result (line.drop "% VH_CLAUSE ".length)
     if result.size == 8 then break
+  guard started
+  return result
+
+structure RankedClues where
+  productive : Array Clue := #[]
+  unresolved : Array Clue := #[]
+  deriving BEq, Repr, Inhabited
+
+/-- Version two keeps the two samples separate until we know the verdict
+for the whole probe, which may have run multiple portfolio workers. -/
+def parseRanked? (stdout : String) : Option RankedClues := do
+  let mut started := false
+  let mut result : RankedClues := {}
+  for line in stdout.splitOn "\n" do
+    if !started then
+      started := line == "% VH_FEEDBACK 2"
+      continue
+    if line.startsWith "% VH_PRODUCTIVE " then
+      let productive := appendClue result.productive (line.drop "% VH_PRODUCTIVE ".length)
+      result := { result with productive }
+    else if line.startsWith "% VH_UNRESOLVED " then
+      let unresolved := appendClue result.unresolved (line.drop "% VH_UNRESOLVED ".length)
+      result := { result with unresolved }
+    else break
+    if result.productive.size == 8 && result.unresolved.size == 8 then break
   guard started
   return result
 
 /-- Follow the exact symbol mapping for this rendering. Generated skolems,
 sort names, local variables and unknown tokens have no theorem index. -/
-def symbols (problem : Problem) (output : Output) (clues : Array Clue) :
-    Std.HashMap Name Nat := Id.run do
+private def indexedSymbols (problem : Problem) (output : Output) :
+    Std.HashMap String Name := Id.run do
   let mut names : Std.HashMap String Name := {}
   for (token, id, _) in output.symbols do
     let some decl := problem.sig.consts[id]? | continue
     let some interp := decl.interp | continue
     let some head := interp.value.consumeMData.getAppFn.constName? | continue
     names := names.insert token head
+  return names
+
+/-- Permit the native sampler to discard clauses without any searchable
+constant. For very large exports fall back to filtering on the Lean side. -/
+def symbolFilter? (problem : Problem) (output : Output) : Option String := do
+  let keys := String.intercalate " " (indexedSymbols problem output).keys
+  guard (!keys.isEmpty && keys.utf8ByteSize ≤ 32768)
+  return keys
+
+private def collectSymbols (names : Std.HashMap String Name) (clues : Array Clue) :
+    Std.HashMap Name Nat := Id.run do
   let mut weights : Std.HashMap Name Nat := {}
   for clue in clues do
     let words := clue.text.map fun c =>
@@ -57,6 +96,45 @@ def symbols (problem : Problem) (output : Output) (clues : Array Clue) :
       let some name := names[word]? | continue
       weights := weights.insert name (max clue.score (weights.getD name 0))
   return weights
+
+def symbols (problem : Problem) (output : Output) (clues : Array Clue) : Std.HashMap Name Nat :=
+  collectSymbols (indexedSymbols problem output) clues
+
+/-- Normalize each ranking independently. A model signals missing premises,
+so give the unresolved frontier three times the influence of productive
+clauses. On timeout or give-up, give both rankings equal influence. -/
+def blend (model : Bool) (productive unresolved : Std.HashMap Name Nat) :
+    Std.HashMap Name Nat := Id.run do
+  let mut weights : Std.HashMap Name Nat := {}
+  for (ranking, share) in #[(productive, 1), (unresolved, if model then 3 else 1)] do
+    let peak := ranking.fold (fun best _ score => max best score) 1
+    for (name, score) in ranking do
+      weights := weights.insert name (weights.getD name 0 + share * 300 * score / peak)
+  return weights
+
+structure Evidence where
+  protocol : Nat := 0
+  clues : Nat := 0
+  productive : Nat := 0
+  unresolved : Nat := 0
+  weights : Std.HashMap Name Nat := {}
+  deriving Inhabited
+
+def evidence (problem : Problem) (output : Output) (stdout : String)
+    (terminationAware model : Bool) : Evidence := Id.run do
+  if terminationAware then
+    let some clues := parseRanked? stdout | return {}
+    let names := indexedSymbols problem output
+    let weights := blend model (collectSymbols names clues.productive)
+      (collectSymbols names clues.unresolved)
+    return {
+      protocol := 2
+      clues := clues.productive.size + clues.unresolved.size
+      productive := clues.productive.size
+      unresolved := clues.unresolved.size
+      weights }
+  let some clues := parse? stdout | return {}
+  return { protocol := 1, clues := clues.size, weights := symbols problem output clues }
 
 private def higher (x y : Name × Nat) : Bool :=
   x.2 > y.2 || (x.2 == y.2 && Name.lt x.1 y.1)

@@ -214,6 +214,11 @@ register_option vampire.clauseFeedback : Bool := {
   descr := "Probe Vampire for goal-derived clauses and use their symbols to select additional theorems (disabled by only)"
 }
 
+register_option vampire.terminationAwareFeedback : Bool := {
+  defValue := false
+  descr := "With clauseFeedback, rank productive and unresolved clauses separately and blend them by probe status"
+}
+
 register_option vampire.feedbackSeconds : Nat := {
   defValue := 2
   descr := "Seconds for the clause feedback probe, capped at half the remaining search budget (0 disables)"

@@ -129,6 +129,7 @@ Set `vampire.outputPath` to keep the TPTP input and Vampire's output.
 | `vampire.tacticOracleHeartbeats` | `20000` | Heartbeats (as for maxHeartbeats) for one tactic oracle attempt |
 | `vampire.tacticOracleLimit` | `12` | Maximum facts added by tactic oracles |
 | `vampire.tacticOracles` | `true` | Add facts proved by `positivity` (`0 < t`, `0 ≤ t`, `t ≠ 0`) and `norm_num` (closed numeral propositions) about the problem's terms, when those tactics exist |
+| `vampire.terminationAwareFeedback` | `false` | With `clauseFeedback`, favor unresolved clauses after a model and combine productive and unresolved rankings after a timeout or give-up. See [the feedback protocol](CLAUSE_FEEDBACK.md). |
 | `vampire.timeLimit` | `10` | External proof-search allowance in seconds, per attempt in parallel mode and shared by all searches of a call in sequential mode, measured as Vampire run time (0 means unlimited; `routedSlices` and `decompositionReserve` require a positive budget) |
 | `vampire.focusedSearch` | `true` | When more than one second remains, spend up to one second trying local and specialized premises first. If a mixed-universe refutation leads to a timeout on its full grounded query, the tactic can retry that query once before wide search, using the smaller of 500 ms and one quarter of the remaining budget. |
 | `vampire.irStagedExport` | `true` | Try a smaller checked problem when focused preprocessing reaches its heartbeat allowance. A model can trigger an additional search with checked facts derived from unresolved selected premises. |

@@ -75,8 +75,8 @@ Set `vampire.outputPath` to keep the TPTP input and Vampire's output.
 | `vampire.definitionLemmas` | `false` | Include compiler-generated defining equations in bounded premise discovery |
 | `vampire.definitionalInverses` | `true` | Within wide definition alignment, export Lean-checked inverse equations for observed unary functions and injectivity facts for eligible constructor projections |
 | `vampire.diagnosticCase` | `""` | Case identity attached to durable diagnostic events in batched benchmarks |
-| `vampire.directProof` | `true` | Try to close the goal from the selected facts before calling Vampire. In `only` mode this includes [a second application and selected rewrites](EXPORT.md#using-the-supplied-premises-directly). |
-| `vampire.directProofHeartbeats` | `2000` | Shared heartbeat allowance for optional direct proof attempts (0 disables them) |
+| `vampire.directProof` | `true` | Try to close the goal from the selected facts before calling Vampire. In `only` mode this includes [chained applications, selected rewrites and a shared unfolding plan](EXPORT.md#using-the-supplied-premises-directly). |
+| `vampire.directProofHeartbeats` | `2000` | Heartbeat allowance shared by the attempts within each optional direct proof pass (0 disables them) |
 | `vampire.diskCache` | `true` | Reuse cached Lean proofs across processes and builds |
 | `vampire.executable` | `""` | Path to the Vampire executable (empty: the package-built Vampire, else `vampire` on PATH) |
 | `vampire.exposeGoalBinders` | `true` | Expose definitionally hidden universal binders before negating the goal. For a quantified property of a composite map, expose the selected evidence for each stage when available |

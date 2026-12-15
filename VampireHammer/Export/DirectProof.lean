@@ -148,6 +148,38 @@ private def dischargeSelectedPremises (goals : List MVarId) (facts : Array Lemma
     unless closed do return false
   return true
 
+private def selectedRules? (facts : Array Lemma) (limit : Nat) (planned : Array Name := #[]) :
+    MetaM (Option SimpTheorems) := do
+  let mut rules : SimpTheorems := {}
+  let mut count := 0
+  for fact in facts[:min facts.size limit] do
+    let body := fact.type.getForallBody
+    if planned.isEmpty && !body.isAppOfArity ``Eq 3 && !body.isAppOfArity ``Iff 2 then continue
+    let saved ← saveState
+    try
+      let proof ← if planned.isEmpty then pure fact.proof else do
+        let statement ← UnfoldingPlan.apply planned fact.type
+        unless ← isDefEq statement fact.type do continue
+        mkExpectedTypeHint fact.proof statement
+      rules ← rules.add (.other (← mkFreshId)) fact.params proof
+      count := count + 1
+    catch _ => saved.restore
+  if count == 0 then return none
+  return some rules
+
+/-- Lean's default discharger can consult the entire local context for
+equation compiler hypotheses. In `only` mode, leave those premises open. -/
+private def dischargeSelected : Simp.Discharge := fun type => do
+  if Simp.isEqnThmHypothesis type.cleanupAnnotations then return none
+  Simp.dischargeDefault? type
+
+private def simplifySelectedBranch (goal : MVarId) (facts : Array Lemma) : MetaM Bool :=
+    goal.withContext do
+  let some rules ← selectedRules? facts 16 | return false
+  let ctx ← Simp.mkContext { maxSteps := 128, zetaDelta := false } #[rules]
+  let some g := (← simpTarget goal ctx (discharge? := some dischargeSelected)).1 | return true
+  dischargeSelectedPremises [g] facts
+
 /-- One further application can close a quantified premise of a selected
 lemma. For instance, proving monotonicity of an infimum reduces to showing a
 subset relation. Introduce the element and membership proof locally before
@@ -159,6 +191,13 @@ private def dischargeSelectedBranches (goals : List MVarId) (facts : Array Lemma
     if ← goal.isAssigned then continue
     let type ← instantiateMVars (← goal.getType)
     if type.hasMVar || !(← isProp type) then return false
+    if type.isAppOf ``Eq || type.isAppOf ``Iff || type.isAppOf ``HEq then
+      let saved ← saveState
+      try
+        goal.refl
+        continue
+      catch _ => saved.restore
+    let beforeIntro ← saveState
     let (xs, subgoal, _) ← GoalPreparation.introduceFirstOrderGoal goal
     let closed ← subgoal.withContext do
       let extra ← xs.filterMapM fun x => do
@@ -178,7 +217,9 @@ private def dischargeSelectedBranches (goals : List MVarId) (facts : Array Lemma
         catch _ => pure ()
         saved.restore
       return false
-    unless closed do return false
+    unless closed do
+      beforeIntro.restore
+      unless type.isForall && (← simplifySelectedBranch goal facts) do return false
   return true
 
 /-- Different constructors of one inductive cannot be equal. Use only a
@@ -229,21 +270,11 @@ private def proveSelectedRewriting? (target : Expr) (facts : Array Lemma) :
     MetaM (Option Expr) := do
   let sides? := target.eq?.map (fun (_, a, b) => (a, b)) <|> target.iff?
   let some (lhs, rhs) := sides? | return none
-  let mut rules : SimpTheorems := {}
-  let mut count := 0
-  for fact in facts[:min facts.size 32] do
-    let body := fact.type.getForallBody
-    unless body.isAppOfArity ``Eq 3 || body.isAppOfArity ``Iff 2 do continue
-    let saved ← saveState
-    try
-      rules ← rules.add (.other (← mkFreshId)) fact.params fact.proof
-      count := count + 1
-    catch _ => saved.restore
-  if count == 0 then return none
+  let some rules ← selectedRules? facts 32 | return none
   let ctx ← Simp.mkContext { maxSteps := 512, zetaDelta := false } #[rules]
   let solve (type : Expr) : MetaM (Option Expr) := do
     let candidate ← mkFreshExprMVar type .syntheticOpaque
-    if let some g := (← simpTarget candidate.mvarId! ctx).1 then
+    if let some g := (← simpTarget candidate.mvarId! ctx (discharge? := some dischargeSelected)).1 then
       try g.refl
       catch _ => return none
     let proof ← instantiateMVars candidate
@@ -260,7 +291,7 @@ private def proveSelectedRewriting? (target : Expr) (facts : Array Lemma) :
   if unfolded == target then return none
   solve unfolded
 
-private def proveWithoutTranslationCore (target : Expr) (facts : Array Lemma) :
+private def applySelected? (target : Expr) (facts : Array Lemma) :
     MetaM (Option Expr) := do
   let saved ← saveState
   try
@@ -295,18 +326,101 @@ private def proveWithoutTranslationCore (target : Expr) (facts : Array Lemma) :
           return some proof
     catch _ => pure ()
     saved.restore
+  return none
+
+/-- A selected representation equation `f x = c` can expose another
+selected rule about `f`. Rewrite `c` back once, only when this introduces
+a missing head. Omit the equation afterwards so it cannot undo the step. -/
+private def reverseSelected? (target : Expr) (facts : Array Lemma) :
+    MetaM (Option Expr) := do
+  let occurs (t : Expr) (n : Name) := (t.find? (·.isConstOf n)).isSome
+  let mut attempts := 0
+  for fact in facts[:min facts.size 24] do
+    let body := fact.type.getForallBody
+    let some (l, r) := (body.eq?.map (fun (_, a, b) => (a, b))) <|> body.iff? | continue
+    let some lhs := l.getAppFn.constName? | continue
+    let some rhs := r.getAppFn.constName? | continue
+    if lhs == rhs || !occurs target rhs || occurs target lhs then continue
+    unless facts.any fun f => f.proof != fact.proof && occurs f.type lhs do continue
+    if attempts >= 2 then break
+    attempts := attempts + 1
+    let candidate ← withoutModifyingState do
+      try
+        let fresh ← mkFreshExprMVar target .syntheticOpaque
+        let levels ← fact.params.mapM fun _ => mkFreshLevelMVar
+        let premise := (fact.instantiateLevelParamsArray levels).proof
+        let step ← fresh.mvarId!.rewrite target premise (symm := true)
+        unless step.mvarIds.isEmpty do return none
+        let changed ← instantiateMVars step.eNew
+        let rest := facts.filter (·.proof != fact.proof)
+        let proof? ← match ← applySelected? changed rest with
+          | some pf => pure (some pf)
+          | none => proveSelectedRewriting? changed rest
+        let some pf := proof? | return none
+        let pf ← instantiateMVars (← mkEqMPR step.eqProof pf)
+        if pf.hasMVar || pf.hasSorry then return none
+        unless ← isDefEq (← inferType pf) target do return none
+        Meta.check pf
+        return some pf
+      catch _ => return none
+    if let some proof := candidate then return some proof
+  return none
+
+private def proveWithoutTranslationCore (target : Expr) (facts : Array Lemma) :
+    MetaM (Option Expr) := do
+  if let some proof ← applySelected? target facts then return some proof
+  let fixed := vampire.onlyFacts.get (← getOptions)
   if !fixed then
     if let some proof ← proveSelectedConstructorClash? target facts then return some proof
   if let some proof ← proveBySelectedSubstitution? target facts then return some proof
   if fixed then
-    return ← withoutModifyingState <| proveSelectedRewriting? target facts
+    if let some pf ← withoutModifyingState (proveSelectedRewriting? target facts) then return some pf
+    return ← reverseSelected? target facts
   proveConstructorEquivalence? target
+
+private def withDirectBudget (action : MetaM (Option Expr)) : MetaM (Option Expr) := do
+  let budget ← SearchBudget.create (vampire.directProofHeartbeats.get (← getOptions))
+  tryCatchRuntimeEx
+    (do return (← budget.run action).getD none)
+    fun error => do
+      -- A selected equation can expand its own left side. Simp tags
+      -- recursion failures wrapped in a nested error. The optional pass
+      -- has already restored its state, so the ATP can use the original
+      -- premises. Keep cancellation and other runtime errors intact.
+      if error.isInterrupt || !(error.isMaxRecDepth ||
+          error.toMessageData.hasTag (· == `nested.runtime.maxRecDepth)) then
+        throw error
+      trace[vampire] "Direct proof reached the recursion limit, continuing with export"
+      return none
 
 /-- Optional direct closure shares one budget across reflexivity, applications,
 premise discharge and structural handlers. Exhaustion leaves the main route
 the original goal and facts, with no speculative assignments. -/
-def proveWithoutTranslation? (target : Expr) (facts : Array Lemma) : MetaM (Option Expr) := do
-  let budget ← SearchBudget.create (vampire.directProofHeartbeats.get (← getOptions))
-  return (← budget.run (proveWithoutTranslationCore target facts)).getD none
+def proveWithoutTranslation? (target : Expr) (facts : Array Lemma) : MetaM (Option Expr) :=
+  withDirectBudget (proveWithoutTranslationCore target facts)
+
+/-- Use the same definition bodies on both sides before simplifying with the
+selected propositions. In particular a composition law can match the goal
+once its pointwise definition has been exposed. No global simp set or
+unselected equation hypotheses are available to the discharger. -/
+def proveBySelectedPlan? (target : Expr) (facts : Array Lemma) : MetaM (Option Expr) :=
+    withDirectBudget <| withoutModifyingState <| withNewMCtxDepth do
+  if facts.isEmpty || facts.size > 16 then return none
+  let planned ← UnfoldingPlan.plan (#[(target, .local)] ++ facts.map fun l => (l.type, .premise))
+  if planned.isEmpty then return none
+  let unfolded ← UnfoldingPlan.apply planned target
+  let some rules ← selectedRules? facts 16 planned | return none
+  let ctx ← Simp.mkContext { maxSteps := 512, zetaDelta := false } #[rules]
+  let candidate ← mkFreshExprMVar unfolded .syntheticOpaque
+  if let some g := (← simpTarget candidate.mvarId! ctx (discharge? := some dischargeSelected)).1 then
+    try g.refl
+    catch _ => return none
+  let proof ← instantiateMVars candidate
+  if proof.hasMVar || proof.hasSorry then return none
+  let env ← getEnv
+  let lctx ← getLCtx
+  let .ok actual := Kernel.check env lctx proof | return none
+  unless Kernel.isDefEqGuarded env lctx actual target do return none
+  return some proof
 
 end VampireHammer.Export.Internal

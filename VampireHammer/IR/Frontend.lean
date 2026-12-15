@@ -2192,6 +2192,33 @@ private def closeDirect (facts : Array Lemma) (goal : MVarId) : TacticM Bool := 
   goal.assign proof
   return true
 
+/-- Make the definition plan once, before the prover adds generated facts.
+Only selected identifiers and the goal's own hypotheses enter this pass. -/
+private def trySelectedPlan (request : Premise.Request) : TacticM Bool := do
+  let options ← getOptions
+  let allowance := vampire.directProofHeartbeats.get options
+  unless vampire.onlyFacts.get options && vampire.directProof.get options && allowance > 0 &&
+      vampire.unfoldingPlan.get options && !request.terms.isEmpty && request.terms.size ≤ 12 &&
+      request.terms.all (·.raw.isIdent) do return false
+  let saved ← saveState
+  let tried ← observing <| exportCheckpoint allowance do
+    let facts ← selectedDirectFacts request
+    let goal ← getMainGoal
+    goal.withContext do
+      let target ← instantiateMVars (← goal.getType)
+      let some proof ← Export.Internal.proveBySelectedPlan? target facts | return false
+      goal.assign proof
+      return true
+  match tried with
+  | .ok (some true) =>
+    trace[vampire.routes] "closed the goal with a shared unfolding plan for the selected facts"
+    replaceMainGoal []
+    return true
+  | .error error => if error.isInterrupt || error.isRuntime then throw error
+  | _ => pure ()
+  saved.restore (restoreInfo := false)
+  return false
+
 /-- On one core a whole-record search can consume the wall budget before
 its fields are ever considered. With the supplied premises, try the
 constructor's proof fields using the given facts and the binders introduced
@@ -2387,6 +2414,7 @@ private partial def proveMainGoal (request : Premise.Request) (inherited : Array
     let (opened, request) ← prepareMainGoal request (report? := some report)
     let definitions := opened.foldl (fun names n => if names.contains n then names else names.push n) inherited
     let options ← getOptions
+    if depth == 0 && (← trySelectedPlan request) then return
     if vampire.irConstructorWitness.get options && (← clock.available).all (· >= 1200) then
       let saved ← saveState
       let rewritten? ← exportCheckpoint 1200 do

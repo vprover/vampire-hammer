@@ -644,7 +644,8 @@ selected rule to discharge each of up to four premises left by a direct
 application. For example, `sInf_le_sInf` requires a subset proof. After
 introducing an element and its membership proof, the tactic can apply a
 supplied monotonicity lemma to finish the branch. These local binders are
-available only within that branch.
+available only within that branch. It can also discharge a reflexive
+equality or simplify a quantified premise with the selected equations.
 
 For equality and equivalence goals, direct proof can also rewrite with
 selected equations and equivalences, including polymorphic ones. It starts
@@ -652,6 +653,20 @@ with an empty simp set. If one side's head occurs on the other side, as in
 `op (map f x) = f (op x)`, it can also try the planned unfolding of the
 goal. Both steps share the existing `vampire.directProofHeartbeats` budget.
 [Tests](../Tests/Frontend/SelectedApplicationTests.lean)
+
+For example, given `f 0 = c` and a map law about `f`, a goal mentioning
+`c` might need the equation in reverse. The tactic tries this direction
+once per candidate, for at most two equations whose left head is missing
+from the goal and present in another selected fact.
+
+With one to twelve named hints and `vampire.unfoldingPlan` enabled,
+`vampire only` can also try a shared unfolding plan before export. This
+pass considers at most sixteen premises including local hypotheses.
+It simplifies the goal with the supplied propositions after exposing the
+same definitions in those propositions. Lean checks the resulting proof
+in the original context. If a rewrite reaches the recursion limit, the
+tactic discards that attempt and continues with the original goal.
+[Tests](../Tests/Frontend/SelectedRewriteTests.lean)
 
 Sequential `vampire only` calls with identifier hints can try a direct proof
 of each field before the first full search. The same step is available for

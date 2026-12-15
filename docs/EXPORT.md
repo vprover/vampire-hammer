@@ -198,6 +198,10 @@ never applies. Before translation:
   remaining proof obligations become antecedents. For example, the left
   constructor of `Prod.Lex r s x x` gives
   `r x.1 x.1 → Prod.Lex r s x x`. Lean checks the constructor application.
+  When a class projection reduces to an indexed predicate, the exporter
+  keeps the projection in the conclusion. For example, on a sum with
+  componentwise order, `Sum.LiftRel.inr` supplies the implication
+  `x ≤ y → Sum.inr x ≤ Sum.inr y`, using the same `≤` symbols as the goal.
   The exporter adds at most eight such rules and needs no library theorem
   characterizing the relation. [Tests](../Tests/IR/RelationIntroTests.lean)
 * **Indexed constructor inversion** (`vampire.irIndexedInversion`): at an

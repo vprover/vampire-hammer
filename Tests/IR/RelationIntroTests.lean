@@ -47,4 +47,32 @@ example {α β : Type} (r : α → α → Prop) (s : β → β → Prop) (x : α
     (hs : ∀ b, s b b) : Prod.Lex r s x x := by
   vampire only [*]
 
+section
+set_option vampire.onlyFacts true
+local instance {α β : Type} [LE α] [LE β] : LE (α ⊕ β) :=
+  ⟨Sum.LiftRel (· ≤ ·) (· ≤ ·)⟩
+
+-- The solver sees LE.le in the conjecture. The constructor proof uses
+-- Sum.LiftRel, and its premise must still require the base comparison.
+example {α β : Type} [LE α] [LE β] {x y : α} (h : x ≤ y) :
+    (Sum.inl x : α ⊕ β) ≤ Sum.inl y := by
+  run_tac
+    let target ← Elab.Tactic.getMainTarget
+    let entries ← laws target
+    unless entries.size == 1 do throwError "expected one constructor for {target}"
+    let source := entries[0]!
+    let some proof := source.proof? | throwError "missing constructor proof"
+    check proof
+    unless ← isDefEq (← inferType proof) source.statement do throwError "bad projected proof"
+    unless source.statement.getForallBody == target do throwError "lost the surface relation"
+    let expected ← Elab.Tactic.getFVarId (mkIdent `h)
+    unless ← isDefEq source.statement (← mkArrow (← expected.getType) target) do
+      throwError "expected the base comparison as the only premise"
+  vampire only [h]
+
+example {α β : Type} [LE α] [LE β] {x y : β} (h : x ≤ y) :
+    (Sum.inr x : α ⊕ β) ≤ Sum.inr y := by
+  vampire only [h]
+end
+
 end RelationIntroTests

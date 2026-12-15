@@ -192,6 +192,22 @@ private def relationIntro? (ctor target : Expr) : MetaM (Option Expr) :=
         return some (← mkLambdaFVars #[h] body)
   finish fields.toList ctor
 
+/-- A class projection such as `LE.le` can reduce to an indexed predicate.
+Match its constructors on the reduced type, but state their conclusion with
+the original projection so it also matches the first-order conjecture. -/
+private def relationView (e : Expr) (budget : Export.SearchBudget) : MetaM Expr := do
+  let .const name _ := e.getAppFn | return e
+  let env ← getEnv
+  unless env.isProjectionFn name do return e
+  let some decl := env.find? name | return e
+  unless decl.type.getForallBody.isProp && decl.type.getNumHeadForalls == e.getAppNumArgs do return e
+  return (← budget.run (whnf e)).getD e
+
+private def withConclusion (statement target : Expr) : Expr :=
+  match statement with
+  | .forallE n type body bi => .forallE n type (withConclusion body target) bi
+  | _ => target
+
 /-- An indexed predicate can have several constructors and no defining
 equation. For example, at `Prod.Lex r s x x` the left constructor gives
 `r x.1 x.1 → Prod.Lex r s x x`. Use the constructor itself as the proof,
@@ -204,19 +220,23 @@ def relationIntros (sources : Array Source) (limit : Nat := 8) : MetaM (Array So
     unless source.role == .negatedConjecture do continue
     source.statement.forEach fun e => do
       unless e.isApp && !e.hasLooseBVars && !e.hasMVar do return
-      let .const name levels := e.getAppFn | return
+      let view ← relationView e budget
+      let .const name levels := view.getAppFn | return
       let some (.inductInfo info) := env.find? name | return
       unless info.numIndices > 0 && !info.isRec && info.ctors.length ≤ 4 &&
-          info.type.getForallBody.isProp && e.getAppNumArgs == info.numParams + info.numIndices do return
+          info.type.getForallBody.isProp && view.getAppNumArgs == info.numParams + info.numIndices do return
       if name == ``Eq || name == ``HEq then return
-      let params := e.getAppArgs.extract 0 info.numParams
+      let params := view.getAppArgs.extract 0 info.numParams
       for ctor in info.ctors do
         if (← facts.get).size >= limit || (← budget.exhausted) then return
         let constructor := mkAppN (mkConst ctor levels) params
         let some (some (statement, proof)) ← budget.run (do
-            let some proof ← relationIntro? constructor e | return none
+            let some proof ← relationIntro? constructor view | return none
             check proof
-            return some (← inferType proof, proof)) | continue
+            let type ← inferType proof
+            let statement := if view == e then type else withConclusion type e
+            unless ← isDefEq type statement do return none
+            return some (statement, proof)) | continue
         let i := (← facts.get).size
         facts.modify (·.push { name := .str ctor s!"intro_{i}", statement, proof? := some proof })
   facts.get

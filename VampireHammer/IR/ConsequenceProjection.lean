@@ -66,4 +66,45 @@ def derive (source : Source) : MetaM (Array Source) := do
             statement := statement
             proof? := some proof }
 
+/-- Expose a selected existential hypothesis, including ones hidden in
+definitions such as membership in an image. Keep the original assertion.
+Only a proof already in scope supplies a witness. In particular there is
+no assumption that the quantified sort is inhabited. -/
+def witnesses (selected : Array Source) : MetaM (Array Source × Array Expr) :=
+    withoutModifyingState <| withNewMCtxDepth do
+  let mut witnesses := #[]
+  let mut facts := #[]
+  for source in selected[:min selected.size 16] do
+    let some proof := source.proof? | continue
+    if source.role != .axiom || !proof.isFVar || source.statement.isForall then continue
+    if witnesses.size >= 4 || facts.size >= 8 then break
+    let mut stack := #[(proof, false)]
+    for _ in [:10] do
+      let some (evidence, opened) := stack.back? | break
+      stack := stack.pop
+      if facts.size >= 8 then break
+      let type ← inferType evidence
+      let body ← whnf type
+      if body.isAppOfArity ``Exists 2 && witnesses.size < 4 then
+        let evidence ← mkExpectedTypeHint evidence body
+        let witness ← mkAppM ``Classical.choose #[evidence]
+        let specification ← mkAppM ``Classical.choose_spec #[evidence]
+        if witness.hasMVar || specification.hasMVar then continue
+        Meta.check witness
+        Meta.check specification
+        if !(← isProof witness) then witnesses := witnesses.push witness
+        stack := stack.push (specification, true)
+      else if opened && type.headBeta.isAppOfArity ``And 2 then
+        let left ← mkAppM ``And.left #[evidence]
+        let right ← mkAppM ``And.right #[evidence]
+        stack := (stack.push (right, true)).push (left, true)
+      else if opened && !type.hasMVar then
+        Meta.check evidence
+        facts := facts.push ({ name := source.name.appendAfter s!"_witness_{facts.size}"
+                               statement := type.headBeta, proof? := some evidence } : Source)
+  -- A single projection adds a choice term without connecting two facts.
+  -- Let the ordinary existential encoding handle that case.
+  if facts.size < 2 then return (#[], #[])
+  return (facts, witnesses)
+
 end VampireHammer.IR.ConsequenceProjection

@@ -87,8 +87,8 @@ Set `vampire.outputPath` to keep the TPTP input and Vampire's output.
 | `vampire.instanceDefinitions` | `true` | Add the defining equivalence of proposition-valued class operations whose instance is declared in the current module and reduces to a logical formula |
 | `vampire.irAlignDefinitions` | `true` | Enable implication rules for defined properties in `grind` mode and the alignment pass over ground facts, including equations, unfoldings, coercions and inverses |
 | `vampire.irAlternativeAttempt` | `true` | vampire with irInstances, when a selected fact is polymorphic over a class instance: also search the goal's export in the other irInstanceMode ("monomorphize" behind the default "equations", and the reverse), racing the other renderings in parallel mode and after they fail otherwise |
-| `vampire.irAlternativeShare` | `30` | vampire with irAlternativeAttempt in sequential mode: percentage of the search budget the other renderings leave for the alternative instance mode's export |
-| `vampire.irConstructorWitness` | `true` | Try a bounded search after a selected existential equality exposes a constructor for a local value in the goal. |
+| `vampire.irAlternativeShare` | `30` | Percentage reserved for the alternative instance mode in sequential search. The implicit share is 55 for monomorphic retries in `only` mode with at least four seconds remaining. An explicit value always takes precedence. |
+| `vampire.irConstructorWitness` | `true` | Try a bounded search after a selected existential equality exposes a constructor for a local value. In `only` mode also expose related facts about witnesses of selected existential hypotheses. |
 | `vampire.irEncoding` | `true` | vampire: also search a ground higher-order problem in its first-order (TF0) encoding |
 | `vampire.irEncodingFirst` | `false` | vampire: try the first-order encoding of a higher-order problem before the native rendering |
 | `vampire.irGroundingMode` | `"worklist"` | Ground dependent premises with a relevance worklist, the original two passes (`"current"`), or those passes repeated (`"extra"`) |

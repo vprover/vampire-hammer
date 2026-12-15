@@ -12,6 +12,19 @@ almost all of every slice is returned unspent. -/
 
 open Lean
 
+-- These checks use the remaining search time in milliseconds. An explicit
+-- share, including the default value, always wins over the heuristic.
+#eval show IO Unit from do
+  let reserve := VampireHammer.IR.SearchClock.alternativeReserve
+  let options : Lean.Options := {}
+  let fixed := options.setBool `vampire.onlyFacts true
+  unless reserve options 10000 == 3000 && reserve fixed 10000 == 5500 &&
+      reserve fixed 4000 == 2200 && reserve fixed 3999 == 1199 &&
+      reserve (fixed.set `vampire.irInstanceMode "monomorphize") 10000 == 3000 &&
+      reserve (fixed.set `vampire.irAlternativeShare (0 : Nat)) 10000 == 0 &&
+      reserve (fixed.set `vampire.irAlternativeShare (30 : Nat)) 10000 == 3000 do
+    throw <| IO.userError "unexpected alternative search reserve"
+
 elab "with_processors " processors:num tactic:tactic : tactic =>
   withOptions (VampireHammer.Export.Internal.Processors.withBudget · processors.getNat) <|
     Lean.Elab.Tactic.evalTactic tactic

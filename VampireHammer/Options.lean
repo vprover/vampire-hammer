@@ -109,7 +109,7 @@ register_option vampire.irAlternativeAttempt : Bool := {
 }
 register_option vampire.irAlternativeShare : Nat := {
   defValue := 30
-  descr := "vampire with irAlternativeAttempt in sequential mode: percentage of the search budget the other renderings leave for the alternative instance mode's export"
+  descr := "Percentage of the remaining sequential search budget reserved for the alternative instance mode. Defaults to 55 for monomorphic retries in only mode with at least four seconds remaining, otherwise 30. An explicit setting takes precedence"
 }
 
 register_option vampire.irSetsAsPredicates : Bool := {

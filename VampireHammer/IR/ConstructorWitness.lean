@@ -11,7 +11,7 @@ open Lean Meta Elab Tactic
 
 register_option vampire.irConstructorWitness : Bool := {
   defValue := true
-  descr := "Try rewriting the goal with a constructor witness proved by a selected premise"
+  descr := "Try rewriting the goal with a selected constructor witness. In only mode also expose related facts about witnesses of selected existential hypotheses"
 }
 
 namespace VampireHammer.IR.ConstructorWitness

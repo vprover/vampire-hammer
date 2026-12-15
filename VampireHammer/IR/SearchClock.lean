@@ -29,6 +29,15 @@ namespace SearchClock
 /-- A search shorter than this is not started. -/
 def minSearchMs : Nat := 100
 
+/-- On fixed-premise problems a monomorphic retry is often the first
+rendering that exposes the relevant instance. Let it start early enough
+to reconstruct its proof. Preserve explicit shares and short searches. -/
+def alternativeReserve (options : Options) (available : Nat) : Nat :=
+  let share := if vampire.onlyFacts.get options && vampire.irInstanceMode.get options == "equations" &&
+      !options.contains `vampire.irAlternativeShare && available ≥ 4000 then
+    55 else vampire.irAlternativeShare.get options
+  available * min 100 share / 100
+
 def unlimited : SearchClock := ⟨none⟩
 
 instance : Inhabited SearchClock := ⟨unlimited⟩

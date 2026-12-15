@@ -753,7 +753,16 @@ def goalSources (request : Premise.Request) (negatedGoal : FVarId) (definitions 
   if let some out := lemmasOut? then out.set lemmas
   let inhabitants := collection.inhabitants.filterMap fun hint =>
     if hint.type.isForall || !hint.levelParams.isEmpty then none else some hint.value
-  return (lemmas.map sourceOf, inhabitants)
+  let sources := lemmas.map sourceOf
+  let options ← getOptions
+  if vampire.onlyFacts.get options && vampire.irConstructorWitness.get options then
+    let selected := (baseFacts collection).lemmas.map sourceOf
+    let budget ← Export.SearchBudget.create 450
+    if let some (extra, values) ← budget.run (ConsequenceProjection.witnesses selected) then
+      if !extra.isEmpty then
+        trace[vampire.routes] "exposed {extra.size} selected witness consequences"
+        return (sources ++ extra, inhabitants ++ values)
+  return (sources, inhabitants)
 
 private def vampireExecutable : TacticM String := do
   let configured := vampire.executable.get (← getOptions)
@@ -2048,8 +2057,8 @@ private def refuteMainGoal (request : Premise.Request) (definitions : Array Name
     -- goal exported in the other `vampire.irInstanceMode`, by default ground
     -- instances (`monomorphize`) behind the polymorphic `equations` export.
     -- It races the others in parallel mode; otherwise it is exported and
-    -- searched only once they have failed, with the time they left (at least
-    -- `vampire.irAlternativeShare` percent of the clock).
+    -- searched only once they have failed, with their unspent time and the
+    -- reserve computed by `SearchClock.alternativeReserve`.
     let options ← getOptions
     let alternativeMode :=
       if vampire.irInstanceMode.get options == "monomorphize" then "equations" else "monomorphize"
@@ -2110,9 +2119,8 @@ private def refuteMainGoal (request : Premise.Request) (definitions : Array Name
       for type in ← Replay.missingSorts problem rendering inhabitants do
         unless ← missingTypes.anyM (isDefEq · type) do missingTypes := missingTypes.push type
     missing.set missingTypes
-    -- In sequential mode the other renderings leave the alternative path
-    -- `vampire.irAlternativeShare` percent of a finite clock: a timeout there
-    -- would otherwise spend all of it.
+    -- In sequential mode, hold back part of a finite clock for the
+    -- alternative path in case the other renderings time out.
     -- A refutation lost for want of inhabitants (its Skolemization could
     -- not prenex an existential over a sort without evidence) is retried
     -- under `Nonempty` assumptions (`refuteWithAssumptions`), first on the
@@ -2135,7 +2143,7 @@ private def refuteMainGoal (request : Premise.Request) (definitions : Array Name
     let available := (← clock.available).getD 0
     let reserve := if sequentialAlternative && clock.finite && alternativeFirst.isNone &&
         retryAlternative? != some false then
-        available * vampire.irAlternativeShare.get options / 100
+        SearchClock.alternativeReserve options available
       else 0
     let attemptsResult ← observing <|
       if reserve > 0 then

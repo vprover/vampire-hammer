@@ -358,6 +358,14 @@ between a source theorem and its exported assertions.
   solver time available and uses at most a quarter of the remainder,
   capped at two seconds. Discovery and proof reconstruction also have
   their own Lean heartbeat limits. [Witness substitution](../VampireHammer/IR/ConstructorWitness.lean)
+* **Keep a shared witness in selected facts.** From a selected local
+  hypothesis `y ∈ f '' s`, Lean can produce a value `x` together with
+  `x ∈ s` and `f x = y`. This makes both properties available to Vampire
+  with the same `x`. In `only` mode, `vampire.irConstructorWitness`
+  enables this pass on the first sixteen sources. It keeps the original
+  assertions and adds at most eight checked facts and four witness values.
+  The pass skips the negated goal and adds nothing if fewer than two
+  facts emerge. [Tests](../Tests/IR/SelectedWitnessTests.lean)
 * **Lift checked equalities through observed proposition contexts.** For
   `Set.Finite.pi'`, a checked equality between `Set.pi univ t` and the
   comprehension still failed alongside `Set.Finite.pi ht`. Exporting
@@ -628,6 +636,13 @@ which proof replayed. [Focused search](../VampireHammer/IR/Frontend.lean) ·
 | Wide | everything above, in each rendering: native, ground variant, first-order encoding | the rest |
 | Alternative | the wide export in the other instance mode (`monomorphize` by default) | raced in parallel, or a share of the clock after the wide route in sequential mode |
 | Routed slices | the sequential schedule of the wide renderings: higher-order first, then first-order, then higher-order with another strategy | fixed shares of the clock |
+
+In sequential search the wide route normally leaves 30% of its remaining
+solver time for the alternative. With `vampire only` and at least four
+seconds left, the default equations route leaves 55% for the monomorphic
+retry. This gives Lean more time to recover a proof that needs a specific
+instance. An explicit `vampire.irAlternativeShare` overrides both defaults.
+[Search clock tests](../Tests/IR/RoutedSlicesTests.lean)
 
 ### Using the supplied premises directly
 

@@ -1,5 +1,7 @@
 import VampireHammer.Lemma
 import VampireHammer.Options
+import VampireHammer.GoalPreparation
+import VampireHammer.UnfoldingPlan
 import VampireHammer.Replay.Diagnostics
 import VampireHammer.Export.SearchBudget
 
@@ -146,6 +148,39 @@ private def dischargeSelectedPremises (goals : List MVarId) (facts : Array Lemma
     unless closed do return false
   return true
 
+/-- One further application can close a quantified premise of a selected
+lemma. For instance, proving monotonicity of an infimum reduces to showing a
+subset relation. Introduce the element and membership proof locally before
+applying a supplied implication. No other local hypotheses enter the search. -/
+private def dischargeSelectedBranches (goals : List MVarId) (facts : Array Lemma) :
+    MetaM Bool := do
+  if goals.length > 4 then return false
+  for goal in goals.reverse do
+    if ← goal.isAssigned then continue
+    let type ← instantiateMVars (← goal.getType)
+    if type.hasMVar || !(← isProp type) then return false
+    let (xs, subgoal, _) ← GoalPreparation.introduceFirstOrderGoal goal
+    let closed ← subgoal.withContext do
+      let extra ← xs.filterMapM fun x => do
+        let type ← x.getType
+        unless ← isProp type do return none
+        return some (⟨⟨mkFVar x, type, .leaf "introduced"⟩, #[]⟩ : Lemma)
+      let selected := extra ++ facts
+      if ← dischargeSelectedPremises [subgoal] selected then return true
+      for fact in selected[:min 24 selected.size] do
+        unless fact.type.isForall do continue
+        let saved ← saveState
+        try
+          let levels ← fact.params.mapM fun _ => mkFreshLevelMVar
+          let fact := fact.instantiateLevelParamsArray levels
+          let pending ← subgoal.apply fact.proof { newGoals := .all }
+          if ← dischargeSelectedPremises pending selected then return true
+        catch _ => pure ()
+        saved.restore
+      return false
+    unless closed do return false
+  return true
+
 /-- Different constructors of one inductive cannot be equal. Use only a
 selected equality proof; the no-confusion principle supplies the contradiction. -/
 private def proveSelectedConstructorClash? (target : Expr) (facts : Array Lemma) :
@@ -187,6 +222,44 @@ private def compatibleConclusion (target factType : Expr) : MetaM Bool := do
         (env.find? second).any (·.isInductive) then return false
   return true
 
+/-- Use a fresh simp set with only the selected equalities and equivalences,
+including their original universe parameters. For a map through a definition
+such as `op (map f x) = f (op x)`, also try the planned unfolding. -/
+private def proveSelectedRewriting? (target : Expr) (facts : Array Lemma) :
+    MetaM (Option Expr) := do
+  let sides? := target.eq?.map (fun (_, a, b) => (a, b)) <|> target.iff?
+  let some (lhs, rhs) := sides? | return none
+  let mut rules : SimpTheorems := {}
+  let mut count := 0
+  for fact in facts[:min facts.size 32] do
+    let body := fact.type.getForallBody
+    unless body.isAppOfArity ``Eq 3 || body.isAppOfArity ``Iff 2 do continue
+    let saved ← saveState
+    try
+      rules ← rules.add (.other (← mkFreshId)) fact.params fact.proof
+      count := count + 1
+    catch _ => saved.restore
+  if count == 0 then return none
+  let ctx ← Simp.mkContext { maxSteps := 512, zetaDelta := false } #[rules]
+  let solve (type : Expr) : MetaM (Option Expr) := do
+    let candidate ← mkFreshExprMVar type .syntheticOpaque
+    if let some g := (← simpTarget candidate.mvarId! ctx).1 then
+      try g.refl
+      catch _ => return none
+    let proof ← instantiateMVars candidate
+    if proof.hasMVar || proof.hasSorry || !(← isDefEq (← inferType proof) target) then return none
+    return some proof
+  if let some proof ← solve target then return some proof
+  unless vampire.unfoldingPlan.get (← getOptions) do return none
+  let mirrored (l r : Expr) := l.isApp && l.getAppFn.constName?.any fun name =>
+    (r.find? (·.isConstOf name)).isSome
+  unless mirrored lhs rhs || mirrored rhs lhs do return none
+  let planned ← UnfoldingPlan.plan #[(target, .local)]
+  if planned.isEmpty then return none
+  let unfolded ← UnfoldingPlan.apply planned target
+  if unfolded == target then return none
+  solve unfolded
+
 private def proveWithoutTranslationCore (target : Expr) (facts : Array Lemma) :
     MetaM (Option Expr) := do
   let saved ← saveState
@@ -197,6 +270,11 @@ private def proveWithoutTranslationCore (target : Expr) (facts : Array Lemma) :
     unless proof.hasMVar do return some proof
   catch _ => pure ()
   saved.restore
+  let fixed := vampire.onlyFacts.get (← getOptions)
+  -- The discharge pass visits goals in reverse. Preserve binder order in
+  -- fixed-premise mode so a proof of P y can determine y before we visit
+  -- the data argument. Keep all goals and reject any residual metavariables.
+  let order := if fixed then ApplyNewGoals.all else ApplyNewGoals.nonDependentFirst
   for fact in facts do
     unless ← compatibleConclusion target fact.type do continue
     let saved ← saveState
@@ -204,18 +282,24 @@ private def proveWithoutTranslationCore (target : Expr) (facts : Array Lemma) :
       let levels ← fact.params.mapM fun _ => mkFreshLevelMVar
       let fact := fact.instantiateLevelParamsArray levels
       let candidate ← mkFreshExprMVar target .syntheticOpaque
-      let remaining ← candidate.mvarId!.apply fact.proof
-      if ← dischargeSelectedPremises remaining facts then
+      let remaining ← candidate.mvarId!.apply fact.proof { newGoals := order }
+      let closed ← dischargeSelectedPremises remaining facts
+      let closed ← if !closed && fixed then do
+          let budget ← SearchBudget.create 550
+          pure ((← budget.run (dischargeSelectedBranches remaining facts)).getD false)
+        else pure closed
+      if closed then
         let proof ← instantiateMVars candidate
         unless proof.hasMVar do
           trace[vampire] "Closed goal by application of a collected source fact"
           return some proof
     catch _ => pure ()
     saved.restore
-  if !vampire.onlyFacts.get (← getOptions) then
+  if !fixed then
     if let some proof ← proveSelectedConstructorClash? target facts then return some proof
   if let some proof ← proveBySelectedSubstitution? target facts then return some proof
-  if vampire.onlyFacts.get (← getOptions) then return none
+  if fixed then
+    return ← withoutModifyingState <| proveSelectedRewriting? target facts
   proveConstructorEquivalence? target
 
 /-- Optional direct closure shares one budget across reflexivity, applications,

@@ -83,9 +83,14 @@ private partial def discharge (parameters : Array Expr) (index : Nat)
                 true requireHypothesis steps then
               return some result
         saved.restore
-      if !type.hasMVar then
+      -- A pending class argument (such as the zero in 0 ≤ b i) can
+      -- be fixed by applying a local hypothesis. Only match the same
+      -- predicate head while the requested proposition is open.
+      if !type.hasMVar || type.getAppFn.isConst then
         for (hypothesis, statement) in hypotheses do
           if (← steps.get) == 0 then break
+          if type.hasMVar && !(hypothesis.isFVar &&
+              statement.getForallBody.getAppFn.constName? == type.getAppFn.constName?) then continue
           unless hypothesis.isFVar || hasInstanceBinder statement ||
               (statement.isForall && statement.getForallBody.getAppFn.constName? == type.getAppFn.constName?) do
             continue
@@ -122,6 +127,73 @@ private def matchConclusion (candidate pattern : Expr) : MetaM Bool := do
           (← isDefEq candidate pattern) then return true
       saved.restore
   isDefEq candidate pattern
+
+/-- A supplied instance can indicate how to interpret the carrier of a
+second premise. For example, an instance with conclusion `C (OrderDual α)`
+suggests using that synonym for `β` in a theorem parameterized by `[C β]`.
+Record only direct, unary type synonyms at a class argument. -/
+private def classSynonyms (hints : Array Premise) : MetaM (Array (Name × Nat × Name)) := do
+  let env ← getEnv
+  let mut result := #[]
+  for hint in hints do
+    let body := (← inferType hint.proof).getForallBody
+    let some cls := body.getAppFn.constName? | continue
+    for (arg, i) in body.getAppArgs.zipIdx do
+      let .app (.const name _) (.bvar _) := arg | continue
+      let some (.defnInfo info) := env.find? name | continue
+      let .lam _ (.sort _) (.bvar 0) _ := info.value | continue
+      unless result.contains (cls, i, name) do result := result.push (cls, i, name)
+      if result.size >= 4 then return result
+  return result
+
+/-- Prefer the free types of the goal. For instance, an equality over
+`Set α` may require an order instance on `α`. -/
+private def observedCarriers (goal : Expr) : MetaM (Array Expr) := do
+  let types ← IO.mkRef (#[] : Array Expr)
+  goal.forEach fun e => do
+    unless e.isFVar do return
+    if (← types.get).size >= 6 then return
+    if (← inferType e).isSort then types.modify (·.push e)
+  for arg in goal.getAppArgs do
+    if (← types.get).size >= 6 then break
+    if arg.isFVar || arg.hasLooseBVars then continue
+    if ← isType arg then types.modify (·.push arg)
+  types.get
+
+/-- Try the hinted synonym on an observed type. The changed instance can
+reverse the arguments of a relation. Check the entire conclusion after
+synthesizing its dictionaries and require a complete proof of the goal. -/
+private def specializeSynonym (proof goal : Expr) (views : Array (Name × Nat × Name))
+    (carriers : Array Expr) (hypotheses : Array (Expr × Expr)) : MetaM (Option Expr) := do
+  let (params, binders, concl) ← forallMetaTelescope (← inferType proof)
+  if params.size > 24 then return none
+  for (p, bi) in params.zip binders do
+    unless bi == .instImplicit do continue
+    let type ← inferType p
+    for (cls, i, name) in views do
+      unless type.isAppOf cls do continue
+      let some carrier := type.getAppArgs[i]? | continue
+      unless carrier.isMVar do continue
+      for arg in carriers do
+        let budget ← SearchBudget.create 360
+        let trial ← budget.run <| withoutModifyingState do
+          let wrapped ← mkAppM name #[arg]
+          unless ← isDefEq carrier wrapped do return none
+          for (a, kind) in params.zip binders do
+            unless kind == .instImplicit do continue
+            let a ← instantiateMVars a
+            unless a.isMVar do continue
+            let ty ← instantiateMVars (← inferType a)
+            if ty.hasMVar || (← isProp ty) then continue
+            if let .some dict ← trySynthInstance ty then a.mvarId!.assign dict
+          unless ← isDefEq concl goal do return none
+          let some closed ← discharge params 0 hypotheses (mkAppN proof params) false false
+            (← IO.mkRef 96) | return none
+          unless ← isDefEq (← inferType closed) goal do return none
+          check closed
+          return some closed
+        if let some (some closed) := trial then return some closed
+  return none
 
 private def specialize (proof : Expr) (patterns : Array Expr)
     (hypotheses : Array (Expr × Expr)) (requireHypothesis : Bool) : MetaM (Option Expr) := do
@@ -204,10 +276,19 @@ def collect (premises : Array Premise) (target : Expr) (exclude? : Option Name)
   let hypotheses ← premises.filterMapM fun premise => do
     if premise.origin == .negatedGoal || !premise.levelParams.isEmpty then return none
     return some (premise.proof, ← inferType premise.proof)
+  let hints := premises.filter fun premise => match premise.origin with
+    | .hint _ => true
+    | _ => false
+  let views ← if discover then pure #[]
+    else pure ((← budget.run (classSynonyms hints)).getD #[])
+  let carriers ← if views.isEmpty then pure #[]
+    else pure ((← budget.run (observedCarriers target)).getD #[])
   let add (result : Array Premise) (label : String) (proof : Expr)
       (patterns : Array Expr) (discovered : Bool) : MetaM (Array Premise) := do
-    let proof?? ← budget.run <| withoutModifyingState <|
-      specialize proof patterns hypotheses discovered
+    let proof?? ← budget.run <| withoutModifyingState do
+      let normal ← specialize proof patterns hypotheses discovered
+      if normal.isSome || carriers.isEmpty || discovered then return normal
+      specializeSynonym proof target views carriers hypotheses
     let some (some proof) := proof?? | return result
     let statement ← Premise.normalize (← inferType proof)
     let reflexive := statement.eq?.any (fun (_, l, r) => l == r) ||
@@ -219,9 +300,6 @@ def collect (premises : Array Premise) (target : Expr) (exclude? : Option Name)
           let safe ← budget.run <| SiblingLemmas.dependsOnTarget proof exclude (← IO.mkRef {})
           unless safe == some false do return result
     return result.push { proof, statement, origin := .specialized label discovered }
-  let hints := premises.filter fun premise => match premise.origin with
-    | .hint _ => true
-    | _ => false
   let supplied := hints.filter (·.proof.getAppFn.isConst) ++
     hints.filter (!·.proof.getAppFn.isConst)
   let mut result := #[]

@@ -130,6 +130,20 @@ example {n : Nat} {a b : Fin (n + 1)}
   vampire only [rule, hb, hab, Nat.not_lt_of_le]
 
 
+-- A local comparison keeps its own instance. The bridge joins only the
+-- standard Fin ordering to the corresponding natural-number ordering.
+run_meta Term.TermElabM.run' do
+  let statement ← Term.elabTerm (← `(∀ (n : Nat) (a b : Fin n),
+    a < b ∧ @LT.lt (Fin n) ⟨fun x y => y.val < x.val⟩ a b)) none
+  forallBoundedTelescope (← instantiateMVars statement) (some 3) fun _ body => do
+    let sources ← GuardedCarriers.comparisonBridges #[{ name := `orders, statement := body }]
+    let #[_, bridge] := sources | throwError "expected just the standard ordering bridge"
+    let some (left, _) := bridge.statement.iff? | throwError "expected an ordering equivalence"
+    expect (left == body.appFn!.appArg!) "a nonstandard ordering received the standard bridge"
+    let some proof := bridge.proof? | throwError "expected a checked ordering equivalence"
+    expect (← isDefEq (← inferType proof) bridge.statement) "invalid ordering bridge proof"
+
+
 private opaque binaryVectorRelation (α : Type) (n m : Nat) :
     Vector α n → Vector α m → Prop
 

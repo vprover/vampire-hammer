@@ -199,6 +199,26 @@ int yylex(YYSTYPE *value, yyscan_t scanner) {
   }
   tptp_lexer_cleanup(scanner);
   int kind = tptp_lex(value, scanner);
+  /* Vampire tags conditional certificate terms as $fot, although their
+   * condition can be a TFF formula. Promote just an applied $ite payload. */
+  if (kind == TOK_DOLLAR_FOT_PARENOPEN) {
+    TptpLexToken pending[2] = {0};
+    pending[0].kind = tptp_lex(&pending[0].value, scanner);
+    bool ite = pending[0].kind == TOK_DOLLAR_WORD && strcmp(pending[0].value.raw, "ite") == 0;
+    size_t count = ite ? 2 : 1;
+    if (ite) pending[1].kind = tptp_lex(&pending[1].value, scanner);
+    context->tokens = malloc(count * sizeof(*context->tokens));
+    if (!context->tokens) {
+      for (size_t i = 0; i < count; ++i)
+        if (raw_token(pending[i].kind)) free(pending[i].value.raw);
+      context->error = true;
+      return 0;
+    }
+    memcpy(context->tokens, pending, count * sizeof(*context->tokens));
+    context->token_count = count;
+    if (ite && pending[1].kind == TOK_PARENOPEN) return TOK_DOLLAR_TFF_PARENOPEN;
+    return kind;
+  }
   if (kind != TOK_FOF_PARENOPEN) return kind;
 
   size_t capacity = 0;

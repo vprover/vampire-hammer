@@ -17,6 +17,7 @@ set_option vampire.timeLimit 3
 
 -- The failed worker announcement itself cannot prove this. The retry
 -- invokes the real prover and Lean checks its proof.
+#guard_msgs in
 set_option vampire.irOptions "--random_seed 17" in
 example (p q : Prop) (h : p → q) (hp : p) : q := by
   vampire only [h, hp]

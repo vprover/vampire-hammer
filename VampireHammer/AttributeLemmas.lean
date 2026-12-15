@@ -241,7 +241,9 @@ equivalence of the environment, attributed or not, keyed by either side) for
 private def rewriteCandidates (moduleRef : LazyDiscrTree.ModuleDiscrTreeRef (Name × Rewrites.RwDirection))
     (symbols : Std.HashSet Name) (term : Expr) (limit : Nat) :
     MetaM (Array (Name × Bool)) := do
-  let found ← try Rewrites.rwFindDecls moduleRef term catch _ => pure #[]
+  let found ← try Rewrites.rwFindDecls moduleRef term catch error =>
+    if error.isInterrupt || error.isRuntime then throw error
+    pure #[]
   -- The index returns the most specific matches last; the very generic ones
   -- (`?a * ?b`) are numerous, so only a prefix of each end is ranked.
   let found := if found.size ≤ 256 then found else found.extract 0 128 ++ found.extract (found.size - 128) found.size
@@ -259,20 +261,34 @@ private def rewriteCandidates (moduleRef : LazyDiscrTree.ModuleDiscrTreeRef (Nam
   let sorted := ranked.qsort (fun a b => a.1 > b.1)
   return (sorted.extract 0 limit).map (·.2)
 
+def usesRewriteIndex (options : Options) : Bool :=
+  !vampire.onlyFacts.get options && vampire.attributeLemmas.get options &&
+    vampire.attributeLemmaLimit.get options > 0 && vampire.rewriteIndexLemmas.get options &&
+    vampire.rewriteIndexLemmasPerTerm.get options > 0
+
 /-- Build the process-wide `rw?` index of imported theorems now, on the calling
 thread, when the attribute collection will use it. Its first query builds it in
 parallel pool tasks and waits for them. Raced workers run on dedicated threads
 while the elaboration that waits for the race holds a pool thread, so under
 `-j 1` a first query from a worker never returns; several workers would also
-each build the index. Call this before racing. -/
-def warmRewriteIndex : MetaM Unit := do
-  let options ← getOptions
-  unless vampire.attributeLemmas.get options && vampire.rewriteIndexLemmas.get options &&
-      vampire.rewriteIndexLemmasPerTerm.get options > 0 do return
+each build the index. A failure prevents launching workers that might query it. -/
+def ensureRewriteIndex : MetaM Bool := do
+  unless usesRewriteIndex (← getOptions) do return true
   try
-    let moduleRef ← Rewrites.createModuleTreeRef
+    -- Only the imported tree is shared. Scanning this file's declarations
+    -- here would build a local tree that we immediately discard.
+    let moduleRef : LazyDiscrTree.ModuleDiscrTreeRef (Name × Rewrites.RwDirection) :=
+      { ref := ← IO.mkRef {} }
+    trace[vampire.premises] "preparing the imported rewrite index before goal decomposition"
     discard <| Rewrites.rwFindDecls moduleRef (mkConst ``True)
-  catch _ => pure ()
+    return true
+  catch error =>
+    if error.isInterrupt || error.isRuntime then throw error
+    return false
+
+/-- Warm the rewrite index on the calling thread, if it is enabled. -/
+def warmRewriteIndex : MetaM Unit := do
+  discard <| ensureRewriteIndex
 
 /-- The equations `a = b` in `e` outside binders, with their type. -/
 private def equations (e : Expr) : Array (Expr × Expr × Expr) := Id.run do
@@ -356,11 +372,9 @@ private def collectInstances (lemmas : Array Lemma) (exclude? : Option Name)
   let grindTheorems ← match ← Grind.getExtension? `grind with
     | some extension => extension.getEMatchTheorems
     | none => pure {}
-  let rewriteIndex := vampire.rewriteIndexLemmas.get options
   let perTerm := vampire.rewriteIndexLemmasPerTerm.get options
-  let moduleRef? ← if rewriteIndex && perTerm > 0 then
-      try some <$> Rewrites.createModuleTreeRef catch _ => pure none
-    else pure none
+  let mut needsModuleTree := usesRewriteIndex options
+  let mut moduleRef? := none
   let mut symbols ← problemSymbols lemmas
   let mut result : Array Lemma := #[]
   let mut seen : Std.HashSet (Name × Expr) := {}
@@ -396,10 +410,15 @@ private def collectInstances (lemmas : Array Lemma) (exclude? : Option Name)
       -- `mem_foo_iff` of a project definition), the most relevant first.
       -- Only at the problem's own terms (with a free variable): a closed term
       -- such as `0` is a side of a great many unrelated equations.
-      if let some moduleRef := moduleRef? then
-        if term.hasFVar then
-        for (name, symm) in ← rewriteCandidates moduleRef symbols term perTerm do
-          unless names.any (·.1 == name) do names := names.push (name, some symm, #[])
+      if term.hasFVar then
+        if needsModuleTree then
+          needsModuleTree := false
+          moduleRef? ← try some <$> Rewrites.createModuleTreeRef catch error =>
+            if error.isInterrupt || error.isRuntime then throw error
+            pure none
+        if let some moduleRef := moduleRef? then
+          for (name, symm) in ← rewriteCandidates moduleRef symbols term perTerm do
+            unless names.any (·.1 == name) do names := names.push (name, some symm, #[])
       if vampire.definitionLemmas.get options then
         if let some (.defnInfo _) := (← getEnv).find? term.getAppFn.constName! then
           if let some equations ← getEqnsFor? term.getAppFn.constName! then

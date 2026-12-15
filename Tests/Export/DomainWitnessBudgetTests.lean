@@ -25,3 +25,20 @@ elab "check_witness_filter " point:term ", " function:term : tactic => withMainC
 example {α β : Type} (a : α) (f : α → β) : True := by
   check_witness_filter a, f
   trivial
+
+-- A vertex suffices to inhabit a quotient of pairs. Neither the carrier nor
+-- its constructors have to occur as symbols in the exported problem.
+set_option vampire.onlyFacts true in
+run_meta do
+  withLocalDeclD `α (.sort .one) fun α =>
+  withLocalDeclD `a α fun a => do
+    let pairs := mkApp2 (mkConst ``Prod [.zero, .zero]) α α
+    let target ← mkAppM ``Quot #[mkApp (mkConst ``Eq [.one]) pairs]
+    let find (candidates : Array Expr) (budget depth : Nat) := do
+      VampireHammer.Export.Internal.localDomainWitness target candidates (← IO.mkRef budget) depth
+    let some witness ← find #[a] 2 2 | throwError "could not inhabit the quotient of pairs"
+    checkWithKernel witness
+    unless ← isDefEq (← inferType witness) target do throwError "wrong quotient witness type"
+    if (← find #[] 2 2).isSome then throwError "invented an inhabitant of a possibly empty type"
+    if (← find #[a] 1 2).isSome then throwError "constructor search exceeded its budget"
+    if (← find #[a] 2 1).isSome then throwError "constructor search exceeded its depth"

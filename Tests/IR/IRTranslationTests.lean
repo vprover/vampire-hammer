@@ -68,6 +68,60 @@ run_meta do
             expect (actual == (← Reify.reifyType expanded)) "the structural alias was not unfolded"
         discard <| (check.run { tyVars := #[α.fvarId!, β.fvarId!] }).run {}
 
+private inductive PairRel (α : Type u) : α × α → α × α → Prop
+  | refl (a : α × α) : PairRel α a a
+
+private abbrev PairQuot (α : Type u) := Quot (PairRel α)
+
+-- A normalized goal can spell a type as a quotient even though a lemma or
+-- constant signature uses the alias. Check substitution at a composite type
+-- in both declaration orders, including the Lean interpretation of the sort.
+run_meta do
+  withLocalDeclD `α (.sort .one) fun α =>
+  withLocalDeclD `β (.sort .one) fun β => do
+    let prod := mkApp2 (mkConst ``Prod [.zero, .zero]) α β
+    let alias := mkConst ``PairQuot [.zero]
+    let expanded ← mkAppM ``Quot #[mkApp (mkConst ``PairRel [.zero]) prod]
+    let pairs := mkApp2 (mkConst ``Prod [.zero, .zero]) prod prod
+    let other ← mkAppM ``Quot #[mkApp (mkConst ``Eq [.one]) pairs]
+    expect (← Reify.termsInType expanded).isEmpty "a structural relation was treated as data"
+    let nil := mkApp (mkConst ``List.nil [.zero]) α
+    expect ((← Reify.termsInType nil) == #[nil]) "an ordinary value lost its data dependency"
+    withLocalDeclD `n (mkConst ``Nat) fun n => do
+      let fin := mkApp (mkConst ``Fin) n
+      let indexed ← mkAppM ``Quot #[mkApp (mkConst ``PairRel [.zero]) fin]
+      expect ((← Reify.termsInType indexed).contains n) "a quotient hid its carrier's term index"
+    for expandedFirst in [false, true] do
+      let check : ReifyM Unit := do
+        let schema := Reify.reifyType (mkApp alias α)
+        let actual := Reify.reifyType expanded
+        let (schema, actual) ← if expandedFirst then do
+          let actual ← actual
+          pure (← schema, actual)
+        else
+          pure (← schema, ← actual)
+        expect (schema.subst #[← Reify.reifyType prod] == actual) "inconsistent quotient schema"
+        expect (actual == (← Reify.reifyType (mkApp alias prod))) "the quotient alias got a fresh sort"
+        expect (actual != (← Reify.reifyType other)) "different quotient relations were identified"
+        let sig := (← get).sig
+        expect (← isDefEq (← sig.interpTy #[α, β] actual) expanded) "wrong quotient interpretation"
+      discard <| (check.run { tyVars := #[α.fvarId!, β.fvarId!] }).run {}
+
+-- When a type argument follows data, there may be no proper prefix with an
+-- IR signature. Preserve the shared predicate so that x = y remains usable.
+private class LateType (n : Nat) (α : Type) : Prop where
+  holds : True
+
+run_meta do
+  withLocalDeclD `x (mkConst ``Nat) fun x =>
+  withLocalDeclD `y (mkConst ``Nat) fun y => do
+    let predicate (a : Expr) := mkApp2 (mkConst ``LateType) a (mkConst ``Bool)
+    let check : ReifyM Unit := do
+      let .app p a ← Reify.reifyTerm (predicate x) | throwError "the data argument was hidden"
+      let .app q b ← Reify.reifyTerm (predicate y) | throwError "the data argument was hidden"
+      expect (p == q && a != b) "the predicate was specialized to its data argument"
+    discard <| (check.run {}).run {}
+
 /- A universe-polymorphic library lemma becomes a TF1 fact with a type
 parameter; its constants keep their type parameters and instance arguments. -/
 run_meta do
@@ -224,3 +278,88 @@ run_meta do
   expect (contains output.text "c1_operation: ((t1_IRRecord * t0_Nat) > t0_Nat)") output.text
   expect (contains output.text "c1_operation(c2_2, c3_2)" && contains output.text "c1_operation(c2_2, X0)")
     output.text
+
+-- Enrichment preserves the rendered assertion prefix, including the goal, for
+-- both native and explicitly grounded problems. A bad extra between two useful
+-- equations must leave neither an assertion nor its tentative symbols behind.
+run_meta do
+  let appendType := (← getConstInfo ``ir_append_nil).type
+  let reverseType := (← getConstInfo ``List.reverse_reverse).type
+  withLocalDeclD `xs (mkApp (mkConst ``List [.zero]) (mkConst ``Nat)) fun xs => do
+    let goal ← mkAppM ``List.append #[xs, mkApp (mkConst ``List.nil [.zero]) (mkConst ``Nat)]
+    let target ← mkEq goal xs
+    let base ← translate #[
+      { name := `goal, role := .negatedConjecture, statement := mkNot target },
+      { name := `append, statement := appendType, proof? := some (mkConst ``ir_append_nil [.param `u]) }]
+    let grounded ← base.problem.monomorphize []
+    let variants : List (Problem × List Dialect) :=
+      [(base.problem, [.tf1, .th1]), (grounded, [.tf0, .th0])]
+    for (problem, dialects) in variants do
+      let reverse : Source := {
+        name := `reverse
+        statement := reverseType
+        proof? := some (mkConst ``List.reverse_reverse [.param `u]) }
+      let conflict := { name := `invalid, statement := mkConst ``List [.zero] : Source }
+      let groundReverse ← mkAppM ``List.reverse_reverse #[xs]
+      let groundReverse : Source := {
+        name := `ground_reverse
+        statement := ← inferType groundReverse
+        proof? := some groundReverse }
+      let sources := if problem.facts.any (!·.tyParams.isEmpty) then #[reverse, conflict, groundReverse]
+        else #[groundReverse, conflict]
+      let enriched ← ({ base with problem }).enrich sources
+      expect (enriched.rejected.map (·.1) == #[`invalid]) "wrong rejected alignment sources"
+      expect (enriched.problem.facts.size == problem.facts.size + sources.size - 1)
+        "an alignment source displaced an existing assertion"
+      for dialect in dialects do
+        let before ← ok (problem.toTPTP dialect)
+        let after ← ok (enriched.problem.toTPTP dialect)
+        let assertions (output : Output) := (output.text.splitOn "\n").filter fun line =>
+          output.facts.any fun (name, _) => line.startsWith s!"{dialect.keyword}({name},"
+        expect ((assertions after).take before.facts.size == assertions before)
+          s!"alignment changed {dialect} assertions already checked against Lean"
+        expect (after.facts.size == enriched.problem.facts.size) "rendering omitted a useful alignment fact"
+
+-- A universe-general equation can widen an existing opaque quotient sort when
+-- both are reified together. Enrichment must retain the concrete interpretation
+-- and assign a fresh sort to the equation instead.
+private def alignmentQuotient (level : Level) : Expr :=
+  let unitType := mkConst ``PUnit [level]
+  mkApp2 (mkConst ``Quot [level]) unitType
+    (mkLambda `a .default unitType (mkLambda `b .default unitType
+      (mkApp3 (mkConst ``Eq [level]) unitType (.bvar 1) (.bvar 0))))
+
+run_meta do
+  let concrete := alignmentQuotient Level.one
+  let general := alignmentQuotient (.param `_ir_u0)
+  let statement (domain : Expr) := withLocalDeclD `a domain fun a => do
+    mkForallFVars #[a] (← mkEq a a)
+  let prove (domain : Expr) := withLocalDeclD `a domain fun a => do
+    mkLambdaFVars #[a] (← mkEqRefl a)
+  let baseSource : Source := {
+    name := `concrete
+    statement := ← statement concrete
+    proof? := some (← prove concrete) }
+  let extra : Source := {
+    name := `general
+    statement := ← statement general
+    proof? := some (← prove general) }
+  let base ← translateInOrder #[baseSource]
+  let concurrent ← translateInOrder #[baseSource, extra] {} [`_ir_u0]
+  let enriched ← base.enrich #[extra] {} [`_ir_u0]
+  let empty ← translateInOrder #[]
+  let batch ← empty.enrich #[baseSource, extra] {} [`_ir_u0]
+  expect (batch.rejected.isEmpty && batch.problem.sig.tycons.size == 2 &&
+      batch.problem.sig.tycons[0]!.interp.value == base.problem.sig.tycons[0]!.interp.value)
+    "a later extra changed a sort introduced by an earlier extra"
+  expect (concurrent.problem.sig.tycons[0]!.interp.value != base.problem.sig.tycons[0]!.interp.value)
+    "control failed to exercise reifier widening"
+  expect (enriched.rejected.isEmpty && enriched.problem.sig.tycons.size == 2)
+    "general alignment equation was lost instead of receiving a fresh sort"
+  expect (enriched.problem.sig.tycons[0]!.interp.value == base.problem.sig.tycons[0]!.interp.value)
+    "alignment changed an existing quotient sort's Lean meaning"
+  let before ← ok (base.problem.toTPTP .tf0)
+  let after ← ok (enriched.problem.toTPTP .tf0)
+  expect ((before.text.splitOn "\n").find? (·.startsWith "tff(f0_") ==
+      (after.text.splitOn "\n").find? (·.startsWith "tff(f0_"))
+    "the forced collision changed a rendered base assertion"

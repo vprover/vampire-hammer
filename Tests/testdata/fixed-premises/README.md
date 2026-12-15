@@ -30,6 +30,26 @@ Unavailable feature switches are reported as `null`.
 outer `--deadline`. By default the runner uses 75% of the wall deadline,
 rounded down to at least one second.
 
+Use `--focused-search` to include the normal focused route. The runner
+then compares staging and proof-selector projection individually, keeping
+focused search enabled for both comparisons. Use
+`--disable irConstructorWitness` to test the effect of rewriting the goal
+with a selected constructor witness. Give the search more than one
+second so the tactic can enter the focused route. For example, the following
+command compares routes on the bundled Mathlib declarations.
+
+```sh
+python3 Tests/evaluate-premises.py --mathlib --focused-search --mode worklist \
+  --declarations Tests/testdata/fixed-premises/mathlib-declarations.json \
+  --deadline 24 --search-seconds 10
+```
+
+When the evaluator kills Lean at the wall deadline, Lean has no opportunity
+to report a tactic error. The JSONL field `active_stages_at_timeout` lists
+stages and routes whose start markers had no corresponding end marker in
+`timing.log`. An empty list means no open marker was recorded, as can happen
+during imports or with older builds.
+
 To add a case directly, write a Lean file importing `FixedPremiseEval`
 and use `fixed_premises [lemma, h] using referenceProof` in a theorem proof.
 For an existing theorem, use

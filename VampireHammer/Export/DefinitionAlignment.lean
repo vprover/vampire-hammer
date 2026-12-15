@@ -319,7 +319,8 @@ def definitionalInverses (facts : Array Lemma) : MetaM (Array Lemma) := do
   return added
 
 /-- The extension passed to `Auto.Monomorphization.monomorphize`. -/
-def extend (facts : Array Lemma) : MetaM (Array Lemma) := do
+def extend (facts : Array Lemma)
+    (discoverInverses : MetaM (Array Lemma) → MetaM (Array Lemma) := id) : MetaM (Array Lemma) := do
   let options ← getOptions
   let goalDefinitions := (vampire.goalDefinitions.get options).splitOn " "
     |>.filter (!·.isEmpty) |>.map String.toName |>.toArray
@@ -331,7 +332,7 @@ def extend (facts : Array Lemma) : MetaM (Array Lemma) := do
     else if vampire.alignInstantiatedDefinitions.get options then alignDefinitions facts
     else pure #[]
   let inverses ← if vampire.definitionalInverses.get options then
-    definitionalInverses facts else pure #[]
+    discoverInverses (definitionalInverses facts) else pure #[]
   return aligned ++ inverses
 
 end VampireHammer.Export.DefinitionAlignment

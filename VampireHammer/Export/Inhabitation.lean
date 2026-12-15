@@ -30,8 +30,8 @@ private def incompatibleResult (candidateType target : Expr) : MetaM Bool := do
   return left != right
 
 /-- Recover a value using existing locals, including functions omitted from
-the exported formulas. Search only their applications, with bounds on depth,
-arity and candidate attempts. Failed matches restore all metavariable state. -/
+the exported formulas. Applications and constructor witnesses share bounds on
+depth, arity and candidate attempts. Failed matches restore all metavariable state. -/
 partial def localDomainWitness (type : Expr) (candidates : Array Expr)
     (budget : IO.Ref Nat) (depth : Nat) : MetaM (Option Expr) := do
   let onlyFacts := vampire.onlyFacts.get (← getOptions)
@@ -51,7 +51,15 @@ partial def localDomainWitness (type : Expr) (candidates : Array Expr)
       return some (← instantiateMVars candidate)
     saved.restore
   if depth == 0 then return none
-  for candidate in candidates do
+  -- The carrier of a quotient need not occur as a rendered sort. For
+  -- example, a vertex v already witnesses Quot (Sym2.Rel V) via the pair
+  -- (v, v). Expose these constructors only at their actual result types
+  -- and let the same bounded search supply every argument.
+  let functions := match type.getAppFn, type.getAppArgs with
+    | .const ``Quot levels, #[α, r] => #[mkApp2 (mkConst ``Quot.mk levels) α r] ++ candidates
+    | .const ``Prod levels, #[α, β] => #[mkApp2 (mkConst ``Prod.mk levels) α β] ++ candidates
+    | _, _ => candidates
+  for candidate in functions do
     let candidateType ← whnf (← inferType candidate)
     unless candidateType.isForall do continue
     if ← incompatibleResult candidateType type then continue
@@ -147,6 +155,26 @@ def onlyExcludedProofs (roots : Array Expr) (keepNonemptyInstances : Bool := fal
       excluded := excluded.push id
   return excluded
 
+/-- Data fields of an actual structure or class value. Only callers with
+access to `value` may use these projections as witness candidates. -/
+def dataWitnessProjections (value type : Expr) (budget : IO.Ref Nat) : MetaM (Array Expr) := do
+  if (← budget.get) == 0 then return #[]
+  let .const name _ := type.getAppFn | return #[]
+  let env ← getEnv
+  unless (getStructureInfo? env name).isSome do return #[]
+  let mut fields := #[]
+  for field in getStructureFieldsFlattened env name true do
+    if (← budget.get) == 0 then break
+    budget.modify (· - 1)
+    let saved ← saveState
+    try
+      let projected ← mkProjection value field
+      unless ← isProp (← inferType projected) do fields := fields.push projected
+    catch error =>
+      saved.restore
+      if error.isInterrupt || error.isRuntime then throw error
+  return fields
+
 /-- Values that local declarations make available, as candidates for domain
 witnesses: the locals themselves, `Classical.choose` of local existentials,
 the values of local `Nonempty`/`Inhabited` instances, and the data fields of
@@ -154,7 +182,7 @@ local structure values. In `only` mode, a declared `Nonempty` instance contribut
 Both routes use these candidates. -/
 def localWitnessCandidates : MetaM (Array Expr) := do
   let mut localWitnesses := #[]
-  let mut projected := 0
+  let projections ← IO.mkRef 64
   for decl in (← getLCtx) do
     unless decl.isImplementationDetail do
       -- Unselected proof hypotheses must not supply hidden existential or
@@ -186,20 +214,7 @@ def localWitnessCandidates : MetaM (Array Expr) := do
       -- them as logical facts. Project their data fields from the actual
       -- local value, using metadata rather than mathematical names.
       unless ← isProp type do
-        let .const name _ := type.getAppFn | continue
-        let env ← getEnv
-        if (getStructureInfo? env name).isNone then continue
-        for field in getStructureFieldsFlattened env name true do
-          if projected >= 64 then break
-          projected := projected + 1
-          let saved ← saveState
-          try
-            let value ← mkProjection (mkFVar decl.fvarId) field
-            unless ← isProp (← inferType value) do
-              localWitnesses := localWitnesses.push value
-          catch error =>
-            saved.restore
-            if error.isInterrupt || error.isRuntime then throw error
+        localWitnesses := localWitnesses ++ (← dataWitnessProjections decl.toExpr type projections)
   return localWitnesses
 
 end VampireHammer.Export.Internal

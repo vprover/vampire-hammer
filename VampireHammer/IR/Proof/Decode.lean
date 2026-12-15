@@ -258,17 +258,21 @@ private partial def applySymbol (name : String) (args : List Raw) : ResolveM (Tm
   let k := if env.dialect.polymorphic then decl.tyParams else 0
   unless args.length ≥ k do
     fail s!"`{name}` expects {k} type arguments, got {args.length} arguments"
-  -- Vampire prints `c @ τ` unparenthesized, so `c @ τ != s` parses as
-  -- `c @ (τ != s)`: an equation in the last type position is one between
-  -- `c @ τ` and `s`.
-  if env.dialect.polymorphic && k > 0 && args.length == k then
-    let equation? : Option (Raw × Raw × Bool) := match args.getLast? with
+  -- Vampire can print type-applied constants without parentheses around
+  -- either side of an equation. The parser reads `c @ τ != d @ σ` as
+  -- `c @ (τ != d) @ σ`. Split after the last type argument and attach the
+  -- remaining application arguments to the right-hand side.
+  if k > 0 then
+    let equation? : Option (Raw × Raw × Bool) := match args[k - 1]? with
       | some (.eq τ s) => some (τ, s, false)
       | some (.neq τ s) => some (τ, s, true)
       | _ => none
     if let some (τ, s, negated) := equation? then
       if ← isTypeArgument τ then
-        return ← equation (.app (.sym name) (args.dropLast ++ [τ])) s negated
+        let rhs := match args.drop k with
+          | [] => s
+          | rest => .app s rest
+        return ← equation (.app (.sym name) (args.take (k - 1) ++ [τ])) rhs negated
   let tys ← if env.dialect.polymorphic then (args.take k).mapM resolveTy else pure fixed
   let rest ← (← regroupTypeArguments (args.drop k)).mapM resolve
   applyTyped (.const c tys) (decl.type.subst tys.toArray) rest
@@ -324,6 +328,11 @@ private partial def regroupTypeArguments (args : List Raw) : ResolveM (List Raw)
 
 private partial def resolveApp (head : Raw) (args : List Raw) : ResolveM (Tm × Ty) := do
   match head, args with
+  -- With a grouped left operand the parser can put an unparenthesized
+  -- right operand's arguments outside the equality: `(a) != c @ τ` reads
+  -- as `((a) != c) @ τ`. A proposition cannot itself take term arguments.
+  | .eq a b, _ :: _ => equation a (.app b args) false
+  | .neq a b, _ :: _ => equation a (.app b args) true
   | .sym n, _ => applySymbol n args
   | .connOp (some op), [a, b] => resolve (.conn op a b)
   | .connOp none, [a] => resolve (.not a)

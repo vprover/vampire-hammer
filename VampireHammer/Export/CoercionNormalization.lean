@@ -1,4 +1,6 @@
 import VampireHammer.Lemma
+import VampireHammer.Export.SearchBudget
+import VampireHammer.Export.ProjectionEvidence
 
 /-! Coercions of bundled objects in a normal form, with their laws.
 
@@ -18,10 +20,13 @@ brings that normal form to the instantiated problem:
   coerced through `MonoidHomClass` or directly) would split it into several;
 * every coercion `@DFunLike.coe F α (fun _ => β) _` or `@SetLike.coe A B _` of
   the problem gets its extensionality (`f = g ↔ ∀ x, f x = g x`) and the
-  injectivity of the coercion.
+  injectivity of the coercion;
+* observed registered coercions and projections can obtain the same laws
+  from a checked proof field of their receiver or from the sole data field
+  of their carrier structure.
 
-Mathlib is not imported here: its coercions and laws are found by name and are
-skipped when absent. The new facts carry checked proofs and are optional. -/
+The existing Mathlib extensionality lemmas and fallback laws are found by
+name and skipped when absent. Every new fact carries a checked proof. -/
 
 register_option vampire.normalizeCoercions : Bool := {
   defValue := true
@@ -30,7 +35,7 @@ register_option vampire.normalizeCoercions : Bool := {
 
 register_option vampire.coercionLaws : Bool := {
   defValue := true
-  descr := "Add extensionality and coercion injectivity for each bundled coercion of the problem"
+  descr := "Add checked injectivity and pointwise extensionality laws for observed coercions and structure projections"
 }
 
 namespace VampireHammer.Export.CoercionNormalization
@@ -194,7 +199,7 @@ private def coercions (facts : Array Lemma) : MetaM (Array Expr) := do
 
 /-- `∀ f g, f = g ↔ …` from an extensionality lemma `ext_iff {f g}`, and
 `∀ f g, ⇑f = ⇑g → f = g` from `coe_injective`, for one coercion. -/
-private def laws (coercion : Expr) : MetaM (Array Lemma) := do
+private def laws (coercion : Expr) (evidenceBudget : Export.SearchBudget) : MetaM (Array Lemma) := do
   let env ← getEnv
   let arguments := coercion.getAppArgs
   let (extName, injectiveName) := if coercion.isAppOf `DFunLike.coe then
@@ -209,7 +214,12 @@ private def laws (coercion : Expr) : MetaM (Array Lemma) := do
         found := found.push ⟨⟨← mkLambdaFVars #[f, g] proof, ← mkForallFVars #[f, g] type,
           .leaf s!"{lawLabelPrefix}extensionality of {coercion}"⟩, #[]⟩
       catch _ => pure ()
-    if env.contains injectiveName then
+    let evidence ← evidenceBudget.run (ProjectionEvidence.injectivity? coercion)
+    if let some law := evidence.join then
+      found := found.push { law with deriv := .leaf s!"{lawLabelPrefix}injectivity of {coercion}" }
+    -- Retain the established law if the optional dictionary inspection
+    -- cannot finish in its budget or cannot see the proof through the receiver.
+    else if env.contains injectiveName then
       try
         let premise ← mkEq (mkApp coercion f) (mkApp coercion g)
         let statement ← mkArrow premise (← mkEq f g)
@@ -224,14 +234,131 @@ private def laws (coercion : Expr) : MetaM (Array Lemma) := do
       catch _ => pure ()
     return found
 
+private theorem pointwiseOfInjective {A : Sort u} {ι : Sort v} {B : ι → Sort w}
+    (f : A → (i : ι) → B i) (injective : Function.Injective f) (x y : A) :
+    x = y ↔ ∀ i, f x i = f y i :=
+  ⟨fun h i => congrArg (fun z => f z i) h, fun h => injective (funext h)⟩
+
+/-- The equality law for an observed map that is definitionally the sole data
+field of a structure. Lean's constructor equality discards its proof fields. -/
+private def projectionInjectivity? (function : Expr) : MetaM (Option Lemma) := withNewMCtxDepth do
+  let .forallE _ domain result _ ← whnfR (← inferType function) | return none
+  if result.hasLooseBVars then return none
+  let type ← whnfR domain
+  let .const name levels := type.getAppFn | return none
+  let env ← getEnv
+  unless !Lean.isClass env name && (getStructureInfo? env name).isSome do return none
+  let some ctor := getNonRecStructureCtor? env name | return none
+  let equalityName := mkInjectiveEqTheoremNameFor ctor.name
+  withLocalDeclD `x domain fun x => withLocalDeclD `y domain fun y => do
+    let fields (value : Expr) := (Array.range ctor.numFields).map (fun i => mkProj name i value)
+    let left := fields x
+    let right := fields y
+    let data ← left.filterM fun field => return !(← isProof field)
+    let #[field] := data | return none
+    unless ← isDefEq field (mkApp function x) do return none
+    let parameters := type.getAppArgs.extract 0 ctor.numParams
+    let constructorEquality := mkAppN (mkConst equalityName levels) (parameters ++ left ++ right)
+    let premise ← mkEq (mkApp function x) (mkApp function y)
+    let conclusion ← mkEq x y
+    let proof ← withLocalDeclD `h premise fun h => do
+      let evidence ← mkEqMPR constructorEquality h
+      let evidence ← mkExpectedTypeHint evidence conclusion
+      mkLambdaFVars #[x, y, h] evidence
+    Meta.check proof
+    let statement ← mkForallFVars #[x, y] (← mkArrow premise conclusion)
+    return some ⟨⟨proof, statement,
+      .leaf s!"{lawLabelPrefix}projection injectivity of {function}"⟩, #[]⟩
+
+/-- Recover pointwise extensionality from checked dictionary evidence when its
+observed result is a function. Scalar-valued projections need only injectivity. -/
+private def pointwiseLaw? (function : Expr) (injective : Lemma) : MetaM (Option Lemma) := do
+  let .forallE _ domain result _ ← whnfR (← inferType function) | return none
+  if result.hasLooseBVars then return none
+  let .forallE .. ← whnfR result | return none
+  withLocalDeclD `x domain fun x => withLocalDeclD `y domain fun y => do
+    let evidence ← mkAppM ``pointwiseOfInjective #[function, injective.proof, x, y]
+    let statement ← mkForallFVars #[x, y] (← inferType evidence)
+    let proof ← mkLambdaFVars #[x, y] evidence
+    Meta.check proof
+    return some ⟨⟨proof, statement,
+      .leaf s!"{lawLabelPrefix}pointwise extensionality of {function}"⟩, #[]⟩
+
+/-- Coercion metadata gives the input position for registered functions.
+For raw projections the receiver is itself the input, or supplies proofs for
+an immediately following input. -/
+private def observedArities (env : Environment) (coercions : NameMap CoeFnInfo) (name : Name) : Array Nat :=
+  if let some info := coercions.find? name then
+    match info.type with
+    | .coeSort => #[]
+    | _ => if info.numArgs == info.coercee + 1 then #[info.coercee] else #[]
+  else if name == ``CoeFun.coe || name == ``CoeTC.coe then #[3]
+  else match env.getProjectionFnInfo? name with
+    | some info =>
+      let receiverHasOtherFields : Bool := match env.find? info.ctorName with
+        | some (.ctorInfo ctor) => ctor.numFields > 1
+        | _ => false
+      if info.fromClass then
+        if receiverHasOtherFields then #[info.numParams + 1] else #[]
+      else if receiverHasOtherFields then #[info.numParams, info.numParams + 1]
+      else #[info.numParams]
+    | none => #[]
+
+/-- Collect partial applications of observed coercions and direct projections.
+The observed spelling remains in the laws so it can meet the original facts. -/
+private def observedProjectionLaws (facts : Array Lemma) (handled : Array Expr) : MetaM (Array Lemma) := do
+  let budget ← Export.SearchBudget.create 768
+  let laws ← IO.mkRef (#[] : Array Lemma)
+  discard <| budget.run do
+    let env ← getEnv
+    let coercions := coeExt.getState env
+    let lctx ← getLCtx
+    let seen ← IO.mkRef ({} : Std.HashSet Expr)
+    let finished : MetaM Bool := do
+      return (← seen.get).size >= 24 || (← laws.get).size >= 8
+    for fact in facts do
+      if ← finished then break
+      unless fact.params.isEmpty do continue
+      let _ ← Meta.transform fact.type (pre := fun e => do
+        if ← finished then return .done e
+        unless e.isApp do return .continue e
+        let .const name _ := e.getAppFn | return .continue e
+        for arity in observedArities env coercions name do
+          if ← finished then break
+          if e.getAppNumArgs <= arity then continue
+          let function := mkAppN e.getAppFn (e.getAppArgs.extract 0 arity)
+          if function.hasMVar || function.hasAnyFVar (fun id => !lctx.contains id) ||
+              handled.contains function || (← seen.get).contains function then continue
+          seen.modify (·.insert function)
+          let injective ← try
+            match ← ProjectionEvidence.injectivity? function with
+            | some evidence => pure (some evidence)
+            | none => projectionInjectivity? function
+          catch error =>
+            if error.isInterrupt || error.isRuntime then throw error
+            pure none
+          let some injective := injective | continue
+          let extensional ← try pointwiseLaw? function injective catch error =>
+            if error.isInterrupt || error.isRuntime then throw error
+            pure none
+          for law in #[injective] ++ extensional.toArray do
+            let law ← law.instantiateMVars
+            if law.type.hasMVar || law.proof.hasMVar then continue
+            trace[vampire] "Coercion law: {law.type}"
+            laws.modify (·.push law)
+        return .continue e)
+  laws.get
+
 /-- Extensionality and coercion injectivity for the coercions of the facts. -/
 def coercionLaws (facts : Array Lemma) : MetaM (Array Lemma) := do
   let mut found := #[]
-  for coercion in ← coercions facts do
-    for law in ← laws coercion do
+  let handled ← coercions facts
+  let evidenceBudget ← Export.SearchBudget.create 768
+  for coercion in handled do
+    for law in ← laws coercion evidenceBudget do
       trace[vampire] "Coercion law: {law.type}"
       found := found.push law
-  return found
+  return found ++ (← observedProjectionLaws facts handled)
 
 /-- The extension passed to `Auto.Monomorphization.monomorphize`. -/
 def extend (facts : Array Lemma) : MetaM (Array Lemma) := do

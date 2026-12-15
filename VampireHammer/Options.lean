@@ -14,7 +14,17 @@ register_option vampire.onlyFacts : Bool := {
 
 register_option vampire.cache : Bool := {
   defValue := true
-  descr := "Reuse completed kernel-checked Lean proofs from a bounded in-memory cache in this Lean process"
+  descr := "Reuse completed kernel-checked Lean proofs from the proof caches"
+}
+
+register_option vampire.diskCache : Bool := {
+  defValue := true
+  descr := "Reuse checked proofs across Lean processes; false keeps only the in-memory cache"
+}
+
+register_option vampire.cacheDir : String := {
+  defValue := ""
+  descr := "Directory for persistent proof entries; empty uses the project-local .lake/vampire-proof-cache"
 }
 
 /-- Base path for the generated TF0 input and raw process artifacts. Vampire
@@ -202,6 +212,16 @@ register_option vampire.timeLimit : Nat := {
 register_option vampire.focusedSearch : Bool := {
   defValue := true
   descr := "Try local and specialized premises with a one-second search before widening the premise set"
+}
+
+register_option vampire.irStagedExport : Bool := {
+  defValue := true
+  descr := "Try a reduced export and targeted checked enrichment before retrying costly focused preprocessing"
+}
+
+register_option vampire.irStagedExportHeartbeats : Nat := {
+  defValue := 3000
+  descr := "Lean heartbeat checkpoint for focused export before staging (0 disables the checkpoint)"
 }
 
 register_option vampire.deferInhabitants : Bool := {

@@ -37,24 +37,37 @@ example (p q : α → Prop) (a : α) (h₁ : ∀ x, p x → q x) (h₂ : p a) : 
   vampire [h₁, h₂]
 ```
 
-Use `vampire [*]` or just `vampire` for all local hypotheses, and
-`vampire only [h₁, h₂, lemma]` to restrict the tactic to the supplied facts,
-without automatically added library lemmas, structure and typeclass laws,
-constructor facts and Boolean facts. Per-call settings include
+Use `vampire [*]` or just `vampire` for all local hypotheses. Use
+`vampire only [h₁, h₂, lemma]` to select the premises yourself. The export can
+still use evidence carried by the data in those premises. For example, if
+`codec` contains a proof that `codec.encode` is injective, `vampire only [h]`
+can use `h : codec.encode a = codec.encode b` to prove `a = b`.
+Per-call settings include
 `(unfold := [f])`, `(defeq := [f])` and any option as `(name := value)`, for
 example `(timeLimit := 20)` for `vampire.timeLimit`.
 
 The tactic translates the problem into a rank-1 polymorphic IR and exports it
-to TPTP (TF0, TF1, TH0 or TH1). The native rendering, a ground variant and the
-first-order encoding of a higher-order problem are searched concurrently; the
-first proof that replays is used. The default search allowance is 10 seconds
-per attempt. Translation and reconstruction also use Lean's heartbeat budget.
+to TPTP (TF0, TF1, TH0 or TH1). By default the tactic searches available
+renderings concurrently and uses the first proof that replays. Sequential
+searches share the default 10-second solver allowance. Concurrent searches
+can each use the remaining allowance. Translation and reconstruction use
+Lean's heartbeat budget.
 See [tactic options](docs/TACTIC_OPTIONS.md) for configuration.
+
+When a focused export is expensive, the tactic can send Vampire a smaller
+problem first. If Vampire finds a model, the tactic can retry with checked
+instances of the selected premises or typing facts that connect dependent
+binders. Enable `trace.vampire.routes` to see which input produced a proof.
+See the [export guide](docs/EXPORT.md#routes).
 
 `vampire_export` logs the TPTP problems without searching. Set
 `vampire.outputPath` to retain the input and prover output, or `trace.vampire`
 for diagnostics. Set `vampire.executable` to use another certificate-emitting
 Vampire build.
+
+`vampire` can reuse a checked proof when Lean re-elaborates a declaration.
+See the [proof cache options](docs/TACTIC_OPTIONS.md#proof-cache) for where
+entries are stored and how to run with a cold cache.
 
 ## Further information
 

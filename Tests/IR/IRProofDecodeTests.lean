@@ -656,3 +656,90 @@ run_meta do
     let a := (flat.steps.find? (·.name == name)).get!
     let b := (nested.steps.find? (·.name == name)).get!
     expect (a.formula == b.formula) s!"{name} decodes differently when flattened"
+
+/- Vampire also leaves type-applied constants unparenthesized on both
+sides of equality. Exercise the exact printed shape and replay the
+negated reflexive goal to a kernel-checked theorem. -/
+private def replayFlatEquality (goal : Expr) (type : String) : MetaM Expr := do
+  let t ← translate #[{ name := `goal, role := .negatedConjecture, statement := mkNot goal }]
+  expect t.rejected.isEmpty "the equality goal was rejected"
+  let output ← ok (t.problem.toTPTP .th1)
+  let stdout := r#"
+% SZS output start Proof for unknown
+thf(f1,negated_conjecture,(
+  ~ (c0_nil @ DATA_SORT = c0_nil @ DATA_SORT)),
+  file('<stdin>','f0_goal')).
+thf(f2,plain,(
+  c0_nil @ DATA_SORT != c0_nil @ DATA_SORT),
+  inference(flattening,[],[f1])).
+thf(f3,plain,(
+  $false),
+  inference(trivial_inequality_removal,[],[f2])).
+% SZS output end Proof for unknown
+"#
+  let stdout := stdout.replace "DATA_SORT" type
+  let proof ← ok (← decodeProof t.problem output stdout)
+  let groupedLeft := stdout.replace s!"c0_nil @ {type} != c0_nil @ {type}"
+    s!"(c0_nil @ {type}) != c0_nil @ {type}"
+  let grouped ← ok (← decodeProof t.problem output groupedLeft)
+  expect (grouped.steps.map (·.formula) == proof.steps.map (·.formula))
+    "grouping the equality's left operand changed the decoded proof"
+  proof.validate t.problem
+  withLocalDeclD `negatedGoal (mkNot goal) fun h => do
+    let fact := { t.problem.facts[0]! with proof? := some h }
+    let problem := { t.problem with facts := #[fact] }
+    let falseProof ← Replay.replay problem output proof
+    mkApp2 (mkConst ``Classical.byContradiction) goal <$> mkLambdaFVars #[h] falseProof
+
+private structure BoxWithInhabited (α : Type) where
+  value : α
+
+private instance [Inhabited α] : Inhabited (BoxWithInhabited α) := ⟨⟨default⟩⟩
+
+run_meta do
+  let goal ← elabProp `(([] : List (BoxWithInhabited Nat)) = [])
+  let value ← instantiateMVars (← replayFlatEquality goal "(t1_BoxWithInhabited @ t2_Nat)")
+  expect (!value.hasSorry) "the equality replay contains sorry"
+  addDecl (.thmDecl { name := `irReplayFlatEquality, levelParams := [], type := goal, value })
+
+-- Classical choice can use the proof stored in a NonemptyType parameter.
+-- It cannot produce a default for an empty type supplied as an argument.
+run_meta do
+  let goal ← elabProp `(([] : List (BoxWithInhabited Empty)) = [])
+  let result ← observing (replayFlatEquality goal "(t1_BoxWithInhabited @ t2_Empty)")
+  match result with
+  | .error error =>
+    expect (contains (← error.toMessageData.toString) "no `Nonempty` instance")
+      "the empty type should be rejected during replay"
+  | .ok _ => throwError "IR proof test failed: replay assumed Empty was nonempty"
+
+/- Vampire prints unapplied negation without parentheses in THF application
+spines, including inside typed certificate data. Prefix negation still
+denotes an ordinary formula. -/
+run_meta do
+  let text := "
+thf(f1, plain, (f @ ~ @ x)).
+thf(f2, plain, (f @ x @ ~ @ y)).
+thf(f3, plain, (~ @ x)).
+thf(f4, plain, (f @ ~ ~ x)).
+"
+  let items ← ok (← parseVampireTSTPText "" text) >>= fun file => ok (Proof.items file)
+  match items with
+  | #[.formula "f1" _ (.app (.sym "f") [.connOp none, .sym "x"]) _,
+      .formula "f2" _ (.app (.sym "f") [.sym "x", .connOp none, .sym "y"]) _,
+      .formula "f3" _ (.app (.connOp none) [.sym "x"]) _,
+      .formula "f4" _ (.app (.sym "f") [.not (.not (.sym "x"))]) _] => pure ()
+  | _ => throwError "IR proof test failed: unexpected THF negation/application structure"
+
+/- Vampire's FOOL certificates sometimes label a typed conditional term
+as FOF formula data. Parse its compound condition without changing the
+ordinary formula or FOF terms in the surrounding certificate. -/
+run_meta do
+  let text := "
+tff(f1, plain, p,
+  inference(example, [terms($fot(a), $fot($ite(p & ~q, a, b)), $fot(b))], [])).
+"
+  let items ← ok (← parseVampireTSTPText "" text) >>= fun file => ok (Proof.items file)
+  match items with
+  | #[.formula "f1" "plain" (.sym "p") _] => pure ()
+  | _ => throwError "IR proof test failed: unexpected FOOL certificate structure"

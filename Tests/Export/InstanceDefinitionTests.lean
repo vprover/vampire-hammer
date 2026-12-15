@@ -35,3 +35,44 @@ theorem low_lt_x : Val.Low < Val.X := by vampire
 
 end Val
 
+open Lean Elab Command Meta
+open VampireHammer.IR
+
+namespace InstanceDefinitionEquations
+
+private def namespacedOperation.helper (n : Nat) := n + 1
+private def namespacedOperation (n : Nat) := namespacedOperation.helper n
+
+def recursiveOperation : Nat → Nat
+  | 0 => 0
+  | n + 1 => recursiveOperation n + 1
+
+mutual
+  private def recursiveEven : Nat → Bool
+    | 0 => true
+    | n + 1 => recursiveOdd n
+  private def recursiveOdd : Nat → Bool
+    | 0 => false
+    | n + 1 => recursiveEven n
+end
+
+run_cmd liftTermElabM do
+  let env ← getEnv
+  let some #[equation@(.definition _)] := Instances.existingEquations? env ``namespacedOperation
+    | throwError "expected the defining equation through the namespaced helper"
+  let (proof, statement) ← equation.instantiate
+  unless ← isDefEq (← inferType proof) statement do
+    throwError "the namespaced helper equation did not typecheck"
+  for name in #[``recursiveOperation, ``recursiveEven, ``recursiveOdd] do
+    if let some equations := Instances.existingEquations? env name then
+      if equations.any (fun | .definition _ => true | .theorem _ => false) then
+        throwError "unexpected raw defining equation for {name}"
+
+run_cmd liftTermElabM do
+  let some #[_, _] ← getEqnsFor? ``recursiveOperation
+    | throwError "expected Lean to generate both constructor equations"
+  let some #[.theorem _, .theorem _] := Instances.existingEquations? (← getEnv) ``recursiveOperation
+    | throwError "expected both realized constructor equations"
+
+end InstanceDefinitionEquations
+

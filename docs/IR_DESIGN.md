@@ -92,6 +92,13 @@ type arguments. A global constant is universe-polymorphic only if its type
 parameters' sorts determine all of its levels; otherwise it is keyed by its
 concrete levels. A parameter that stays undetermined keeps its original name.
 
+When specializing a selected premise, the exporter also compares compound
+universe expressions with occurrences of the same constant in the goal and
+ground facts. For example, `Ordinal.lift_id'` can supply `Ordinal.lift_id`
+when the two levels of the observed lift coincide. A bounded search accepts
+a substitution when the entire universe argument list matches and applies
+it to both the premise statement and its proof.
+
 TF1/TH1 proof steps are polymorphic over all of `$tType` at once, while Lean's
 types live in universes, and replay instantiates type parameters as
 `NonemptyType.{0}`. A problem whose sorts are all in `Type` is searched and
@@ -141,6 +148,12 @@ the IR statement, which replay will rely on. A fact that fails the check is
 retried with `ite` as an atom: the built-in re-synthesizes the `Decidable`
 instance. If it still fails, the fact is reported as rejected.
 
+When an application has incompatible IR argument sorts, the exporter can
+retry that fact with local type checks. It represents the problematic
+subterm by an atom with a Lean interpretation and rechecks the enclosing
+fact. This can preserve an equality or equivalence that Vampire can use even
+when its operands involve different representations of a dependent type.
+
 ## TPTP dialects
 
 `Problem.toTPTPAuto` chooses the most restrictive dialect that works: TF0, TF1,
@@ -170,6 +183,9 @@ it builds it:
 
 * Leading `$tType` binders become a step's type parameters. Type quantifiers
   anywhere else are rejected, as rank 1 requires.
+* Vampire can print an equality between two type applications as
+  `c @ A != d @ B`. The decoder uses the symbols' declared types to recover
+  the two operands and checks that they have the same type before replay.
 * Symbols Vampire declares itself (`sK0`, `spl…`, `db0`, `vLAM`, …) become
   constants with `interp := none`. Their kind and introducing step come from
   `new_symbols(kind, […])`. Replay must bind them; `Proof/Validate` binds them
@@ -196,16 +212,26 @@ layers. Without a fact list it uses `[*]`; `vampire only` restricts it to the
 listed facts (`vampire.onlyFacts`), and any other `(name := value)` sets the
 option `vampire.name` for the call.
 
+Goal preparation can expose a defined, universally quantified property of
+a composite map when it finds the same property among the selected facts
+for every stage. It checks the expanded goal by definitional equality and
+introduces the checked component proofs alongside the ordinary goal binders.
+The original hints remain available for collection.
+[Composition laws](../VampireHammer/Export/CompositionLaws.lean)
+
 * **Base** (`VampireHammer/Premise.lean`): the negated goal,
   the hypotheses introduced from the goal by goal preparation (always), the local hypotheses (`*`), explicit hints, the definitional equations of
   `defeq` definitions (`getEqnsFor?`, or the unfolding equation of a
   non-recursive definition), and the definitions in `unfold`, unfolded
-  everywhere in dependency order. A hint is elaborated once and classified:
+  everywhere in dependency order. Collection classifies each hint by its
+  elaborated type.
   * a proposition becomes a premise;
   * `Nonempty α`/`Inhabited α`, possibly under binders, becomes an inhabitant
     of `α`, which replay can use for a sort without an instance;
   * anything else becomes a data hint, for the enrichment's data witnesses
-    and coercion bridges.
+    and coercion bridges. A selected structure value with resolved type
+    parameters can additionally contribute its direct data fields as
+    replay witnesses. The field scan skips proofs, types and functions.
 
   A global theorem is used as its polymorphic constant. Leftover
   metavariables are universally quantified, and leftover universe
@@ -437,8 +463,13 @@ The prover does not see definitional unfoldings either. Over the ground facts
   of the heterogeneous wrappers (`a + b` at `instHAdd` to `Add.add a b`) are
   not exported.
 
-The problem is then translated again with the new facts, so that all share
-one signature.
+Each variant extends its existing reifier state. The accepted facts,
+including the negated goal, form the initial prefix, also after
+monomorphization. The reifier freezes the interpretations of declarations
+in that prefix and after each accepted addition. An incompatible widening
+can allocate a fresh declaration. Each new fact passes the ordinary IR
+type and Lean round-trip checks. A failure to render the extended problem
+falls back to the original variant. [Alignment regressions](../Tests/IR/IRTranslationTests.lean)
 
 ### Sets
 
@@ -586,9 +617,13 @@ has no TF1 encoding.
    or by an `@[ext]` lemma (`extensionality?`), and each branch is proved
    recursively. Up to depth 2.
 
-In the case of an empty type, `EmptyDomains` also rewrites every local
-function out of that type to the canonical `fun y => (empty y).elim`, since
-all such functions are equal; `P f` and `P g` then become the same statement.
+When the domain is empty, `EmptyDomains` can prove equality between any
+two ordinary functions on it by function extensionality. For a
+function-valued collection with an `EmptyCollection` instance it rewrites
+the function to `∅`, which lets library lemmas about empty collections
+apply. Otherwise it uses `fun y => (empty y).elim`. Thus `P f` and
+`P g` can become the same statement. The instance lookup is cached by
+type within the simplification and shares a bounded heartbeat allowance.
 A term of a type that has a single value once the domain is empty (a `Unique`
 instance: `List α`, `Option α`, `Finset α`) is rewritten to `default`, so `l`
 and `[]` meet. An empty subtype `{x // q x}` (`↥s`) gives `q x = False`, and
@@ -665,7 +700,19 @@ options forced in every worker.
   nonempty if a `Nonempty` instance can be synthesized, a hint gives an
   element, or an element can be built from the local context or the
   problem's own rendered symbols (such as `@Prod.mk (α → β) Nat` with a
-  local `f : α → β`), also through functions. Each sort gets its own search
+  local `f : α → β`), also through functions. For a polymorphic sort
+  constructor whose instance requires an `Inhabited` parameter, replay can
+  derive that dictionary from the parameter's `NonemptyType` proof.
+  A bundled carrier may reach replay in the normalized form
+  `{x // s.contains x}` even though Lean registered the instance at `↥s`.
+  Replay tries the coerced sorts of up to eight local data values occurring
+  in the original or reduced type. Lean must check that the carrier is
+  definitionally equal to the interpreted sort and that the recovered
+  proof establishes `Nonempty` of that sort. A registered `Inhabited`
+  instance can supply this proof through typeclass synthesis. Carriers
+  with a `One` instance, such as a subgroup, can also supply `1`. A
+  genuinely empty subtype can still block replay.
+  Each sort gets its own search
   budget. Any other sort, such as a class
   type `HAppend(T0, T1, T2)` from an instance argument, becomes a plain
   `Type`-valued local. Replay never assumes such a sort is inhabited; a proof
@@ -818,6 +865,11 @@ Open issues:
 * `fool_elimination` currently falls back to `grind` on the IR route when the
   eliminated symbol's orientation differs from the parent's. The fallback
   succeeds, but a direct transport would be cheaper.
+* Vampire can print negation as a higher-order argument, as in
+  `f @ ~ @ x`. The bundled parser reads this as `(f @ (~)) @ x`.
+  It also accepts `$fot($ite(...))` in certificate annotations whose
+  conditional contains a TFF formula. The decoder and Lean replay still
+  check the resulting proof steps. [Parser regressions](../Tests/IR/IRProofDecodeTests.lean)
 * Connective grouping follows the former lean-auto decoder: unparenthesized chains
   are right-associated in formula steps, while `|` chains stay left-nested in
   the clause phase. Parentheses are kept (`Raw.chain`).

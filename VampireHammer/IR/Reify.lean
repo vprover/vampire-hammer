@@ -57,6 +57,9 @@ structure ReifyConfig where
   opaqueSets : Bool := true
   /-- Sorts do not depend on instance arguments (`vampire.irEraseInstanceSorts`). -/
   erasedInstances : Bool := false
+  /-- Check individual application types before committing to their structural
+  translation. Used only when a fully reified fact fails the IR type checker. -/
+  checkApplications : Bool := false
   deriving Inhabited
 
 structure ReifyContext where
@@ -82,6 +85,9 @@ structure ReifyState where
   typeSchemas : Std.HashMap (Name × List Level × Bool) (Option Ty) := {}
   /-- Global constants without a polymorphic IR signature. -/
   rejectedGlobals : Std.HashSet SymKey := {}
+  /-- Existing declarations retained verbatim while enriching a checked problem. -/
+  frozenTycons : Nat := 0
+  frozenConsts : Nat := 0
   deriving Inhabited
 
 abbrev ReifyM := ReaderT ReifyContext (StateRefT ReifyState MetaM)
@@ -142,6 +148,18 @@ where
       else (k, levelParams.all s.params.contains)
     | .mdata _ e, k, s => go e k s
     | _, k, s => (k, levelParams.all s.params.contains)
+
+/-- A named quotient relation determined entirely by its type parameters.
+Local relations and relations with term indices retain the opaque encoding. -/
+private def quotientRelation? (relation : Expr) : MetaM (Option (ConstantInfo × Array Expr)) := do
+  let relation := relation.consumeMData
+  let .const name _ := relation.getAppFn | return none
+  let args := relation.getAppArgs
+  if args.isEmpty then return none
+  let info ← getConstInfo name
+  let (arity, determined) := typeParamPrefix info.type info.levelParams
+  unless determined && args.size == arity do return none
+  return some (info, args)
 
 /-- The universe parameters occurring in the sorts of the leading type binders
 of `type`: the type arguments determine them. -/
@@ -292,6 +310,7 @@ private def sameSort (key : Expr) (arity : Nat) : ReifyM Expr := do
       -- Keep the more general key as the sort's meaning: it also interprets
       -- the ground uses, whose levels are re-inferred.
       if ← moreGeneral key existing then
+        if id < (← get).frozenTycons then continue
         let levelParams := (collectLevelParams {} key).params.toList
         modify fun s => { s with
           sig := { s.sig with tycons := s.sig.tycons.modify id fun decl =>
@@ -363,6 +382,7 @@ private def sameAtom (key : Expr) (tyParams : Nat) : ReifyM Expr := do
       isDefEq (← generic existing) (← generic key)
     unless same do continue
     if ← moreGeneral key existing then
+      if id < (← get).frozenConsts then continue
       modify fun s => { s with
         sig := { s.sig with consts := s.sig.consts.modify id fun decl =>
           { decl with interp := some (atomInterp key) } }
@@ -429,6 +449,17 @@ private def withBound (name : Name) (bi : BinderInfo) (domain : Expr) (ty : Ty)
   withLocalDecl name bi domain fun x =>
     withReader (fun c => { c with bound := c.bound.push x.fvarId!, boundTys := c.boundTys.push ty })
       (k x)
+
+/-- Report an inconsistent application early enough for the caller's
+structural or interpreted-atom fallback to run. The whole-fact checker still
+validates the final problem. -/
+private def validateApplication (term : Tm) : ReifyM Tm := do
+  let ctx ← read
+  if ctx.config.checkApplications then
+    if let .error reason := (← get).sig.inferTm ctx.tyVars.size ctx.boundTys.reverse.toList term then
+      unsupported m!"{reason}"
+  return term
+
 
 mutual
 
@@ -510,13 +541,29 @@ partial def reifyType (e : Expr) : ReifyM Ty := do
     unless ctx.config.opaqueSets && e.isAppOf `Set do
       if let .forallE _ d b _ ← whnfD e then
         unless b.hasLooseBVars do return .arrow (← reifyType d) (← reifyType b)
+    if e.isAppOfArity ``Quot 2 then
+      return ← withFallback (quotientType e.appArg!) (atomType e)
     match e.getAppFn with
     | .const n ls => withFallback (globalType n ls e.getAppArgs) (atomType e)
     | _ => atomType e
 
+/-- A quotient by a global relation applied only to type parameters has a
+structural schema. Build it at the relation's formal parameters so that
+`Sym2 (α × β)` and `Quot (Sym2.Rel (α × β))` use the same unary constructor.
+The relation determines the carrier, here `(α × β) × (α × β)`. -/
+partial def quotientType (relation : Expr) : ReifyM Ty := do
+  let some (info, args) ← quotientRelation? relation | unsupported m!"opaque quotient relation"
+  let id ← forallBoundedTelescope info.type args.size fun params _ => do
+    let head := mkConst info.name (info.levelParams.map .param)
+    let body ← mkAppM ``Quot #[mkAppN head params]
+    let (key, levelParams) ← canonicalKey (params.map (·.fvarId!)) body
+    tyconId (.expr key) fun _ =>
+      pure { name := s!"Quot_{info.name}", arity := args.size, interp := { levelParams, value := key } }
+  return .con id (← args.toList.mapM reifyType)
+
 /-- Translate a type definition at its formal parameters before instantiating
 its IR schema. For example, `WithTop α` has schema `Option α`. A type family
-whose body needs an opaque sort, such as a quotient by a relation, keeps its
+whose body needs an opaque sort, such as a quotient by a local relation, keeps its
 own constructor. Otherwise the same family would acquire different arities
 at `F α` and `F (α × β)`. A definition without parameters (`ZFSet`,
 `Stmt' := TM2.Stmt (fun _ => Γ') Λ' (Option Γ')`) has no arity to keep:
@@ -659,6 +706,9 @@ partial def erasedInstanceSort? (e : Expr) : ReifyM (Option Ty) := do
       reifyType (.fvar x))
     if let (some ref, some insts) := (ctx.annotations?, insts?) then
       ref.modify (·.push (ty, insts))
+    -- Keep replay's default interpretations of the base sorts when enriching.
+    -- Explicit declaration annotations above are still recorded for new facts.
+    if id < (← get).frozenTycons then return some ty
     -- The instances of a ground occurrence, for occurrences without annotation.
     let instances := positions.map (args[·]!)
     if instances.all fun inst => !inst.hasExprMVar &&
@@ -728,7 +778,9 @@ partial def atomType (e : Expr) : ReifyM Ty := do
 /-- Translate a Lean term (including propositions). -/
 partial def reifyTerm (e : Expr) : ReifyM Tm := do
   let e := e.consumeMData
-  withFallback (structuralTerm e) (atomTerm e)
+  withFallback (do
+    let term ← structuralTerm e
+    if e.isApp then validateApplication term else pure term) (atomTerm e)
 
 partial def structuralTerm (e : Expr) : ReifyM Tm := do
   match e with
@@ -768,6 +820,13 @@ partial def termsInType (t : Expr) : MetaM (Array Expr) := do
     if ← isProof t then return #[]
     if (← isClass? (← inferType t)).isSome then return #[]
     return #[t]
+  -- Keep applications such as `List.reverse` structural at a quotient sort.
+  -- Its named relation is part of the sort. Its arguments can still carry
+  -- term indices, as can the carrier.
+  if t.isAppOfArity ``Quot 2 then
+    if let some (_, args) ← quotientRelation? t.appArg! then
+      return ← args.foldlM (fun acc a => return acc ++ (← termsInType a))
+        (← termsInType t.appFn!.appArg!)
   match t with
   | .app .. => t.getAppArgs.foldlM (fun acc a => return acc ++ (← termsInType a)) #[]
   | _ => return #[]
@@ -859,8 +918,8 @@ partial def reifyApp (e : Expr) : ReifyM Tm := do
         let tys ← (args.extract 0 decl.tyParams).toList.mapM reifyType
         let rest ← (args.extract decl.tyParams args.size).mapM reifyTerm
         expectArrows (decl.type.subst tys.toArray) rest.size e
-        return Tm.mkAppN (.const id tys) rest)
-      (prefixAtom fn args 1)
+        validateApplication (Tm.mkAppN (.const id tys) rest))
+      (prefixAtom fn args (if (← read).config.checkApplications then 0 else 1))
   | .lam .. => reifyTerm e.headBeta
   | _ =>
     -- Bound variables, local constants and other heads: translate the head on
@@ -890,7 +949,7 @@ partial def prefixAtom (fn : Expr) (args : Array Expr) (k : Nat) : ReifyM Tm := 
       let ctx ← read
       if let .ok ty := (← get).sig.inferTm ctx.tyVars.size ctx.boundTys.reverse.toList head then
         expectArrows ty rest.size (mkAppN fn args)
-      return Tm.mkAppN head rest)
+      validateApplication (Tm.mkAppN head rest))
     (prefixAtom fn args (k + 1))
 
 /-- `@f τ… inst… x…` with closed instance arguments as the symbol
@@ -1069,13 +1128,21 @@ partial def atomTerm (e : Expr) (liftData : Bool := false) : ReifyM Tm := do
   -- The subterms to generalize: proofs among the direct arguments, and the
   -- data terms inside type arguments (`f '' s` in `Nonempty ↑(f '' s)`).
   let mut generalize : Array Expr := #[]
+  let mut sawTerm := false
+  let mut liftData := liftData
   for arg in args do
     if arg.hasLooseBVars || arg.hasExprMVar then continue
     if !arg.isFVar && (← isProof arg) then
       generalize := generalize.push arg
     else if ← isType arg then
+      -- A type after a term can leave no usable prefix. Preserve the data
+      -- argument of `IsLocalization S A`, for example, so equality on S
+      -- still acts on the fallback predicate.
+      if sawTerm then liftData := true
       for t in ← termsInType arg do
         unless generalize.contains t do generalize := generalize.push t
+    else
+      sawTerm := true
   -- Not a subterm that the type of another free variable of the application
   -- mentions (the relation of `f : α ≃o β` in `⇑f`): generalized, `f` would
   -- no longer fit.

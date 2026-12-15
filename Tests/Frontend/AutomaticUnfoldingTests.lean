@@ -92,4 +92,47 @@ theorem prop_wrapper (p q : Prop) (h : both p q) : p := by
 #print axioms custom_relation
 #print axioms prop_wrapper
 
+def planRoot (n : Nat) : Prop := n = 0
+def planRoot.neighbor (n : Nat) : Prop := n = 1
+
+private class InnerCheck (α : Type) where
+  check : α → Prop
+
+private class OuterCheck (α : Type) where
+  check : α → Prop
+
+private instance : InnerCheck Nat := ⟨fun n => n = 0⟩
+private instance : OuterCheck Nat := ⟨InnerCheck.check⟩
+
+private def predicateWrapper {α : Type} (p : α → Prop) : α → Prop := p
+private def predicateAlias := @predicateWrapper
+private def changingWrapper {α : Type} (p : α → Prop) : α → Prop := fun x => ¬ p x
+@[irreducible] private def hiddenWrapper {α : Type} (p : α → Prop) : α → Prop := p
+
+elab "check_plan_apply " "[" names:ident,* "]" source:term " becomes " expected:term : tactic =>
+  withMainContext do
+    let planned ← names.getElems.mapM fun name => realizeGlobalConstNoOverloadWithInfo name
+    let source ← Term.elabTerm source none
+    let expected ← Term.elabTerm expected none
+    Term.synthesizeSyntheticMVarsNoPostponing
+    let actual ← VampireHammer.UnfoldingPlan.apply planned (← instantiateMVars source)
+    unless actual == (← instantiateMVars expected) do
+      throwError "unexpected planned unfolding: {actual}; expected {expected}"
+
+example (n : Nat) : True := by
+  check_plan_apply [planRoot] (planRoot n ∧ planRoot.neighbor n)
+    becomes (n = 0 ∧ planRoot.neighbor n)
+  check_plan_apply [InnerCheck.check] (OuterCheck.check n) becomes (n = 0)
+  trivial
+
+example (p : Nat → Prop) (n : Nat) : True := by
+  check_plan_apply [] (Set.ofPred p n) becomes (p n)
+  check_plan_apply [] (predicateWrapper p n) becomes (p n)
+  check_plan_apply [] (predicateAlias p n) becomes (p n)
+  check_plan_apply [] (predicateWrapper p) becomes (predicateWrapper p)
+  check_plan_apply [] (Set.ofPred p) becomes (Set.ofPred p)
+  check_plan_apply [] (changingWrapper p n) becomes (changingWrapper p n)
+  check_plan_apply [] (hiddenWrapper p n) becomes (hiddenWrapper p n)
+  trivial
+
 end AutomaticUnfoldingTests

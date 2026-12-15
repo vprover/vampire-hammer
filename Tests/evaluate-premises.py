@@ -16,7 +16,10 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "Tests/testdata/fixed-premises"
 MODES = ("current", "extra", "worklist")
-FEATURES = ("irGuardedCarriers", "irGuardedSections", "irIndexedInversion")
+FEATURES = ("irGuardedCarriers", "irGuardedSections", "irIndexedInversion",
+            "irDependentTypingGuards", "irConstructorWitness",
+            "irStagedExport", "irProofSelectorProjection")
+FOCUSED_FEATURES = {"irStagedExport", "irProofSelectorProjection"}
 TPTP_UNIT = re.compile(r"^(?:thf|tff|fof|cnf)\([^,]+,\s*([^,]+),", re.MULTILINE)
 
 LEAN_NAME = re.compile(r"[^\W\d][\w'!?′]*(?:\.[^\W\d][\w'!?′]*)*\Z")
@@ -53,15 +56,36 @@ def summary(problem):
     return report
 
 
-def timed_phases(path):
-    if not path.exists():
-        return []
+def complete_timing_lines(timing):
+    # A hard wall timeout can interrupt an event write, including its newline.
+    return timing.split("\n")[:-1]
+
+
+def timed_phases(timing):
     phases = []
-    for line in path.read_text().splitlines():
-        if line.startswith("PHASE\t"):
-            _, stage, route, elapsed = line.split("\t")
-            phases.append({"stage": stage, "route": route, "milliseconds": int(elapsed)})
+    for line in complete_timing_lines(timing):
+        fields = line.split("\t")
+        if len(fields) == 4 and fields[0] == "PHASE":
+            _, stage, route, elapsed = fields
+            if elapsed.isascii() and elapsed.isdecimal():
+                phases.append({"stage": stage, "route": route, "milliseconds": int(elapsed)})
     return phases
+
+
+def active_stages(timing):
+    active = {}
+    for line in complete_timing_lines(timing):
+        fields = line.split("\t")
+        if len(fields) != 5 or fields[0] != "STAGE":
+            continue
+        _, event, stage, route, identifier = fields
+        if not (stage and route and identifier):
+            continue
+        if event == "ENTER":
+            active[identifier] = {"stage": stage, "route": route}
+        elif event == "LEAVE":
+            active.pop(identifier, None)
+    return list(active.values())
 
 
 def kernel_success(returncode, log, timing, timed_out=False):
@@ -97,7 +121,7 @@ run_meta do
 
 
 def evaluate(case, directory, lean, mode, disabled, reference, deadline, search_seconds,
-             available):
+             available, focused_search=False):
     label = mode
     if disabled:
         label += "-without-" + "-".join(sorted(disabled))
@@ -107,8 +131,9 @@ def evaluate(case, directory, lean, mode, disabled, reference, deadline, search_
     directory.mkdir(parents=True, exist_ok=True)
     options = {
         "vampire.irGroundingMode": mode,
+        "vampire.cache": "false",
         "vampire.directProof": "false",
-        "vampire.focusedSearch": "false",
+        "vampire.focusedSearch": str(focused_search).lower(),
         "vampire.parallel": "false",
         "vampire.use_portfolio": "false",
         "vampire.decomposeGoals": "false",
@@ -122,6 +147,7 @@ def evaluate(case, directory, lean, mode, disabled, reference, deadline, search_
     command = lean + [f"-D{key}={value}" for key, value in options.items() if key in available]
     command.append(str(case))
     timing_path = directory / "timing.log"
+    timing_path.write_text("")
     env = dict(os.environ, TMPDIR=str(directory), VAMPIRE_TIMING_LOG=str(timing_path))
     start = time.monotonic()
     timed_out = False
@@ -141,12 +167,12 @@ def evaluate(case, directory, lean, mode, disabled, reference, deadline, search_
                 pass
             process.wait()
     log = log_path.read_text(errors="replace")
-    timing = timing_path.read_text() if timing_path.exists() else ""
+    timing = timing_path.read_text(errors="replace") if timing_path.exists() else ""
     count = (
         re.search(r"^REFERENCE_INSTANCES\t(\d+)$", timing, re.MULTILINE)
         or re.search(r"reference instances supplied: (\d+)", log)
     )
-    phases = timed_phases(timing_path)
+    phases = timed_phases(timing)
     prover_attempts = [summary(problem) for problem in sorted(directory.glob("problem*.p"))]
     setup_error = None
     if (process.returncode not in (0, None) and not timed_out and not phases
@@ -163,8 +189,10 @@ def evaluate(case, directory, lean, mode, disabled, reference, deadline, search_
         "reference_instances": int(count[1]) if count else None,
         "deadline_seconds": deadline,
         "search_seconds": search_seconds,
+        "focused_search": focused_search,
         "wall_seconds": round(time.monotonic() - start, 3),
         "timed_out": timed_out,
+        **({"active_stages_at_timeout": active_stages(timing)} if timed_out else {}),
         "setup_error": setup_error,
         "kernel_success": kernel_success(process.returncode, log, timing, timed_out),
         "phases": phases,
@@ -211,6 +239,8 @@ def main():
     parser.add_argument("--disable", choices=FEATURES, action="append", default=[],
                         help="disable this feature in every requested configuration")
     parser.add_argument("--no-ablations", action="store_true", help="skip individual feature switches")
+    parser.add_argument("--focused-search", action="store_true",
+                        help="include focused search and compare its export features")
     parser.add_argument("--reference", action="store_true", help="also run a reference-instance diagnostic")
     parser.add_argument("--mathlib", action="store_true", help="include the locally built Mathlib package and its dependencies")
     parser.add_argument("--core-build", type=Path, help="directory containing a frozen VampireHammer.olean")
@@ -267,11 +297,12 @@ def main():
         for numbered, (case, target) in enumerate(cases):
             for mode, disabled, reference in configurations(
                 modes, base_disabled, not args.no_ablations, args.reference,
-                tuple(feature for feature in FEATURES if feature in features),
+                tuple(feature for feature in FEATURES if feature in features
+                      and (args.focused_search or feature not in FOCUSED_FEATURES)),
             ):
                 result = evaluate(
                     case.resolve(), directory / str(numbered), lean, mode, disabled,
-                    reference, args.deadline, search_seconds, available,
+                    reference, args.deadline, search_seconds, available, args.focused_search,
                 )
                 if target:
                     result["declaration"] = target

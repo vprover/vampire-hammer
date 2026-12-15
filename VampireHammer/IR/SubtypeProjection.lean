@@ -82,4 +82,62 @@ def encodeGoal (source : Source) : MetaM Source := do
     return { source with statement, proof? := some proof }
   return result.getD source
 
+/-- Expose a closed data operation through a computing subtype projection
+when its projected operation occurs in a selected source. Proof-bearing
+arguments may be reduced to their constructors to align dependent indices. -/
+private def operationValue? (expression : Expr) : MetaM (Option Expr) := do
+  unless expression.isApp && expression.getAppFn.isConst do return none
+  let some unfolded ← unfoldDefinition? expression | return none
+  let unfolded := unfolded.headBeta
+  unless unfolded.getAppFn.isConst do return none
+  let originals := unfolded.getAppArgs
+  let projections ← originals.mapM reduceProjection?
+  unless projections.any Option.isSome do return none
+  let mut args := #[]
+  let mut type ← inferType unfolded.getAppFn
+  let env ← getEnv
+  for (arg, computed) in originals.zip projections do
+    let .forallE _ domain body _ ← whnfD type | return none
+    let arg ← if let some value := computed then pure value
+      else if ← arg.getAppArgs.anyM (fun x => isProof x) then do
+        let value ← whnfD arg
+        let some name := value.getAppFn.constName? | pure arg
+        let some (.ctorInfo info) := env.find? name | pure arg
+        let expected ← whnfD domain
+        if expected.isAppOf info.induct then
+          let parameters := expected.getAppArgs.extract 0 info.numParams
+          let fields := value.getAppArgs.extract info.numParams value.getAppNumArgs
+          pure (mkAppN value.getAppFn (parameters ++ fields))
+        else pure arg
+      else pure arg
+    args := args.push arg
+    type := body.instantiate1 arg
+  return some (mkAppN unfolded.getAppFn args)
+
+/-- Supply defining equations at the sides of an observed data equality.
+Retain the original assertion and add only checked equations as evidence. -/
+def operationBridges (sources : Array Source) (selected : Std.HashSet Name) : MetaM (Array Source) := do
+  unless vampire.projectionDefinitions.get (← getOptions) do return #[]
+  let some goal := sources.find? (·.role == .negatedConjecture) | return #[]
+  let .app (.const ``Not _) target := goal.statement.headBeta.consumeMData | return #[]
+  let some (_, lhs, rhs) := target.eq? | return #[]
+  unless lhs.isApp || rhs.isApp do return #[]
+  let budget ← Export.SearchBudget.create 384
+  let bridges ← budget.run do
+    let mut facts := #[]
+    for (side, index) in #[lhs, rhs].zipIdx do
+      let some value ← operationValue? side | continue
+      let head := value.getAppFn.constName!
+      unless sources.any (fun source => source.role == .axiom && selected.contains source.name &&
+          (source.statement.find? (·.isConstOf head)).isSome) do continue
+      unless ← withoutModifyingState (isDefEq side value) do continue
+      let statement ← mkEq side value
+      let proof ← mkExpectedTypeHint (← mkEqRefl side) statement
+      facts := facts.push ({
+        name := (`subtype_operation).appendIndexAfter index
+        statement := statement
+        proof? := some proof } : Source)
+    return facts
+  return bridges.getD #[]
+
 end VampireHammer.IR.SubtypeProjection

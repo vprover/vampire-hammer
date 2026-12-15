@@ -1,5 +1,6 @@
 import Lean
 import VampireHammer.Lemma
+import VampireHammer.Export.Inhabitation
 
 /-!
 # Premise collection
@@ -13,8 +14,8 @@ Compared with the former lean-auto collection:
 
 * a hint is elaborated once and classified: a proposition becomes a premise,
   a `Nonempty α`/`Inhabited α` (possibly under binders) an inhabitant of `α`,
-  and any other term a data hint (lean-auto rejects the call for the latter
-  two);
+  and any other term a data hint. Data fields of a selected structure value
+  can also supply inhabitants;
 * a global theorem named by a hint is taken as the polymorphic constant itself,
   without elaborating implicit arguments;
 * metavariables left by elaboration become universally quantified variables,
@@ -61,7 +62,7 @@ structure DataHint where
 
 structure Collection where
   premises : Array Premise := #[]
-  /-- Inhabitants from `Nonempty`/`Inhabited` hints and hypotheses. -/
+  /-- Inhabitants from `Nonempty`/`Inhabited` evidence or selected structure values. -/
   inhabitants : Array DataHint := #[]
   /-- The inhabitants that come from explicit hints (also in `inhabitants`). -/
   hintInhabitants : Array DataHint := #[]
@@ -172,6 +173,24 @@ private def inhabitantOf? (proof type : Expr) : MetaM (Option (Expr × Expr)) :=
     let some (α, value) := witness? | return none
     return some (← mkLambdaFVars xs value, ← mkForallFVars xs α)
 
+/-- A selected structure value can carry a witness even when no instance for
+the witness type is registered. Project only fields of this actual value. -/
+private def structureInhabitants (hint : DataHint) (budget : IO.Ref Nat) : MetaM (Array DataHint) := do
+  if (← budget.get) == 0 || !hint.levelParams.isEmpty || hint.type.isForall || hint.type.isSort ||
+      hint.value.hasMVar || hint.value.hasLooseBVars || hint.value.hasSorry then
+    return #[]
+  let allowance ← Export.SearchBudget.create 256
+  let fields ← allowance.run do
+    let type ← whnf hint.type
+    (← Export.Internal.dataWitnessProjections hint.value type budget).filterMapM fun value => do
+      let value ← instantiateMVars value
+      let type ← instantiateMVars (← inferType value)
+      if value.hasMVar || value.hasLooseBVars || type.hasMVar || type.hasLooseBVars ||
+          type.isForall || type.isSort then
+        return none
+      return some { hint with value, type }
+  return fields.getD #[]
+
 /-- Universe parameters for a premise, renamed so that they cannot clash
 with the declaration's own: a theorem stated over `u_1` would otherwise share
 it with a goal over `Type*`, and monomorphization would treat it as fixed. -/
@@ -273,6 +292,7 @@ def collect (request : Request) (negatedGoal : FVarId) : TacticM Collection := d
         let inhabitant : DataHint := { value, type := α, label := decl.userName.toString }
         collection := { collection with inhabitants := collection.inhabitants.push inhabitant }
   -- Explicit hints.
+  let projections ← IO.mkRef 32
   for term in request.terms do
     let elaborated ← try some <$> elabHint term catch error =>
       if error.isInterrupt || error.isRuntime then throw error
@@ -295,7 +315,13 @@ def collect (request : Request) (negatedGoal : FVarId) : TacticM Collection := d
         hintInhabitants := collection.hintInhabitants.push inhabitant }
     else
       let hint : DataHint := { value := proof, type, levelParams, label := text }
-      collection := { collection with data := collection.data.push hint }
+      let values ← structureInhabitants hint projections
+      let values := values.filter fun value =>
+        !collection.hintInhabitants.any (·.value == value.value)
+      collection := { collection with
+        data := collection.data.push hint
+        inhabitants := collection.inhabitants ++ values
+        hintInhabitants := collection.hintInhabitants ++ values }
   -- Definitional equations.
   for name in request.defeq do
     let equations ← match ← getEqnsFor? name with

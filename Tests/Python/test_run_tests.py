@@ -75,7 +75,7 @@ class RunnerTests(unittest.TestCase):
 
     def test_python_discovery_covers_included_regressions(self):
         modules = {test_id.split('.')[0] for test_id in runner.test_ids(runner.python_tests())}
-        self.assertEqual(modules, {"test_run_tests", "test_benchmark_mathlib"})
+        self.assertEqual(modules, {"test_run_tests", "test_benchmark_mathlib", "test_evaluate_premises"})
 
     def test_invalid_paths_and_ambiguous_basenames_are_rejected(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -101,6 +101,7 @@ class RunnerTests(unittest.TestCase):
             # `lake lean` (native libraries), not `lake env lean` (interpreter).
             self.assertNotIn("env", command)
             self.assertIn("-KbuildVampire=false", command)
+            self.assertIn("-Dweak.vampire.diskCache=false", command)
             self.assertEqual(command[command.index("lean") + 1], "Tests/Parser/VampireSyntaxTests.lean")
             self.assertEqual(command[command.index("lean") + 2], "--")
             self.assertEqual(kwargs["cwd"], runner.PROJECT)

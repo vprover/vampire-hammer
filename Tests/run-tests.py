@@ -19,6 +19,10 @@ PYTHON_TEST_DIRECTORIES = ("Tests/Python",)
 # checked fixtures or test the metaprogramming/proof interfaces directly.
 REAL_PROVER_FILES = {
     "OnlyFactsTests.lean",
+    "ObservedProjectionTests.lean",
+    "CoercionEvidenceTests.lean",
+    "CompositionLawTests.lean",
+    "SubtypeInhabitationTests.lean",
     "CentralSquaresExample.lean",
     "FoolConditionalTests.lean",
     "BoolBridgeTests.lean",
@@ -26,7 +30,11 @@ REAL_PROVER_FILES = {
     "HeterogeneousEqualityTests.lean",
     "DirectSubstitutionTests.lean",
     "ConstructorFactsTests.lean",
+    "ConstructorWitnessTests.lean",
     "AttributeLemmaTests.lean",
+    "ExistentialConsequenceTests.lean",
+    "SubtypeOperationTests.lean",
+    "ProofSelectorProjectionTests.lean",
     "GoalBinderTests.lean",
     "GrindUnfoldModeTests.lean",
     "SortReplayTests.lean",
@@ -60,13 +68,18 @@ REAL_PROVER_FILES = {
     "SuperpositionTest.lean",
     "TptpRegressionTests.lean",
     "GuardedCarriersTests.lean",
+    "IndexedStructureMetadataTests.lean",
     "GuardedSectionsTests.lean",
+    "DependentTypingGuardTests.lean",
+    "TargetedEnrichmentTests.lean",
     "ProofDirectedGroundingTests.lean",
     "PortfolioRecoveryTests.lean",
     "IndexedInversionTests.lean",
     "IRVampireTests.lean",
     "DatatypeInductionTests.lean",
     "IRReplayTests.lean",
+    "IRSignatureRecoveryTests.lean",
+    "DiskProofCacheTests.lean",
 }
 
 
@@ -126,7 +139,9 @@ def run_test(path, output, timeout, vampire):
     relative = path.relative_to(PROJECT)
     # `lake lean` loads the precompiled hammer and lean-auto libraries, as the
     # editor does; `lake env lean` would interpret their code, much slower.
-    command.extend(["lean", str(relative), "--", "-j", "1"])
+    # Each invocation exercises the prover or its checked fixture. Keep
+    # memory reuse available for the test that counts within one process.
+    command.extend(["lean", str(relative), "--", "-j", "1", "-Dweak.vampire.diskCache=false"])
     if vampire:
         # Direct-interface tests import only narrow modules that do not
         # register tactic options. Lean's weak setting is ignored there.

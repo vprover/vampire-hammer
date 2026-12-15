@@ -73,4 +73,24 @@ run_meta do
         !grounded[0]!.statement.isForall && grounded.any (·.statement.isForall) == guarded do
       throwError "expected a specific instance and an additional section variant when enabled"
 
+opaque joinTerms : Nat → Nat → Nat
+opaque seesTerm : Nat → Prop
+
+-- Each level reuses the same child expression twice. Grounding should visit
+-- the shared subterms without losing the useful instance in the other facts.
+run_meta do
+  let shared := (List.range 16).foldl (fun child _ => mkApp2 (mkConst ``joinTerms) child child)
+    (mkNatLit 0)
+  let goal : Source :=
+    { name := `shared, role := .negatedConjecture, statement := mkApp (mkConst ``seesTerm) shared }
+  let sources := (← #[``ab, ``start].mapM source).push goal
+  let before ← IO.getNumHeartbeats
+  let facts ← Instances.groundUnrepresentable sources []
+  unless (← IO.getNumHeartbeats) - before < 100000 do
+    throwError "grounding revisited shared expression subterms"
+  checkGrounded (facts.filter (·.name != goal.name))
+  let expected ← inferType (mkApp2 (mkConst ``ab) (mkNatLit 1) (mkConst ``x))
+  unless ← facts.anyM (fun fact => isDefEq fact.statement expected) do
+    throwError "grounding lost the useful specialization"
+
 end GroundingWorklistTests

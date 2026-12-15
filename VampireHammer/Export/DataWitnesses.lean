@@ -16,8 +16,8 @@ type is a bundled structure (`α ≃ β`, `M →* N`, `F.FullyFaithful`; not a
 class, not a plain type variable) with
 
 * a witness, after instantiating its own arguments with metavariables;
-* the function coercion of a witness, and of `w.symm` for an equivalence,
-  applied to a local bundled value (`⇑representableByEquiv.symm e`).
+* the function coercion and direct function-valued data fields of a witness,
+  applied to a local bundled value (such as the inverse map of an equivalence).
 
 Type variables left open are then matched against the propositions of the goal
 and the hypotheses. The instantiated premise keeps the original proof applied
@@ -97,30 +97,75 @@ private def open_ (witness : Witness) : MetaM (Expr × Expr) := do
   let value := (mkAppN value arguments).headBeta
   return (value, ← instantiateMVars (← inferType value))
 
-/-- The function views of a witness value: its coercion, and that of `symm`
-for an equivalence (Mathlib is not imported here, so it is recognized by name). -/
-private def functionViews (value type : Expr) : MetaM (Array Expr) := do
-  let mut views := #[value]
-  if type.isAppOf `Equiv then
-    views := views.push (← mkAppM `Equiv.symm #[value])
-  views.filterMapM fun view => try coerceToFunction? view catch _ => pure none
+private inductive FunctionView where
+  | coercion
+  | field (name : Name)
+
+private def FunctionView.apply? (view : FunctionView) (value : Expr) : MetaM (Option Expr) := do
+  match view with
+  | .coercion => coerceToFunction? value
+  | .field name => some <$> mkProjection value name
+
+/-- Keep the existing function coercion first, then distinct direct data
+fields. This query returns only view descriptors, so elaborating a view here
+cannot constrain any of the independent applications below. -/
+private def functionViews (value type : Expr) : MetaM (Array FunctionView) :=
+  withoutModifyingState do
+    let coercion? : MetaM (Option Expr) := do
+      try coerceToFunction? value catch error =>
+        if error.isInterrupt || error.isRuntime then throw error
+        pure none
+    let hasCoercion ← withoutModifyingState do return (← coercion?).isSome
+    let mut views := if hasCoercion then #[FunctionView.coercion] else #[]
+    let mut functions := (← withNewMCtxDepth coercion?).toArray
+    let .const name _ := (← whnfR type).getAppFn | return views
+    let env ← getEnv
+    unless isStructure env name && !isClass env name do return views
+    for field in getStructureFields env name do
+      if views.size >= 4 then break
+      let some function ← (try some <$> mkProjection value field catch error =>
+        if error.isInterrupt || error.isRuntime then throw error
+        pure none) | continue
+      let .forallE _ _ result _ ← whnfR (← inferType function) | continue
+      if ← isProof function then continue
+      -- Applied witness terms must be bundled. If the result is already
+      -- known, avoid trying fields that only return scalar data.
+      if !result.hasLooseBVars && !result.hasExprMVar then
+        let .const range _ := (← whnfR result).getAppFn | continue
+        unless isStructure env range && !isClass env range do continue
+      if ← functions.anyM (fun prior => withNewMCtxDepth (isDefEq function prior)) then continue
+      views := views.push (.field field)
+      functions := functions.push function
+    return views
 
 /-- The terms a witness provides: the value itself and its function views
 applied to a local datum. Each term opens the witness afresh, so the
 unification of one candidate cannot constrain another. -/
-private def candidates (witness : Witness) (locals : Array Expr) : MetaM (Array Expr) := do
+private def candidates (witness : Witness) (locals : Array (Expr × Expr)) (index : Nat)
+    (viewsCache : IO.Ref (Std.HashMap Nat (Array FunctionView))) : MetaM (Array Expr) := do
   let (value, type) ← open_ witness
   let mut terms := #[value]
-  let viewCount := (← functionViews value type).size
-  for index in [:viewCount] do
-    for x in locals do
+  if locals.isEmpty then return terms
+  let views ← match (← viewsCache.get)[index]? with
+    | some views => pure views
+    | none => do
+      let views ← functionViews value type
+      viewsCache.modify (·.insert index views)
+      pure views
+  for view in views do
+    for (x, localType) in locals do
       let saved ← saveState
-      let (value, type) ← open_ witness
-      let some function := (← functionViews value type)[index]? | saved.restore; continue
-      let .forallE _ domain _ _ ← whnfR (← inferType function) | saved.restore; continue
-      let localType ← whnfR (← inferType x)
-      if ← compatibleStructureHeads domain localType <&&> isDefEq domain localType then
-        terms := terms.push (mkApp function x).headBeta
+      let candidate? ← try
+        let (value, _) ← open_ witness
+        let some function ← view.apply? value | pure none
+        let .forallE _ domain _ _ ← whnfR (← inferType function) | pure none
+        if ← compatibleStructureHeads domain localType <&&> isDefEq domain localType then
+          pure (some (mkApp function x).headBeta)
+        else pure none
+      catch error =>
+        if error.isInterrupt || error.isRuntime then throw error
+        pure none
+      if let some candidate := candidate? then terms := terms.push candidate
       else saved.restore
   return terms
 
@@ -243,17 +288,20 @@ def instantiate (premises : Array Lemma) (witnesses : Array Witness)
     let localWitnesses ← locals.mapM fun x => do
       return { value := x, type := ← inferType x, params := #[], label := toString x,
                isLocal := true : Witness }
+    let locals ← localWitnesses.mapM fun witness =>
+      return (witness.value, ← whnfR witness.type)
     return (locals, localWitnesses)) | return #[]
   let witnesses := witnesses ++ localWitnesses
   if witnesses.isEmpty then return #[]
   trace[vampire] "Data witnesses: {witnesses.map (·.label)}"
+  let viewsCache ← IO.mkRef ({} : Std.HashMap Nat (Array FunctionView))
   let mut found := #[]
   let mut seen : Std.HashSet Expr := {}
   for premise in premises do
     let some arity ← budget.run (forallTelescopeReducing premise.type fun xs _ => pure xs.size)
       | return found
     for index in [:arity] do
-      for witness in witnesses do
+      for (witness, witnessIndex) in witnesses.zipIdx do
         if found.size >= maxFacts then return found
         if ← budget.exhausted then return found
         let some facts ← budget.run (withNewMCtxDepth do
@@ -275,7 +323,9 @@ def instantiate (premises : Array Lemma) (witnesses : Array Witness)
           -- binder with it once monomorphization has determined its type.
           if witness.isLocal && !(← undetermined argument binderType conclusion) then return #[]
           let mut facts := #[]
-          for candidate in ← (try candidates witness locals catch _ => pure #[]) do
+          for candidate in ← (try candidates witness locals witnessIndex viewsCache catch error =>
+              if error.isInterrupt || error.isRuntime then throw error
+              pure #[]) do
             let saved ← saveState
             let label := s!"{labelPrefix}{witness.label} in {premise.deriv}"
             let fact? ← tryCatchRuntimeEx

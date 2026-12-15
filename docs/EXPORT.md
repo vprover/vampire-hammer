@@ -39,7 +39,7 @@ flowchart TD
     I --> T[Translation to the IR and faithfulness check]
     T --> U[Universes: universe-free TF1 or ground]
     U --> A[Facts over the ground problem]
-    A --> T2[Translation again, one signature]
+    A --> T2[Check new facts against the existing signature]
     T2 --> R[Rendering: TF0, TF1, TH0, TH1, encodings]
     R --> V[Vampire]
 ```
@@ -64,9 +64,66 @@ runs the stages with different settings.
 * **Enrichment** (`Export.Internal.enrichFacts`): structure and typeclass laws,
   attribute, sibling and suggested lemmas, data witnesses, instance and
   projection definitions, constructor facts, law instances, coercion facts,
-  `Bool` and `decide` facts, and definition alignment. The benchmark switches
-  off the suggested and sibling lemmas, so only the theorem's own premises
-  and generated facts take part there.
+  `Bool` and `decide` facts, and definition alignment. The 10k benchmark
+  disables suggested and sibling lemmas. The wide route can still collect
+  matching attribute and rewrite lemmas.
+
+A focused search can finish before the first lookup in Lean's imported
+rewrite index. A wide search builds the index on first use. When goal
+decomposition runs exports in parallel, the tactic prepares the index on the
+calling thread before starting workers that may query it. This also works
+with a single Lean elaboration thread (`-j 1`).
+
+An explicit premise may need a bundled value that its conclusion does not
+determine. For example, a hint may supply a record with a field
+`decode : B → A`, and the local context may contain `b : B`. The exporter
+can apply the premise to `record.decode b`. It tries up to four functions
+from a record, starting with its coercion and then eligible direct data
+fields. The inverse map of an equivalence is one instance. Each application is
+type-checked with its own metavariables under the shared data-witness
+budget. [Data witnesses](../VampireHammer/Export/DataWitnesses.lean)
+
+For a goal `P (fun x => g (f x))`, selected lemmas may already establish
+`P f` and `P g`. If `P` takes a map as its single explicit argument and
+unfolds to a universally quantified proposition, goal preparation exposes
+that proposition for the composition and each stage. For injectivity, the
+result includes `∀ x y, g x = g y → x = y`. For surjectivity, it includes
+`∀ y, ∃ x, g x = y`. Vampire must connect the equalities or the witnesses
+to prove the goal. The same rule handles user-defined properties, partially
+applied functions and repeated stages.
+
+The pass looks for evidence among named hints and local hypotheses selected
+by `*`. It considers at most 16 candidates and needs a matching proof for
+every distinct stage. Other hint terms still go through ordinary premise
+collection. A missing stage leaves the original search available. This
+preparation follows `vampire.exposeGoalBinders`.
+[Composition export](../VampireHammer/Export/CompositionLaws.lean)
+
+An explicit structure value can also supply a witness for proof replay.
+If `pointOf s` has a data field of type `↥s`, passing
+`vampire only [h, pointOf s]` makes that field available when replay
+needs an element of `↥s`. The structure remains available for ordinary
+data-hint instantiation. [Premise collection](../VampireHammer/Premise.lean)
+
+With the experimental `vampire.objectLaws` option, dependent binders in
+a projected law can be matched against the types of local declarations.
+For a law about consecutive arrows, local values `f : Hom a b` and
+`g : Hom b c` supply one consistent assignment of the three endpoints.
+The same rule applies to other families and arities. Fixed parameters and
+repeated indices must agree across the whole match. Search starts with the
+binder that has the fewest local candidates and shares a heartbeat budget
+across laws. The exporter keeps the quantified law and adds at most three
+specialized copies per law and twelve per collection.
+[Local structure laws](../VampireHammer/Export/Premises.lean)
+
+The unfolding plan matches a requested definition by its exact name. When
+a class operation delegates to another projection, it tracks the projection
+that supplied the inline field. This lets a request for that projection
+reach the implementation through the outer operation. An applied predicate
+wrapper such as `Set.ofPred p x` reduces to `p x` when its definition
+forwards the predicate unchanged and Lean verifies the reduction. The rule
+requires an argument for the predicate so that a bare `Set.ofPred p` can
+retain its opaque set type. [Unfolding plan](../VampireHammer/UnfoldingPlan.lean)
 
 ## 2. Generated laws
 
@@ -98,8 +155,12 @@ never applies. Before translation:
 
 * **Indexed domains** (`vampire.irGuardedCarriers`): the wide route rewrites
   supported indexed binders before grounding. `Fin n` uses `Nat` with the guard
-  `k < n`. Local families, indexed inductives and `Vector` can use a packed
-  carrier with one padding point. Only values from the requested fiber pass the
+  `k < n`. Local families, indexed inductives and nonrecursive structures such as
+  `Vector α n` can use a packed carrier with one padding point. For a
+  structure the final data parameter must occur in a constructor field's
+  type. A proof field such as `items.size = n` qualifies. An unused
+  parameter, an element type, or a class dictionary stays on the ordinary
+  translation path. Only values from the requested fiber pass the
   guard. Universal binders put it in an implication and existential binders
   put it in a conjunction. Lifted predicates share the carrier representation,
   including binary relations over independently indexed packed fibers.
@@ -107,9 +168,11 @@ never applies. Before translation:
   of supported unary operations on valid inputs. Every rewrite and closure fact
   carries a Lean proof for replay. Goal-local families already represented
   by Sigma, PSigma, or dependent sections use their corresponding bridges.
-  Fixed-index `Fin` comparisons retain their native form. Checked
-  call-site bridges align partially applied comparisons with natural-number
-  order, and projecting standard casts or literals preserves their modular
+  Fixed-index `Fin` comparisons retain their native form. The exporter
+  connects observed standard comparisons to natural-number order, including
+  `a ≤ b` when both operands are local values of `Fin n`. Lean checks the
+  ordering instance before adding the equivalence. A custom reversed order
+  stays distinct. Projecting standard casts or literals preserves their modular
   value. When a negated finite equivalence reduces to two definitionally
   equal propositions, the exporter uses the same spelling for both sides.
   This includes equivalences whose predicates accept a proof of the bound.
@@ -118,6 +181,13 @@ never applies. Before translation:
   rewrites the subtype equality to its data equality with a checked
   extensionality proof. The pass is limited to 192 Lean heartbeats or half
   of the remaining elaboration allowance, whichever is smaller.
+  A wide export can also expose an operation on either side of a data
+  equality. If unfolding a call computes a subtype projection and the
+  resulting operation occurs in a selected premise, Lean checks the
+  defining equation at that call. The exporter appends the equation to
+  the original assertions. This connects a vector read to the list read
+  used by a selected lemma, including its dependent index.
+  [Regression](../Tests/Frontend/SubtypeOperationTests.lean)
 * **Indexed constructor inversion** (`vampire.irIndexedInversion`): at an
   observed indexed inductive type, the exporter checks which constructor
   branches cover the fiber. A Lean case split certifies the exported
@@ -130,7 +200,10 @@ never applies. Before translation:
 * **Grounding** (`Instances.groundUnrepresentable`): a premise with a binder
   outside the rank-1 IR, such as a dependent instance, is instantiated where
   it matches the problem. The worklist mode revisits premises when a new
-  relevant application appears. The original two passes and a repeated
+  relevant application appears. The matcher indexes shared expression
+  subterms once per collection and retains the order of the first matching
+  occurrences. A premise with no type binders to assign can skip the search
+  for candidate types. The original two passes and a repeated
   two-pass baseline remain available as `current` and `extra`.
 * **Type families** (`Fibers.encode`): a goal over `β : α → Type` is rewritten
   over `PSigma β`. When a problem already uses `Sigma β`, paired
@@ -189,22 +262,80 @@ The evaluator records one JSONL row per configuration. Use
 The [evaluation guide](../Tests/testdata/fixed-premises/README.md) shows how
 to rerun held-out Mathlib declarations and proof-derived diagnostics.
 
+### When the second bound type depends on the first value
+
+Consider two selected facts `∀ x y, P x y` and `∀ x y, P x y → Q x y`,
+where `x : B i` and `y : C (k x)`. With no values of either type in the
+goal, grounding has no concrete pair to try. With
+`vampire.irDependentTypingGuards`, Vampire can reason about the two
+quantified rules over packed carriers. A pair is valid when the first
+value has index `i` and the second has the index obtained by applying
+`k` to that first value. Both rules use the same validity predicate and
+the same interpretations of `P` and `Q`. An actual pair `a : B i`,
+`b : C (k a)` has a Lean proof of validity. An empty fiber contributes
+no such witness.
+
+The pass recognizes adjacent universal binders in selected facts and
+matches them with an observed predicate application or an existential pair
+in the goal. It preserves negation, conjunction, disjunction and implication
+between the supported binary predicates. Lean proves the quantifier
+equivalences and the connections to observed applications. Targeted
+refinement keeps its original negated goal and appends the checked guarded
+consequence. The wide route can use the guarded goal directly and also
+tries to retain its original form as a checked fact.
+[Encoding](../VampireHammer/IR/DependentTypingGuards.lean) ·
+[Proof and empty-fiber regressions](../Tests/IR/DependentTypingGuardTests.lean)
+
+CoqHammer carries the context of earlier binders into the guard for a later
+dependent type. Its first-order translator can express type membership with
+a predicate. Here the two indices determine a concrete Lean proposition for
+the guard, so the exporter can supply its proof at every observed pair.
+[Czajka and Kaliszyk, *Hammer for Coq*](https://link.springer.com/article/10.1007/s10817-018-9458-4) ·
+[CoqHammer implementation](https://github.com/lukaszcz/coqhammer/blob/ba29cd02abd5395cb223b2c474f581ecd90f5af1/src/plugin/coq_transl.ml#L2588-L2664)
+
+### Values that require a proof argument
+
+A selected fact can have the form `∀ h : P, R (pick h)`, where `pick h`
+has a type independent of `h`. When the goal uses the relation and leaves
+the choice of value open, the focused route can export `P → ∃ w, R w`.
+Lean constructs the new proof by taking `w = pick h` under the assumption
+`h : P`. If `P` is false, this fact supplies no witness. The pass checks
+that every occurrence of `h` in the conclusion belongs to the same value.
+It first inspects the binder and application syntax. Ordinary data equations,
+proofs stored in constructor fields, and instance-implicit proof arguments
+keep their original encoding. This leaves the focused export's heartbeat
+budget available for grounding those premises.
+
+For example, `Part.get_mem` says that reading a defined partial value
+produces an element belonging to it. The focused problem can express this
+as `o.Dom → ∃ x, x ∈ o`. The usual wide export retains the original rule,
+and a goal that mentions the selector also retains its original focused
+form. The option is `vampire.irProofSelectorProjection`.
+[Encoding](../VampireHammer/IR/ProofSelectorProjection.lean) ·
+[Proof and empty-domain tests](../Tests/Frontend/ProofSelectorProjectionTests.lean)
+
 ### Follow-up export diagnostics
 
-These interventions were supplied manually in fixed-premise Lean/Vampire
-experiments. They identify candidates for automatic preprocessing.
+Fixed-premise Lean/Vampire experiments exposed the following differences
+between a source theorem and its exported assertions.
 
 * **Expose the list read and preserve Fin eta.** For
-  `List.Vector.get_replicate`, giving Lean the index bound and changing the
-  goal to a list read let `List.getElem_replicate` replay. For
-  `List.Vector.get_set_of_ne`, the projected form alone still failed.
+  `List.Vector.get_replicate`, the wide exporter now supplies the checked
+  equation linking the vector read to the list read. Vampire can use
+  `List.getElem_replicate` as its sole selected lemma. In the manual
+  experiment on `List.Vector.get_set_of_ne`, the projected form alone failed.
   Adding checked `(⟨i.val, i.isLt⟩ : Fin n) = i` and the matching equation
   for `j` closed the proof. [Guarded carrier and projection code](../VampireHammer/IR/GuardedCarriers.lean)
 * **Substitute one selected constructor witness.** For
-  `List.Vector.tail_map`, opening `Vector.exists_eq_cons v` and rewriting
-  by its equality let the generic `map_cons` and `tail_cons` facts replay.
-  Leaving the equality as an assertion still failed, even with those
-  equations specialized to the witness. [Witness collection](../VampireHammer/Export/DataWitnesses.lean)
+  `List.Vector.tail_map`, `Vector.exists_eq_cons v` gives witnesses for
+  the head and tail of `v`. With `vampire.irConstructorWitness`, Lean can
+  open a selected existential of this form and rewrite the goal using its
+  equality. Vampire then sees the constructor mentioned by `map_cons`
+  and `tail_cons`. The tactic can return to the original goal when the
+  rewrite or the search fails. This attempt needs at least 1,200 ms of
+  solver time available and uses at most a quarter of the remainder,
+  capped at two seconds. Discovery and proof reconstruction also have
+  their own Lean heartbeat limits. [Witness substitution](../VampireHammer/IR/ConstructorWitness.lean)
 * **Lift checked equalities through observed proposition contexts.** For
   `Set.Finite.pi'`, a checked equality between `Set.pi univ t` and the
   comprehension still failed alongside `Set.Finite.pi ht`. Exporting
@@ -251,6 +382,16 @@ A bounded definitional equality check can canonicalize the sides of the
 negated goal's equality. If Lean confirms the sides agree, Vampire sees a
 reflexive equality and replay retains the original negated goal proof.
 
+An existential over types or type families can hide an entire conjunction
+inside an opaque atom. For example, from a selected
+`h : ∀ n, R n → ∃ α : Type, P n ∧ Nonempty α` the exporter can also give
+Vampire `∀ n, R n → P n`. Lean constructs the proof with `Exists.elim`
+and conjunction projection. The pass runs when a selected source was
+rejected or its existential conclusion became opaque. It keeps the
+quantifiers and assumptions around that conclusion, projects only
+witness-independent conjuncts, and tries at most twelve extra facts per
+export. [Implementation](../VampireHammer/IR/ConsequenceProjection.lean)
+
 Each IR fact is interpreted back into Lean and must be definitionally equal
 to its source. If it isn't, the fact is reported as `dropped … during
 export` and left out. If the negated goal is dropped, the route fails.
@@ -267,6 +408,14 @@ reduction in input facts and uses at most one second or one fifth of the
 remaining search budget, whichever is smaller. The full grounded input
 is used when the shorter attempt fails or the first proof uses choice
 over an input symbol with an implicit definition.
+
+When Vampire refutes the ordinary focused problem at mixed universes, the
+full grounded search can start near the end of the focused second. An
+actual timeout on that search makes the exact same ground input eligible
+for one more attempt before the wide export. It gets at most 500 ms or
+one quarter of the remaining tactic search budget, whichever is smaller.
+The retry runs only when that increases the limit Vampire receives in
+whole deciseconds. Lean replays the ground proof before closing the goal.
 
 With `vampire.irProofDirectedGrounding` enabled, a validated same-universe
 TF1 certificate can also trigger a ground retry when replay reports that
@@ -291,11 +440,20 @@ The prover does not see definitional unfolding. Over the ground facts
   The `vampire.definitionalInverses` switch also controls checked inverse
   equations for observed unary functions and injectivity facts for eligible
   constructor projections. [Diagnosing definition alignment](TACTIC_OPTIONS.md#diagnosing-definition-alignment)
-* **Coercion facts** (`CoercionNormalization`): copies of facts with their
-  coercions in `simp` normal form, and for each bundled coercion its
-  extensionality and injectivity. An equation between bundled values
-  (`mker f = prod ⊥ ⊤`, `f = g` of monoid homs) gets them even when no
-  coercion is written.
+* **Coercion facts.** The wide export adds copies of facts with coercions
+  in `simp` normal form. With `vampire.coercionLaws`, it examines unary
+  coercions and projections occurring in the problem. A record with one
+  data field and proof fields can justify injectivity of the data projection
+  by its constructor equality theorem. A record can also carry a proof of
+  injectivity for a particular operation. For example, a record with
+  `encode` and `other` of the same type can justify injectivity of `encode`
+  through a proof field about `encode`. Lean checks the law against the
+  observed operation. When the result is a function, `funext` also gives
+  a pointwise extensionality law. Existing Mathlib lemmas supply laws for
+  bundled coercions, including those exposed by an equation between bundled
+  values such as `f = g` for monoid homomorphisms.
+  [Coercion normalization](../VampireHammer/Export/CoercionNormalization.lean),
+  [projection evidence](../VampireHammer/Export/ProjectionEvidence.lean)
 * **Instance unfoldings** (`Instances.instanceUnfoldings`): one step of a class
   operation at a concrete instance, `(f ⊔ g) x = f x ⊔ g x`.
 * **Membership unfoldings** (`Instances.membershipUnfoldings`): what membership
@@ -338,8 +496,17 @@ The prover does not see definitional unfolding. Over the ground facts
   that end in a `panic`, or that build structures of functions or proofs
   are left out. At most 128.
 
-The problem is then translated again with these facts, so that all share one
-signature.
+  Workers also use already generated constructor equations. For an
+  ordinary definition whose equations have yet to be generated, they can
+  build the defining equation by reflexivity. Lean's recursion metadata
+  and the recursors in the body determine eligibility. This also covers a
+  definition that calls a helper declared in its own namespace.
+
+Each native or grounded variant keeps its checked premises and negated goal.
+Alignment reuses their symbols and appends the new facts that typecheck and
+interpret back to their Lean statements. If an extra fact needs a more
+general symbol interpretation, it can receive a fresh symbol. If the
+enriched variant fails to render, the exporter renders the base variant.
 
 ## 6. Rendering
 
@@ -362,9 +529,56 @@ proof decoder uses.
 One call exports the goal in several ways (`refuteMainGoal`). All draw from
 one search clock (10 s in the benchmark).
 
+With `vampire.irStagedExport`, the focused route first gives its usual
+export 3,000 Lean heartbeats by default. It runs when more than one second
+of solver time is available and instance grounding or definition alignment
+is enabled. A retry under extra `Nonempty` assumptions goes straight to
+the wide route. If the usual export finishes, Vampire can use that input
+immediately. A model can trigger a refinement of the same problem with up
+to 200 ms of remaining solver time. If the export reaches its heartbeat
+allowance, the tactic rolls it back and prepares a smaller
+input from the same selected premises, leaving full instance grounding and
+definition alignment for later. This reduced pass has a separate ceiling
+of 12,000 Lean heartbeats so that it can translate a large premise list.
+Each checkpoint reserves at least half the caller's remaining heartbeats
+when the caller has a limit. The negated goal must pass the usual round-trip
+check before any input is sent. Each staged problem uses the same TPTP
+dialect selection as the ordinary export.
+
+The solver status tells the tactic when to try refinement. The choice of
+facts comes from the selected Lean statements and the first IR problem.
+The refinement looks for rejected or missing premises, opaque conclusions
+and binders that still need an instance. It looks at the goal first and at
+up to 24 existing axioms. A matching application can supply a checked
+specialization of a premise, and a definition used on both sides can supply
+a checked equation. Up to eight new facts can be added, including a
+matched bundle of typing guards when no new specialization is available.
+The exporter retains the base assertions and their symbols, appends the
+accepted facts, and searches again if the rendered input changed. With
+`vampire only`, the refinement
+uses the chosen proofs, including when it synthesizes instance arguments.
+
+For example, suppose `a : Fin 1`, `hp : P 1 a` and the selected rule is
+`∀ n (x : Fin n), P n x → Q n x`. A translation that loses the connection
+to this rule can admit a model with `P 1 a` true and `Q 1 a` false.
+The occurrence in the goal supplies the index `1`. Applying the original
+Lean proof to `1` gives a rule that Vampire can use at `a`.
+[Checked example](../Tests/IR/TargetedEnrichmentTests.lean)
+
+When direct proof search is enabled, Lean can close the goal from the
+collected facts before invoking Vampire. Otherwise the reduced problem
+gets up to 200 ms of search. If it fails to close the
+goal, its refinement can spend the rest of their combined 400 ms. These
+attempts draw from the focused route's one-second **solver** allowance.
+Lean preprocessing has a separate heartbeat limit. The regular focused and
+wide routes can still run after the early searches. Use
+`set_option trace.vampire.routes true` to see which route sent a query and
+which proof replayed. [Focused search](../VampireHammer/IR/Frontend.lean) ·
+[Targeted refinement](../VampireHammer/IR/TargetedEnrichment.lean)
+
 | Route | What it exports | Budget |
 | --- | --- | --- |
-| Focused | the collected facts and the hints' bridge lemmas only, no generated laws or ground facts; duplicate and reflexive facts pruned | at most 1 s |
+| Focused | collected facts, hints' bridge lemmas and targeted support such as induction instances, with duplicate and reflexive axioms pruned | at most 1 s of search |
 | Wide | everything above, in each rendering: native, ground variant, first-order encoding | the rest |
 | Alternative | the wide export in the other instance mode (`monomorphize` by default) | raced in parallel, or a share of the clock after the wide route in sequential mode |
 | Routed slices | the sequential schedule of the wide renderings: higher-order first, then first-order, then higher-order with another strategy | fixed shares of the clock |
@@ -402,7 +616,10 @@ With `set_option trace.vampire true` and `set_option trace.vampire.routes true`:
 `set_option vampire.outputPath "/path/prefix"` saves every TPTP problem and
 Vampire's output next to it (`prefix.tf0-NNNN.p` and `.p.out`).
 
-A `Satisfiable` result means the exported problem has a model, so it lacks
-something the proof needs. Typical causes: a dropped fact, two spellings of
-one operation as different symbols, a definitional unfolding that no
-generated fact states, or a premise with no instance.
+A `Satisfiable` result gives a verdict about the exported premises and
+negated goal. The Lean hypotheses may admit a counterexample, or the
+export may have lost a connection needed for the proof. To investigate
+the second possibility, compare the selected premises with the assertions
+in the route trace. Look for an opaque conclusion, two symbols for the
+same operation, a missing defining equation, or a polymorphic premise
+without a usable instance.

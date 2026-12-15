@@ -19,8 +19,8 @@ types built from it such as `ULift α` have witnesses):
    is rewritten to `True` and `∃ x : T, P x` to `False` by checked equations,
    every term of a function type out of `α` (a local, or a closed term of the
    goal and hypotheses such as `f ⁻¹' s` or `g ∘ f`) to one canonical
-   function (`∅` for a set), outermost terms first, and `simp` simplifies the
-   rest. Anything left goes back to the hammer, without the `IsEmpty`
+   function (the designated `∅` when available), outermost terms first, and
+   `simp` simplifies the rest. Anything left goes back to the hammer without the `IsEmpty`
    instances and, once unused, the assumption `¬ Nonempty α`: the prover's
    sorts are nonempty, so a fact stating the emptiness (`∀ x : α, False`)
    would refute any problem by a proof that cannot be replayed. -/
@@ -178,8 +178,10 @@ private def simplifyEmptyCore (goal : MVarId) (type empty : Expr) : MetaM (Optio
     -- Terms out of the empty type, rewritten to their canonical value in a
     -- first pass, outermost first: `simp` works bottom-up and would otherwise
     -- rewrite `f` in `f ⁻¹' s` or `g ∘ f` first, after which the equation of
-    -- the whole term no longer matches. Sets become `∅`.
+    -- the whole term no longer matches. Prefer `∅` when the type supplies it.
     let mut canonicalEquations : Array (Expr × Expr × Bool) := #[]
+    let collectionBudget ← Export.SearchBudget.create 256
+    let mut emptyCollections : Std.HashMap Expr (Option Expr) := {}
     for domain in domains do
       let some down ← projection? domain type | continue
       let eliminate ← withLocalDeclD `x domain fun x => do
@@ -199,8 +201,8 @@ private def simplifyEmptyCore (goal : MVarId) (type empty : Expr) : MetaM (Optio
       -- one, and every closed term of such a type in the goal and the
       -- hypotheses (`f ⁻¹' s : Set α`), to the canonical
       -- `fun y => (empty y).elim`, so that `P f` and `P g` become the same
-      -- statement. A set is rewritten to `∅` (`Set α` is `α → Prop`), which
-      -- the simp set knows (`f '' ∅ = ∅`).
+      -- statement. A function-valued collection can use its existing `∅`,
+      -- letting ordinary simp lemmas for empty collections apply.
       let mut locals : Array Expr := #[]
       for decl in ← getLCtx do
         unless decl.isImplementationDetail do locals := locals.push decl.toExpr
@@ -221,7 +223,7 @@ private def simplifyEmptyCore (goal : MVarId) (type empty : Expr) : MetaM (Optio
           -- A type with a single value once the domain is empty (`List α`,
           -- `Option α`, `Finset α`): every term of it is `default`, so `l`
           -- and `[]` become the same term.
-          -- (Functions and sets have their canonical value below.)
+          -- Functions have their canonical value below.
           if !(← whnfD declared).isForall && !(← isProp declared) && (← getEnv).contains `Unique &&
               !term.isAppOf ``Inhabited.default && (declared.find? (· == domain)).isSome then
             let unique ← goal.withContext <| withNewLocalInstances instances 0 <|
@@ -233,22 +235,25 @@ private def simplifyEmptyCore (goal : MVarId) (type empty : Expr) : MetaM (Optio
           let .forallE _ argument result _ ← whnf declared | continue
           if result.hasLooseBVars || (← isProp declared) then continue
           unless ← isDefEq argument domain do continue
-          let set := declared.isAppOf `Set && (← getEnv).contains `Set
-          let canonical ← withLocalDeclD `y domain fun y => do
-            mkLambdaFVars #[y] <| ← if set && result.isProp then pure (mkConst ``False)
-              else mkAppOptM ``False.elim #[result, mkApp eliminate y]
+          let mut collection := emptyCollections[declared]?.getD none
+          if !emptyCollections.contains declared then
+            let searched ← collectionBudget.run do
+              let some inst ← synthInstance? (← mkAppM ``EmptyCollection #[declared]) | return none
+              return some (← mkAppOptM ``EmptyCollection.emptyCollection #[declared, inst])
+            collection := searched.getD none
+            emptyCollections := emptyCollections.insert declared collection
+          let canonical ← match collection with
+            | some value => pure value
+            | none => withLocalDeclD `y domain fun y => do
+              mkLambdaFVars #[y] (← mkFalseElim result (mkApp eliminate y))
+          if term == canonical then continue
           let pointwise ← withLocalDeclD `y domain fun y => do
             let equation ← mkEq (mkApp term y) (mkApp canonical y).headBeta
-            mkLambdaFVars #[y] (← mkAppOptM ``False.elim #[equation, mkApp eliminate y])
-          let equation ← mkAppM ``funext #[pointwise]
-          if set then
-            let empty ← mkAppOptM ``EmptyCollection.emptyCollection #[declared, none]
-            let statement ← mkEq term empty
-            if ← isDefEq (← inferType equation) statement then
-              canonicalEquations := canonicalEquations.push (term, ← mkExpectedTypeHint equation statement, true)
-              continue
-          canonicalEquations := canonicalEquations.push (term, equation, false)
-          theorems ← theorems.add (.other `emptyDomainFunction) #[] equation
+            mkLambdaFVars #[y] (← mkFalseElim equation (mkApp eliminate y))
+          let equation ← mkExpectedTypeHint (← mkAppM ``funext #[pointwise]) (← mkEq term canonical)
+          canonicalEquations := canonicalEquations.push (term, equation, collection.isSome)
+          if collection.isNone then
+            theorems ← theorems.add (.other `emptyDomainFunction) #[] equation
         catch _ => saved.restore
     -- A hypothesis that the emptiness alone refutes (`Nonempty ↥s` with `s`
     -- in an empty type) closes the goal before any rewriting of terms, which
@@ -271,17 +276,16 @@ private def simplifyEmptyCore (goal : MVarId) (type empty : Expr) : MetaM (Optio
           saved.restore
           return none : MetaM (Option (Option MVarId))) then
       return closed
-    -- The first pass rewrites the maximal terms (not inside another one, as
-    -- `f` is inside `g ∘ f`) and all sets.
-    let setEquations := canonicalEquations.filterMap fun (term, equation, set) =>
+    -- The first pass rewrites maximal terms and terms with a designated `∅`.
+    let firstEquations := canonicalEquations.filterMap fun (term, equation, collection) =>
       let inner := canonicalEquations.any fun (other, _, _) =>
         other != term && (other.find? (· == term)).isSome
-      if set || !inner then some equation else none
-    if !setEquations.isEmpty then
-      let mut sets : SimpTheorems := {}
-      for equation in setEquations do
-        sets ← sets.add (.other `emptyDomainSet) #[] equation
-      let context ← Simp.mkContext { maxSteps := 2048 } #[sets] (← getSimpCongrTheorems)
+      if collection || !inner then some equation else none
+    if !firstEquations.isEmpty then
+      let mut firstPass : SimpTheorems := {}
+      for equation in firstEquations do
+        firstPass ← firstPass.add (.other `emptyDomainCanonical) #[] equation
+      let context ← Simp.mkContext { maxSteps := 2048 } #[firstPass] (← getSimpCongrTheorems)
       let saved ← saveState
       try
         -- The target and the hypotheses, but not the emptiness assumption

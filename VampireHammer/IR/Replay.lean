@@ -182,22 +182,63 @@ private def universeOf? (τ : Expr) : MetaM (Option Level) := do
   let .sort level ← whnfD (← inferType τ) | return none
   return level.dec
 
-/-- A subtype such as a subgroup carrier can be printed in its reduced form,
-which hides the coercion used to index its `One` instance. Try that spelling
-from the local values occurring in the type. -/
-private def identityWitness? (type : Expr) (u : Level) : MetaM (Option Expr) := do
-  let one (α : Expr) : MetaM (Option Expr) := do
-    let .some inst ← trySynthInstance (mkApp (mkConst ``One [u]) α) | return none
-    return some (mkApp2 (mkConst ``One.one [u]) α inst)
-  if let some value ← one type then return some value
-  unless (← whnfD type).isAppOfArity ``Subtype 2 do return none
-  for id in (collectFVars {} type).fvarIds do
-    let saved ← saveState
-    if let some carrier ← coerceToSort? (.fvar id) then
-      if ← isDefEq carrier type then
-        if let some value ← one carrier then return some value
-    saved.restore
+/-- Check an optional witness in the current replay context. In particular a
+coercion or instance with pending assignments cannot escape a failed probe. -/
+private def checkedEvidence? (expected : Expr) (find : MetaM (Option Expr)) :
+    MetaM (Option Expr) := do
+  let saved ← saveState
+  try
+    if let some result ← find then
+      let result ← instantiateMVars result
+      let context ← getLCtx
+      unless result.hasMVar || result.hasLooseBVars || result.hasSorry ||
+          (collectFVars {} result).fvarIds.any (!context.contains ·) do
+        if ← isDefEq (← inferType result) expected then
+          Meta.check result
+          return some result
+  catch error =>
+    if error.isInterrupt || error.isRuntime then
+      saved.restore
+      throw error
+  saved.restore
   return none
+
+private def oneEvidence? (type : Expr) (u level : Level) : MetaM (Option Expr) := do
+  let .some inst ← trySynthInstance (mkApp (mkConst ``One [u]) type) | return none
+  let value := mkApp2 (mkConst ``One.one [u]) type inst
+  return some (mkApp2 (mkConst ``Nonempty.intro [level]) type value)
+
+/-- Normalization can hide the spelling used to index instances for a
+bundled carrier. Try the coerced types of local values occurring in the
+subtype, accepting only a definitionally equal carrier and actual evidence.
+`Nonempty` synthesis also uses registered `Inhabited` instances. Some
+carriers (such as a subgroup) supply `One` without either instance. -/
+private def carrierEvidence? (type nonempty : Expr) (level : Level) : MetaM (Option Expr) := do
+  let reduced ← whnfD type
+  unless reduced.isAppOfArity ``Subtype 2 do return none
+  let budget ← Export.SearchBudget.create 256
+  let result ← budget.run do
+    let vars := collectFVars {} type
+    let vars := if reduced == type then vars else collectFVars vars reduced
+    let context ← getLCtx
+    let mut attempts := 0
+    for id in vars.fvarIds do
+      if attempts >= 8 then break
+      let some decl := context.find? id | continue
+      if decl.type.isSort || (← isProp decl.type) then continue
+      attempts := attempts + 1
+      let result ← checkedEvidence? nonempty do
+        let some carrier ← coerceToSort? decl.toExpr | return none
+        let carrier ← instantiateMVars carrier
+        if carrier == type || carrier.hasMVar || carrier.hasLooseBVars then return none
+        unless ← isDefEq carrier type do return none
+        if let some proof ← synthInstance? (mkApp (mkConst ``Nonempty [level]) carrier) then
+          return some proof
+        let some u := level.dec | return none
+        oneEvidence? carrier u level
+      if result.isSome then return result
+    return none
+  return result.getD none
 
 /-- A `Nonempty τ` instance: by instance synthesis, from a hint, or from a
 value the local context provides (possibly through local functions). -/
@@ -212,9 +253,10 @@ private def inhabitant? (type : Expr) (evidence? : Option Inhabitants := none) :
     if let .some inst ← trySynthInstance type then
       return some (mkApp2 (mkConst ``Nonempty.intro [level]) type inst)
   if let some u := level.dec then
-    if let some value ← identityWitness? type u then
-      trace[vampire.routes] "Lean synthesized an identity witness for {type}"
-      return some (mkApp2 (mkConst ``Nonempty.intro [level]) type value)
+    if let some proof ← checkedEvidence? nonempty (oneEvidence? type u level) then return some proof
+  if let some proof ← carrierEvidence? type nonempty level then
+    trace[vampire.routes] "Lean recovered inhabitation evidence for the carrier {type}"
+    return some proof
   let some evidence := evidence? | return none
   -- Each type gets the whole search budget: a type without evidence must not
   -- exhaust it for the next one.
@@ -267,6 +309,25 @@ private def toNonempty (τ : Expr) (evidence? : Option Inhabitants := none) : Me
   let sort := mkSort (.succ u)
   let predicate := Expr.lam `α sort (mkApp (mkConst ``Nonempty [.succ u]) (.bvar 0)) .default
   return mkApp4 (mkConst ``Subtype.mk [.succ (.succ u)]) sort predicate τ inst
+
+/-- A polymorphic sort constructor may have an `Inhabited` instance that
+depends on `Inhabited` parameters. Its type parameters already carry proofs
+of `Nonempty`; provide the corresponding dictionaries for instance search. -/
+private def toNonemptySort (τ : Expr) (evidence : Inhabitants) (params : Array Expr) : MetaM Expr := do
+  if params.isEmpty then return ← toNonempty τ evidence
+  let saved ← saveState
+  try toNonempty τ evidence
+  catch _ =>
+    saved.restore
+    let rec withInstances (i : Nat) : MetaM Expr := do
+      if h : i < params.size then
+        let proof ← mkAppM ``Subtype.property #[params[i]]
+        let instance_ ← mkAppM ``Classical.inhabited_of_nonempty #[proof]
+        mapLetDeclZeta `inhabitedParam (← inferType instance_) instance_ fun _ =>
+          withInstances (i + 1)
+      else
+        toNonempty τ evidence
+    withInstances 0
 
 /-- The local signature's conditional: `Bool.ite'`, which takes no
 `Decidable` instance. The backend's FOOL handlers expect it, and it needs no
@@ -1221,7 +1282,7 @@ private partial def withSorts (problem : Problem) (output : Output) (evidence : 
           decl.interp.erased fun insts _ => do
         let applied ← real.tycon c [] (params.map typeOf ++ insts)
         try
-          let value ← toNonempty applied evidence
+          let value ← toNonemptySort applied evidence params
           let some u ← universeOf? applied | throwError "not a type"
           return (← mkLambdaFVars (params ++ insts) value, mkConst ``NonemptyType [u], true, u)
         catch error =>
@@ -1238,7 +1299,7 @@ private partial def withSorts (problem : Problem) (output : Output) (evidence : 
     let applied ← if output.dialect.polymorphic then real.tycon c [] (params.map typeOf)
       else Interpret.interpTy real #[] (.con c args)
     try
-      let value ← toNonempty applied evidence
+      let value ← toNonemptySort applied evidence params
       let some u ← universeOf? applied | throwError "not a type"
       return (← mkForallFVars params (mkConst ``NonemptyType [u]), ← mkLambdaFVars params value,
         true, u)

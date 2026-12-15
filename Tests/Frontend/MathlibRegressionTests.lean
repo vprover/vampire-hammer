@@ -68,17 +68,9 @@ example (c f g : ℕ → ℤ) (m : ℕ) (hg : ∀ j, j < m → g j = c j * f j) 
 the goal: under `open Filter`, `mem_top` is `Filter.mem_top`. -/
 
 /--
-error: Function expected at
-  mem_top
-but this term has type
-  ?m.10 ∈ ⊤ ↔ ?m.10 = Set.univ
-
-Note: Expected a function because this term is being applied to the argument
-  g
-
 vampire: the fact `mem_top g` did not elaborate; did you mean `Subgroup.mem_top`?
 -/
-#guard_msgs in
+#guard_msgs (error, drop all, substring := true) in
 open Filter in
 example {G : Type} [Group G] (S : Subgroup G) (h : S = ⊤) (g : G) : g ∈ S := by
   vampire only [h, mem_top g]

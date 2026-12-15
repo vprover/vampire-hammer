@@ -261,10 +261,21 @@ elab "fixed_premise_replay " target:ident "[" premises:ident,* "]" : tactic => d
   auditHeldOutProof (← instantiateMVars (mkMVar original)) reference.getAppFn.constName!
   VampireHammer.timingLog "FIXED_PREMISE_PROOF_COMPLETE"
 
+syntax (name := fixedPremiseProof) "fixedPremiseProof% " ident "[" ident,* "]" : term
+
+@[term_elab fixedPremiseProof] def elabFixedPremiseProof : Term.TermElab := fun stx expectedType? => do
+  let `(term| fixedPremiseProof% $target:ident [$premises,*]) := stx | throwUnsupportedSyntax
+  -- With an exhausted heartbeat budget, Lean's recovery can hit another
+  -- timeout while admitting the goal, before logging the actual tactic error.
+  Term.withoutErrToSorry do
+    let proof ← Term.elabTerm (← `(term| by fixed_premise_replay $target:ident [$premises,*])) expectedType?
+    Term.synthesizeSyntheticMVarsNoPostponing
+    instantiateMVars proof
+
 /-- Replay the type of an existing theorem with explicitly named premises
 available when it was declared. Only diagnostic mode extracts instances from its body. -/
 elab "fixed_premise_declaration " target:ident "[" premises:ident,* "]" : command => do
-  Command.elabCommand (← `(command| example : fixedPremiseType% $target:ident := by
-    fixed_premise_replay $target:ident [$premises,*]))
+  Command.elabCommand (← `(command| example : fixedPremiseType% $target:ident :=
+    @(fixedPremiseProof% $target:ident [$premises,*])))
 
 end FixedPremiseEval

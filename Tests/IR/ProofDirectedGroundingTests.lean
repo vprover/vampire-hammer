@@ -89,6 +89,53 @@ set_option vampire.irProofDirectedGrounding false in
 example {α : Type u} (x : α) (m : Nat) : (wrap x, wrap m) = (x, m) := by
   run_tac checkGroundReplay ""
 
+-- The retry can use only a bounded part of the outer clock, after the
+-- focused slice settles. Equal decisecond allocations cannot justify it.
+run_meta do
+  let clock : SearchClock := ⟨some (← IO.mkRef 2200)⟩
+  clock.slice 1000 fun focus => focus.charge 1000
+  unless (← clock.focusedGroundRetryCap 290) == some 300 do
+    throwError "expected one quarter of the remaining outer search time"
+  unless (← clock.focusedGroundRetryCap 300).isNone do
+    throwError "an equal decisecond limit should decline the ground retry"
+  clock.slice 300 fun retry => retry.charge 200
+  unless (← clock.available) == some 1000 do
+    throwError "the outer clock did not charge the grounded retry"
+
+private def checkFocusedGroundRetry (retry : Bool) : TacticM Unit := do
+  let saved ← getTraceState
+  try
+    let options := if retry then "--random_seed 1700" else "--random_seed 1701"
+    withOptions (fun opts => vampire.irOptions.set (opts.setBool `trace.vampire.routes true) options) do
+      evalTactic (← `(tactic| vampire only [wrap_eq, noise0, noise1, noise2, noise3]))
+    let messages ← (← getTraces).toArray.mapM (·.msg.toString)
+    let verdict := if retry then "Timeout" else "GaveUp"
+    unless messages.any (fun m => m.contains "/tf1/ground/tf0".toSlice &&
+        m.contains s!"SZS status {verdict}".toSlice) do
+      throwError "expected the short focused ground search to finish with {verdict}"
+    if messages.any (·.contains "/ground/outer-retry/tf0 replayed successfully") != retry then
+      throwError "the outer ground retry should replay after Timeout only"
+    if messages.any (·.contains "retrying the same input with") != retry then
+      throwError "the outer ground retry should be admitted after Timeout only"
+  finally
+    setTraceState saved
+
+section FocusedGroundRetry
+
+set_option vampire.executable "Tests/testdata/scripts/focused-ground-timeout-vampire.sh"
+set_option vampire.focusedSearch true
+set_option vampire.irStagedExport false
+set_option vampire.irProofDirectedGrounding false
+set_option vampire.timeLimit 3
+
+example {α : Type u} (x : α) (m : Nat) : (wrap x, wrap m) = (x, m) := by
+  run_tac checkFocusedGroundRetry true
+
+example {α : Type u} (x : α) (m : Nat) : (wrap x, wrap m) = (x, m) := by
+  run_tac checkFocusedGroundRetry false
+
+end FocusedGroundRetry
+
 set_option vampire.timeLimit 1 in
 example {α : Type u} (_x : α) (_m : Nat) : True := by
   fail_if_success
@@ -127,5 +174,97 @@ example {α : Type} (_a : α) (P : Prop) (h : ∀ _ : α, P) : P := by
 example {α : Type} (P : Prop) (h : ∀ _ : α, P)
     (selected : ∃ _a : α, True) (_excluded : Nonempty α) : P := by
   vampire only [(h (Classical.choose selected))]
+
+universe v
+
+private inductive LevelSample : Type u where
+  | mk (value : Nat)
+
+@[irreducible] private def levelLift.{r,s} (a : LevelSample.{s}) : LevelSample.{max r s} :=
+  match a with | .mk n => .mk n
+
+private theorem levelLift_id' (a : LevelSample.{max u v}) : levelLift.{u,max u v} a = a := by
+  unfold levelLift
+  cases a
+  rfl
+
+-- The observed lift determines a universe that occurs only inside `max`
+-- in the selected theorem. Its instance must share the goal's IR sort.
+set_option vampire.irAlignDefinitions false in
+set_option vampire.unfoldMode "plan" in
+set_option vampire.timeLimit 2 in
+example (a : LevelSample.{u}) : levelLift.{u,u} a = a := by
+  fail_if_success have : levelLift.{u,u} a = a := by vampire only []
+  vampire only [levelLift_id']
+
+
+namespace Staged
+
+opaque a : (n : Nat) → Fin n → Prop
+opaque b : (n : Nat) → Fin n → Prop
+opaque c : (n : Nat) → Fin n → Prop
+opaque reached : Prop
+axiom x : Fin 1
+axiom start : a 1 x
+axiom ab (n : Nat) (y : Fin n) : a n y → b n y
+axiom bc (n : Nat) (y : Fin n) : b n y → c n y
+axiom finish (n : Nat) (y : Fin n) : c n y → reached
+
+private def expectRoutes (tactic : Syntax) (expected : Array String) (absent : Array String := #[]) :
+    TacticM Unit := do
+  let saved ← getTraceState
+  try
+    withOptions (·.setBool `trace.vampire.routes true) (evalTactic tactic)
+    let messages ← (← getTraces).toArray.mapM (·.msg.toString)
+    let mut next := 0
+    for message in messages do
+      if absent.any (message.contains ·) then throwError "unexpected route: {message}"
+      if let some fragment := expected[next]? then
+        if message.contains fragment then next := next + 1
+    unless next == expected.size do throwError "missing staged route after {expected.extract 0 next}"
+  finally
+    setTraceState saved
+
+-- The two-pass setting leaves the earlier rule unspecialized. The completed
+-- focused export gets a model, then its checked c-at-x fact seeds refinement.
+set_option vampire.focusedSearch true in
+set_option vampire.irGroundingMode "current" in
+example : reached := by
+  run_tac do
+    expectRoutes (← `(tactic| vampire only [finish, bc, ab, start]))
+      #["focused route/tf0 failed during search: vampire: Vampire did not find a proof (tf0, SZS status Satisfiable)",
+        "focused targeted route/tf0 replayed successfully"] #["focused base route"]
+
+set_option vampire.focusedSearch true in
+set_option vampire.irStagedExportHeartbeats 1 in
+set_option vampire.timeLimit 2 in
+example (_excluded : c 1 x) : True := by
+  fail_if_success have : reached := by vampire only [finish]
+  trivial
+
+structure Wrap where
+  value : Nat
+
+def peel (x : Wrap) : Nat := x.value
+def put (x : Nat) : Wrap := ⟨x⟩
+
+-- A local checkpoint triggers base search, then the original rich wide
+-- route recovers the inverse needed by the selected premise.
+set_option vampire.focusedSearch true in
+set_option vampire.irStagedExportHeartbeats 1 in
+set_option vampire.rewriteIndexLemmas false in
+example (P : Nat → Prop) (x : Nat) (h : P (peel (put x))) : P x := by
+  run_tac do
+    expectRoutes (← `(tactic| vampire only [*]))
+      #["focused base route/tf0 failed during search", "focused route/tf0 failed during search",
+        "wide route 1/tf0 replayed successfully"]
+
+set_option vampire.focusedSearch true in
+example (P Q : Prop) (h : P → Q) (hp : P) : Q := by
+  run_tac do
+    expectRoutes (← `(tactic| vampire only [*]))
+      #["focused route/tf0 replayed successfully"] #["focused base route", "focused targeted route"]
+
+end Staged
 
 end ProofDirectedGroundingTests

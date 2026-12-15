@@ -51,6 +51,16 @@ def available (clock : SearchClock) : BaseIO (Option Nat) :=
 def canSearch (clock : SearchClock) : BaseIO Bool := do
   return (← clock.available).all (· ≥ minSearchMs)
 
+/-- The decisecond allowance passed to Vampire for a finite search. -/
+def proverDeciseconds (ms : Nat) : Nat := max 1 (ms / 100)
+
+/-- At most one quarter of the remaining outer search time, with a strictly
+larger allowance than the grounded run that already timed out. -/
+def focusedGroundRetryCap (clock : SearchClock) (timedOutMs : Nat) : BaseIO (Option Nat) := do
+  let cap := min 500 ((← clock.available).getD 2000 / 4)
+  return if cap ≥ minSearchMs && proverDeciseconds cap > proverDeciseconds timedOutMs
+    then some cap else none
+
 def charge (clock : SearchClock) (ms : Nat) : BaseIO Unit :=
   match clock.remaining? with
   | none => pure ()

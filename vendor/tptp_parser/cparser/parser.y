@@ -27,6 +27,17 @@ static lean_object *thf_apply_unit(lean_object *apply) {
           Tptp_mk_ThfBinaryAssoc_thfApplyFormula(apply)))));
 }
 
+/* Vampire may print the negation constant without parentheses in an
+ * application. Give it the same AST as the THF connective term (~). */
+static lean_object *thf_negation_unit(lean_object *connective) {
+  return Tptp_mk_ThfUnitFormula_thfUnitaryFormula(
+    Tptp_mk_ThfUnitaryFormula_thfAtomicFormula(
+      Tptp_mk_ThfAtomicFormula_thfDefinedAtomic(
+        Tptp_mk_ThfDefinedAtomic_thfConnTerm(
+          Tptp_mk_ThfConnTerm_thfUnaryConnective(
+            Tptp_mk_ThfUnaryConnective_unaryConnective(connective))))));
+}
+
 static lean_object *parse_integer(const char *text) {
   return lean_cstr_to_int(text + (text[0] == '+'));
 }
@@ -575,6 +586,17 @@ thf_apply_formula:
           Tptp_mk_ThfDefinedAtomic_thfConnTerm(
             Tptp_mk_ThfConnTerm_infixEquality($1)))));
     $$ = Tptp_mk_ThfApplyFormula_thfUnitFormulaThfUnitFormula(head, $3);
+  }
+  | unary_connective "@" thf_unit_formula {
+    $$ = Tptp_mk_ThfApplyFormula_thfUnitFormulaThfUnitFormula(thf_negation_unit($1), $3);
+  }
+  | thf_unit_formula "@" unary_connective "@" thf_unit_formula {
+    lean_object *applied = Tptp_mk_ThfApplyFormula_thfUnitFormulaThfUnitFormula($1, thf_negation_unit($3));
+    $$ = Tptp_mk_ThfApplyFormula_thfApplyFormulaThfUnitFormula(applied, $5);
+  }
+  | thf_apply_formula "@" unary_connective "@" thf_unit_formula {
+    lean_object *applied = Tptp_mk_ThfApplyFormula_thfApplyFormulaThfUnitFormula($1, thf_negation_unit($3));
+    $$ = Tptp_mk_ThfApplyFormula_thfApplyFormulaThfUnitFormula(applied, $5);
   }
   | thf_unit_formula "@" thf_unit_formula { $$ = Tptp_mk_ThfApplyFormula_thfUnitFormulaThfUnitFormula($1, $3); }
   | thf_apply_formula "@" thf_unit_formula { $$ = Tptp_mk_ThfApplyFormula_thfApplyFormulaThfUnitFormula($1, $3); }

@@ -18,6 +18,9 @@ for all local hypotheses. Without a list, all local hypotheses are used;
 empty-domain reasoning retain local data and proof dependencies of the goal,
 local data and selected facts. Declared `[Nonempty α]` instances can supply
 data witnesses. Supply other local proofs or `Nonempty` witnesses explicitly.
+A selected structure value can provide a witness through one of its data
+fields. For example, `vampire only [h, w]` can use `w.point : α` when
+replay needs an element of `α`.
 
 Any `(name := value)` sets the option `vampire.name` for the call; the value
 is a number, a string, or `true`/`false`, as the option requires.
@@ -26,9 +29,23 @@ is a number, a string, or `true`/`false`, as the option requires.
 arguments. They log the TPTP problem, Vampire's SZS status, and the
 decoded and validated proof, respectively, without closing the goal.
 
+When `vampire` fails, its error summarizes the stage and outcome of the
+attempted routes. A Lean heartbeat limit reached during preprocessing names
+the stage and indicates Lean's `maxHeartbeats` limit. A Vampire search
+timeout reports its SZS status and, when available, the search allowance
+for that attempt. `Satisfiable` and `CounterSatisfiable` indicate a model of
+the exported problem.
+If every Vampire search returns a model, the Lean statement may fail under its
+hypotheses, or the export may be too weak. Try constructing a Lean
+counterexample and use `vampire_export` with the same arguments to check
+for missing hypotheses or defining equations.
+When Vampire reports a refutation, the error can distinguish proof decoding,
+validation, and Lean replay failures.
+
 Set `trace.vampire.routes` to see the assertions each search received,
 the local hypotheses that were omitted or contain opaque terms, the Lean
 statements of specialized lemmas, and the stage where a route failed.
+Set `trace.vampire.replay` to inspect individual proof steps during Lean replay.
 Set `vampire.outputPath` to keep the TPTP input and Vampire's output.
 
 ## Options
@@ -42,12 +59,13 @@ Set `vampire.outputPath` to keep the TPTP input and Vampire's output.
 | `vampire.attributeLemmas` | `true` | Select relevant simp and grind theorem instances for the TF0 problem |
 | `vampire.autoUnfold` | `true` | Unfold definitions whose applications require higher-order TF0 arguments |
 | `vampire.autoUnfoldLimit` | `32` | Maximum automatic definition expansions per source fact |
-| `vampire.cache` | `true` | Reuse completed kernel-checked Lean proofs from a bounded in-memory cache in this Lean process |
+| `vampire.cache` | `true` | Reuse completed Lean proofs through the in-memory and disk caches |
+| `vampire.cacheDir` | `""` | Override the directory for persistent proof entries. Relative paths resolve from Lean’s working directory. |
 | `vampire.coercionBridges` | `true` | Relate coerced bundled maps to the plain functions of the problem (from bundled-map hints and `@[simp]` coercion lemmas) |
-| `vampire.coercionLaws` | `true` | Add extensionality and coercion injectivity for each bundled coercion of the problem |
+| `vampire.coercionLaws` | `true` | Add checked injectivity and pointwise extensionality laws for observed coercions and projections in the wide export, using structure fields, constructor equality or Mathlib lemmas |
 | `vampire.datatypes` | `true` | Race an extra first-order search that declares the recursive inductive types the problem mentions as Vampire datatypes, with structural induction (needs a Vampire build that parses TPTP `datatype` units; otherwise that search fails and the others proceed) |
 | `vampire.dataWitnessHeartbeats` | `4000` | Shared heartbeat allowance for optional data-witness instantiation (0 disables it) |
-| `vampire.dataWitnesses` | `true` | Instantiate data arguments of explicit premises with non-proposition hints and local data |
+| `vampire.dataWitnesses` | `true` | Instantiate data arguments of explicit premises using hints, local bundled values and applications of their coercions or function-valued data fields |
 | `vampire.decomposeGoals` | `true` | Try bounded constructor and extensionality decomposition after the original export attempt |
 | `vampire.decompositionGoalLimit` | `8` | Maximum generated subgoals in structural goal preparation |
 | `vampire.decompositionProcessors` | `50` | With `parallel`, a goal the decomposition can split races it against the main attempt from the start. The decomposition gets this percentage of the processors first (rounded up), and the main attempt the rest (at least one). Both may use the whole `timeLimit`. |
@@ -58,23 +76,27 @@ Set `vampire.outputPath` to keep the TPTP input and Vampire's output.
 | `vampire.diagnosticCase` | `""` | Case identity attached to durable diagnostic events in batched benchmarks |
 | `vampire.directProof` | `true` | Try to close the goal from the selected facts without translation before calling Vampire |
 | `vampire.directProofHeartbeats` | `2000` | Shared heartbeat allowance for optional direct proof attempts (0 disables them) |
+| `vampire.diskCache` | `true` | Reuse cached Lean proofs across processes and builds |
 | `vampire.executable` | `""` | Path to the Vampire executable (empty: the package-built Vampire, else `vampire` on PATH) |
-| `vampire.exposeGoalBinders` | `true` | Expose definitionally hidden universal binders before negating the goal |
+| `vampire.exposeGoalBinders` | `true` | Expose definitionally hidden universal binders before negating the goal. For a quantified property of a composite map, expose the selected evidence for each stage when available |
 | `vampire.extLemmas` | `true` | Select `@[ext]` theorems at the types of the problem's equations, instantiated at their sides |
 | `vampire.grindMaxHeartbeats` | `100000` | Heartbeat limit (in thousands) for each `grind` fallback step; 0 uses only the enclosing limit |
 | `vampire.instanceDefinitions` | `true` | Add the defining equivalence of proposition-valued class operations whose instance is declared in the current module and reduces to a logical formula |
 | `vampire.irAlignDefinitions` | `true` | Enable the post-translation alignment pass over ground facts, including applicable equation, unfolding, coercion, and inverse facts |
 | `vampire.irAlternativeAttempt` | `true` | vampire with irInstances, when a selected fact is polymorphic over a class instance: also search the goal's export in the other irInstanceMode ("monomorphize" behind the default "equations", and the reverse), racing the other renderings in parallel mode and after they fail otherwise |
 | `vampire.irAlternativeShare` | `30` | vampire with irAlternativeAttempt in sequential mode: percentage of the search budget the other renderings leave for the alternative instance mode's export |
+| `vampire.irConstructorWitness` | `true` | Try a bounded search after a selected existential equality exposes a constructor for a local value in the goal. |
 | `vampire.irEncoding` | `true` | vampire: also search a ground higher-order problem in its first-order (TF0) encoding |
 | `vampire.irEncodingFirst` | `false` | vampire: try the first-order encoding of a higher-order problem before the native rendering |
 | `vampire.irGroundingMode` | `"worklist"` | Ground dependent premises with a relevance worklist, the original two passes (`"current"`), or those passes repeated (`"extra"`) |
 | `vampire.irGroundingRetryLimit` | `128` | Maximum worklist premise revisits after the first pass |
 | `vampire.irGroundUniverses` | `false` | vampire: make a problem whose sorts span several universes ground before the search, instead of searching it in universe-free TF1 and making the proof ground afterwards |
 | `vampire.irProofDirectedGrounding` | `true` | Briefly reprove a polymorphic refutation with grounded facts when its universes differ or replay lacks sort inhabitants |
+| `vampire.irProofSelectorProjection` | `true` | On the focused route, export a selected rule about a proof-dependent value as a guarded existence statement when the goal does not mention the selector. |
 | `vampire.irEraseInstanceSorts` | `false` | With irInstanceMode "equations": sorts do not depend on instances (`@MulAction G α inst` is the sort `MulAction(G, α)`), so facts over dependent instance binders stay polymorphic; replay recovers each instance from the symbols' recorded instance terms or by unification within its step |
 | `vampire.irGuardedCarriers` | `true` | On the wide route, rewrite supported indexed quantifiers to guarded natural numbers or padded packed carriers |
 | `vampire.irGuardedSections` | `true` | Represent supported dependent functions and predicates on them using guarded sections of packed fibers |
+| `vampire.irDependentTypingGuards` | `true` | Relate paired binders `x : B i` and `y : C (k x)` with a checked joint typing guard. The wide route and targeted refinement can use it when the goal mentions a matching predicate. |
 | `vampire.irIndexedInversion` | `true` | Export checked constructor exhaustiveness at observed indexed types and pass constructor witnesses to replay |
 | `vampire.irInstanceMode` | `"equations"` | vampire with irInstances: "monomorphize" instantiates facts with instance arguments where they meet the problem and specializes constants to their ground instances; "equations" keeps facts polymorphic and exports the definitional equalities between instance terms (proved by rfl) |
 | `vampire.irInstances` | `true` | vampire: monomorphize facts with instance arguments where they meet the problem, canonicalize instances, and specialize constants to their ground instance arguments |
@@ -84,14 +106,14 @@ Set `vampire.outputPath` to keep the TPTP input and Vampire's output.
 | `vampire.lawInstances` | `true` | Discover Std law instances for source operations and add their laws as facts |
 | `vampire.normalizeCoercions` | `true` | Add copies of instantiated facts whose coercions are in simp normal form |
 | `vampire.normalizeProofArguments` | `true` | Reduce definitionally redundant proof arguments and reflexive equality transports |
-| `vampire.objectLaws` | `false` | Instantiate object-quantified local laws at the problem's objects (experimental) |
+| `vampire.objectLaws` | `false` | Specialize quantified indices of local structure laws using matching local family types. Up to three copies per law and twelve per collection (experimental). |
 | `vampire.outputPath` | `""` | If set, save the TPTP input here and raw Vampire output beside it |
 | `vampire.parallel` | `true` | Race native HO and checked FO search after shared monomorphization, and concurrently try goal decomposition when enabled; overrides routedSlices |
 | `vampire.portfolioCores` | `0` | Maximum workers per portfolio (0 fills its processor allocation); parallel search gives each HO attempt one processor and divides the rest between direct and split searches |
 | `vampire.rewriteIndexLemmas` | `true` | Also select equations and equivalences from the whole environment whose side matches a problem term (the index of `rw?`), not only attributed ones |
 | `vampire.rewriteIndexLemmasPerTerm` | `6` | Maximum rewrite-index candidates tried per problem term, the ones sharing most symbols with the problem first |
 | `vampire.routedSlices` | `true` | In sequential search with a finite `timeLimit`, time-slice a problem with both higher- and first-order renderings: native HO gets `sliceHoFirst` percent first, FO gets `sliceFo` percent plus what HO left unspent, and HO searches again with extensionality by abstraction and the rest only if FO ended early (a finite model, `GaveUp` or another failure, not a timeout) |
-| `vampire.projectionDefinitions` | `true` | Add defining equations for structure projections and expose subtype data equality on wide routes when its projection computes |
+| `vampire.projectionDefinitions` | `true` | Add defining equations for structure projections. On the wide route, expose computing subtype data equalities and connect observed subtype operations to their use in selected premises. |
 | `vampire.relativizeSubtypes` | `true` | Relativize quantifiers over subtypes to their base type |
 | `vampire.satLratReplayLimit` | `4096` | SAT trail node budget for checked LRAT reflection (0 disables it) |
 | `vampire.satReplayLimit` | `96` | SAT replay node budget before falling back to bv_decide (0 disables replay) |
@@ -105,10 +127,36 @@ Set `vampire.outputPath` to keep the TPTP input and Vampire's output.
 | `vampire.tacticOracleLimit` | `12` | Maximum facts added by tactic oracles |
 | `vampire.tacticOracles` | `true` | Add facts proved by `positivity` (`0 < t`, `0 ≤ t`, `t ≠ 0`) and `norm_num` (closed numeral propositions) about the problem's terms, when those tactics exist |
 | `vampire.timeLimit` | `10` | External proof-search allowance in seconds, per attempt in parallel mode and shared by all searches of a call in sequential mode, measured as Vampire run time (0 means unlimited; `routedSlices` and `decompositionReserve` require a positive budget) |
-| `vampire.focusedSearch` | `true` | Try local and specialized premises first, with at most one second of the search budget. Skip this pass when at most one second is left. Time it leaves unspent stays with the wider search. |
+| `vampire.focusedSearch` | `true` | When more than one second remains, spend up to one second trying local and specialized premises first. If a mixed-universe refutation leads to a timeout on its full grounded query, the tactic can retry that query once before wide search, using the smaller of 500 ms and one quarter of the remaining budget. |
+| `vampire.irStagedExport` | `true` | Try a smaller checked problem when focused preprocessing reaches its heartbeat allowance. A model can trigger an additional search with checked facts derived from unresolved selected premises. |
+| `vampire.irStagedExportHeartbeats` | `3000` | Lean heartbeat allowance for the initial focused export, in the same units as `maxHeartbeats`. Set to `0` to disable staged export. The focused attempts share one solver budget. |
 | `vampire.unfoldMode` | `"grind"` | How definitions reach the prover. `plan`: decide once per problem which definitions to unfold and unfold them in every fact (`VampireHammer.UnfoldingPlan`; with `vampire.unfoldingPlan false`, within each fact separately). `grind`: as `grind` does, unfold only `[reducible]` definitions, in every fact; every other definition stays folded and the prover gets Lean's equation lemmas (`getEqnsFor?`) of the definitions the problem applies |
 | `vampire.unfoldingPlan` | `true` | With `vampire.unfoldMode "plan"`: decide once per problem which definitions to unfold and unfold them in every fact (see `VampireHammer.UnfoldingPlan`), instead of within each fact separately |
 | `vampire.use_portfolio` | `true` | Use Vampire portfolio mode, for first- and higher-order problems |
+
+## Proof cache
+
+When Lean re-elaborates a declaration, `vampire` can reuse a saved proof
+for the same goal, local context, tactic request, and relevant options.
+A disk entry can include the proof bodies of helper theorems generated
+during replay. Lean checks the resulting proof against the goal in the
+current environment before using it. If the entry is missing, unreadable,
+stale, or fails that check, the tactic proceeds with proof search. When
+Lake reuses an up-to-date `.olean` file, it imports the compiled declaration
+without running the tactic or looking up its cached proof.
+
+The default directory is `.lake/vampire-proof-cache` under the nearest Lake
+project containing the source file. If the source is outside a Lake project,
+Lean looks for a Lake project from its working directory and otherwise uses
+`.lake/vampire-proof-cache` there. Treat these files as local build output.
+You can delete the cache directory to reclaim space or force a cold run in
+a new Lean process.
+
+Use `set_option vampire.diskCache false` to keep reuse within a single Lean
+process. Use `set_option vampire.cache false` to disable both caches when
+you need fresh TPTP input and solver output. The
+[fixed-premise evaluator](../Tests/testdata/fixed-premises/README.md) disables
+caching so its results measure the configured prover search.
 
 ## Diagnosing definition alignment
 

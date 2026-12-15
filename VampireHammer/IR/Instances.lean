@@ -801,7 +801,8 @@ matcher or recursor and is not just a class operation (`Set.Mem s x` is
 `x ∈ s`), export `∀ ā, c ā = unfolded` at the occurrence's type and
 instance arguments (explicit arguments generalized), proved by `rfl`:
 `∀ x, id x = x`, `∀ f g x, (f ∘ g) x = f (g x)`. At most `limit`. -/
-def definitionEquations (facts goals : Array Source) (limit : Nat := 16) :
+def definitionEquations (facts goals : Array Source) (limit : Nat := 16)
+    (select : Name → Bool := fun _ => true) :
     MetaM (Array Source) := do
   let env ← getEnv
   let known : Std.HashSet Name := goals.foldl (init := {}) fun set source =>
@@ -810,6 +811,7 @@ def definitionEquations (facts goals : Array Source) (limit : Nat := 16) :
   let seen ← IO.mkRef (#[] : Array (Expr × Nat))
   let original ← getLCtx
   let eligible (name : Name) : MetaM Bool := do
+    unless select name do return false
     -- Connectives the IR has as built-ins.
     if name == ``Not || name == ``Ne || name == ``ite || name == ``dite then return false
     let some (.defnInfo info) := env.find? name | return false
@@ -934,14 +936,19 @@ def EquationSource.instantiate : EquationSource → MetaM (Expr × Expr)
       let lhs := mkAppN f xs
       return (← mkLambdaFVars xs (← mkEqRefl lhs), ← mkForallFVars xs (← mkEq lhs body))
 
-/-- Whether the value of the definition `name` recurses: it applies `name` or
-an auxiliary of it (`f._unary`), a recursor or `WellFounded.fix`. -/
+/-- Lean tags recursive definitions. Keep recursor and fixpoint bodies out of
+the raw defining equations too. Read only visible tags in a raced worker:
+imported tags are available, and current-file async state must never be awaited. -/
 private def recursiveValue (env : Environment) (name : Name) (value : Expr) : Bool :=
-  (value.find? fun e => match e with
-    | .const used _ =>
-      used == name || (name.isPrefixOf used && !isMatcherCore env used) ||
-        isAuxRecursor env used || isRecCore env used || used == ``WellFounded.fix
-    | _ => false).isSome
+  recExt.isTagged env name (asyncMode := .local) ||
+    (value.find? fun e => match e with
+      | .const used _ =>
+        used == name || isRecCore env used ||
+          (if env.isImportedConst used then isAuxRecursor env used
+           else auxRecExt.isTagged env used (asyncMode := .local)) ||
+          used == ``WellFounded.fix ||
+          used == ``WellFounded.Nat.fix || used == ``Lean.Order.fix
+      | _ => false).isSome
 
 /-- The equations of `name` without generating any theorem: the generated
 `name.eq_1 …` if present, else for a non-recursive definition its defining
@@ -1343,14 +1350,21 @@ private partial def instantiateBinders (source : Source) (levelParams : List Nam
         go (i + 1) (body.instantiate1 x) (args.push x) (locals.push x)
   go 0 statement #[] #[]
 
-/-- The applications in `e` with a constant head and no loose bound
-variables. -/
-private partial def closedApplications (e : Expr) : Array Expr := Id.run do
+/-- The applications in `sources` with a constant head and no loose bound
+variables, visited in source and expression order. -/
+private def sourceApplications (sources : Array Source) : Array Expr := Id.run do
   let mut found := #[]
-  let mut stack := [e]
+  let mut visited : Std.HashSet ExprStructEq := {}
+  let mut stack := sources.toList.map (·.statement)
   while !stack.isEmpty do
     let e :: rest := stack | break
     stack := rest
+    match e with
+    | .app .. | .lam .. | .forallE .. | .letE .. | .mdata .. | .proj .. => pure ()
+    | _ => continue
+    let node : ExprStructEq := ⟨e⟩
+    if visited.contains node then continue
+    visited := visited.insert node
     match e with
     | .app .. =>
       if e.getAppFn.isConst && !e.hasMVar then
@@ -1359,7 +1373,7 @@ private partial def closedApplications (e : Expr) : Array Expr := Id.run do
         let args := e.getAppArgs
         let closed := (args.toList.takeWhile (!·.hasLooseBVars)).length
         let candidate := if closed == args.size then e else mkAppN e.getAppFn (args.extract 0 closed)
-        if closed > 0 && !candidate.hasLooseBVars && !found.contains candidate then
+        if closed > 0 && !candidate.hasLooseBVars then
           found := found.push candidate
       stack := e.getAppFn :: e.getAppArgs.toList ++ stack
     | .lam _ d b _ | .forallE _ d b _ => stack := d :: b :: stack
@@ -1374,17 +1388,27 @@ private partial def binderPatterns (body : Expr) (vars : Array Expr) : Array Exp
   let ids := vars.filterMap fun v => if let .mvar m := v then some m else none
   let mentions (e : Expr) := (e.find? fun s => match s with | .mvar m => ids.contains m | _ => false).isSome
   let mut found := #[]
+  let mut seen : Std.HashSet Expr := {}
+  let mut visited : Std.HashSet ExprStructEq := {}
   let mut stack := [body]
   while !stack.isEmpty do
     let e :: rest := stack | break
     stack := rest
+    match e with
+    | .app .. | .lam .. | .forallE .. | .letE .. | .mdata .. | .proj .. => pure ()
+    | _ => continue
+    let node : ExprStructEq := ⟨e⟩
+    if visited.contains node then continue
+    visited := visited.insert node
     match e with
     | .app .. =>
       let args := e.getAppArgs
       if e.getAppFn.isConst then
         if let some j := (List.range args.size).reverse.find? (mentions args[·]!) then
           let p := mkAppN e.getAppFn (args.extract 0 (j + 1))
-          if !p.hasLooseBVars && !found.contains p then found := found.push p
+          if !p.hasLooseBVars && !seen.contains p then
+            found := found.push p
+            seen := seen.insert p
       stack := e.getAppFn :: args.toList ++ stack
     | .lam _ d b _ | .forallE _ d b _ => stack := d :: b :: stack
     | .letE _ t v b _ => stack := t :: v :: b :: stack
@@ -1510,23 +1534,26 @@ private partial def binderMatches (source : Source) (levelParams : List Name) (n
   -- its own budget and a fair share of `limit`, before the unseeded search.
   let mut seeds : Array (Nat × Expr) := #[]
   let mut seen : Array (Array (Option Expr)) := #[]
-  for i in [:patterns.size] do
-    let pattern := patterns[i]!
-    let fn := pattern.getAppFn
-    let k := pattern.getAppNumArgs
-    for g in ground fn.constName! do
-      if seeds.size ≥ limit then break
-      let m := min k g.getAppNumArgs
-      if m == 0 then continue
-      let saved ← saveState
-      if ← matchPrefix pattern g m then
-        let values ← required.mapM fun v => do
-          let v ← instantiateMVars v
-          return if v.hasMVar then none else some v
-        if values.any Option.isSome && !seen.contains values then
-          seen := seen.push values
-          seeds := seeds.push (i, g)
-      saved.restore
+  -- This pass finds assignments of type binders. A premise whose
+  -- unsupported binders only range over terms has no such seeds.
+  unless required.isEmpty do
+    for i in [:patterns.size] do
+      let pattern := patterns[i]!
+      let fn := pattern.getAppFn
+      let k := pattern.getAppNumArgs
+      for g in ground fn.constName! do
+        if seeds.size ≥ limit then break
+        let m := min k g.getAppNumArgs
+        if m == 0 then continue
+        let saved ← saveState
+        if ← matchPrefix pattern g m then
+          let values ← required.mapM fun v => do
+            let v ← instantiateMVars v
+            return if v.hasMVar then none else some v
+          if values.any Option.isSome && !seen.contains values then
+            seen := seen.push values
+            seeds := seeds.push (i, g)
+        saved.restore
   if seeds.size > 1 then
     let share := max 1 (limit / seeds.size)
     for (i, g) in seeds do
@@ -1622,22 +1649,40 @@ private def groundOne (source : Source) (plan : GroundingPlan) (limit : Nat)
   trace[vampire] "IR unrepresentable binders {unrepresentable} of {source.name}: {found.size} instance(s), retry={delta?.isSome}, heartbeats={(← IO.getNumHeartbeats) - start}"
   return {facts := found, assignments := insts, accepted}
 
-private abbrev ApplicationIndex := Std.HashMap Name (Array Expr)
+private structure ApplicationIndex where
+  byHead : Std.HashMap Name (Array Expr) := {}
+  seen : Std.HashSet Expr := {}
+
+private def ApplicationIndex.getD (index : ApplicationIndex) (name : Name) (fallback : Array Expr) :
+    Array Expr :=
+  index.byHead.getD name fallback
 
 private def ApplicationIndex.add (index : ApplicationIndex) (applications : Array Expr) :
     ApplicationIndex × Array Expr := Id.run do
-  let mut index := index
+  let mut byHead := index.byHead
+  let mut seen := index.seen
   let mut fresh := #[]
   for app in applications do
-    let name := app.getAppFn.constName!
-    let bucket := index.getD name #[]
-    unless bucket.contains app do
-      index := index.insert name (bucket.push app)
+    unless seen.contains app do
+      let name := app.getAppFn.constName!
+      byHead := byHead.insert name ((byHead.getD name #[]).push app)
+      seen := seen.insert app
       fresh := fresh.push app
-  return (index, fresh)
+  return ({byHead, seen}, fresh)
 
-private def sourceApplications (sources : Array Source) : Array Expr :=
-  sources.flatMap fun source => closedApplications source.statement
+/-- Specialize selected binders against applications observed in the checked export. -/
+def specializeAgainst (source : Source) (observations : Array Source) (fixedLevels : List Name)
+    (limit : Nat := 2) : MetaM (Array Source) := do
+  if let some plan ← groundingPlan? source fixedLevels then
+    let index := (ApplicationIndex.add {} (sourceApplications observations)).1
+    return (← groundOne source plan limit (index.getD · #[])).facts
+  let kinds ← leadingBinders source.statement
+  unless kinds.any id do return #[]
+  let ground ← groundPrefixes observations
+  let levelParams := (collectLevelParams {} source.statement).params.toList.filter (!fixedLevels.contains ·)
+  let attempts ← withoutModifyingState <|
+    instantiations source levelParams kinds ground limit
+  attempts.filterMapM (instantiate source levelParams kinds)
 
 private def finishGrounding (sources : Array Source) (results : Array (Array Source)) :
     Array Source :=

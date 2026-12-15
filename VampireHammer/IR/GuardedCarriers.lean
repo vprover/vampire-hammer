@@ -161,16 +161,40 @@ namespace VampireHammer.IR.GuardedCarriers
 
 open Lean Meta VampireHammer.GuardedCarrier
 
-/-- Recognize local families, inductive indices, and Vector's explicit length
-parameter. Ignore class dictionaries and higher-order arguments. -/
+/-- A structure parameter acts as an index when its last parameter is data
+and occurs in a constructor field type. The constructor's result alone always
+mentions its parameters, including phantom parameters. -/
+private def indexedStructure (env : Environment) (name : Name) : Bool := Id.run do
+  unless !Lean.isClass env name && (getStructureInfo? env name).isSome do return false
+  let some ctor := getNonRecStructureCtor? env name | return false
+  if ctor.numParams == 0 then return false
+  let mut type := ctor.type
+  for i in [:ctor.numParams] do
+    let .forallE _ domain body binder := type | return false
+    if i + 1 == ctor.numParams && (binder.isInstImplicit || domain.isSort || domain.isForall) then
+      return false
+    type := body
+  for i in [:ctor.numFields] do
+    let .forallE _ domain body _ := type | return false
+    if domain.hasLooseBVar i then return true
+    type := body
+  return false
+
+/-- `Fin` is handled separately by the native natural-number representation. -/
+private def packedFamily (env : Environment) (name : Name) (arity : Nat) : Bool :=
+  name != ``Fin && match env.find? name with
+    | some (.inductInfo info) =>
+      arity == info.numParams + info.numIndices &&
+        (info.numIndices > 0 || indexedStructure env name)
+    | _ => false
+
+/-- Recognize local families and data indices recorded in inductive or
+structure declarations. Ignore class dictionaries and higher-order arguments. -/
 private def indexedFamily? (locals : Array FVarId) (type : Expr) : MetaM (Option (Expr × Expr × Expr × Level × Level)) := do
   let .app fn i := type | return none
   let head := fn.getAppFn
   if let .const name _ := head then
-    let some (.inductInfo info) := (← getEnv).find? name | return none
-    unless (info.numIndices > 0 && type.getAppNumArgs == info.numParams + info.numIndices) ||
-        name == ``Vector do
-      return none
+    unless packedFamily (← getEnv) name type.getAppNumArgs do return none
   else if let .fvar id := head then
     unless locals.contains id do return none
   else return none
@@ -267,9 +291,7 @@ private def canMentionFamily (env : Environment) (type : Expr) : Bool :=
   if !type.isApp then false else
   match type.getAppFn with
   | .fvar _ => true
-  | .const name _ =>
-    name == ``Fin || name == ``Vector ||
-      (match env.find? name with | some (.inductInfo info) => info.numIndices > 0 | _ => false)
+  | .const name _ => name == ``Fin || packedFamily env name type.getAppNumArgs
   | _ => false
 
 private def mentionsFamily (env : Environment) (statement : Expr) : Bool :=
@@ -517,9 +539,10 @@ def encode (sources : Array Source) : MetaM (Array Source) := do
     else pure source
   return sources ++ bound ++ (← closures sources finite)
 
-/-- Align observed fixed-index comparisons that can reify as opaque partial
-applications. The left side retains the original application, including its
-index and operands, and Lean checks that it is the standard Fin comparison. -/
+/-- Align observed fixed-index comparisons that can reify as opaque
+applications, including comparisons of two goal-local values. The left side
+retains the original application, and Lean checks that it is the standard
+Fin comparison before linking it to the natural-number order. -/
 def comparisonBridges (sources : Array Source) : MetaM (Array Source) := do
   let facts ← IO.mkRef (#[] : Array Source)
   let original ← getLCtx
@@ -534,7 +557,9 @@ def comparisonBridges (sources : Array Source) : MetaM (Array Source) := do
           else if expr.isAppOfArity ``LE.le 4 then some ``Fin.le_def else none
         if let some lemma := lemma? then
           let args := expr.getAppArgs
-          if args[0]!.isAppOfArity ``Fin 1 && (args[2]!.isApp || args[3]!.isApp) then
+          let ambient (e : Expr) := e.isFVar && original.contains e.fvarId!
+          if args[0]!.isAppOfArity ``Fin 1 && (args[2]!.isApp || args[3]!.isApp ||
+              (ambient args[2]! && ambient args[3]!)) then
             let proof := mkApp3 (mkConst lemma) args[0]!.appArg! args[2]! args[3]!
             if let some (left, right) := (← inferType proof).iff? then
               if ← withoutModifyingState (isDefEq left expr) then

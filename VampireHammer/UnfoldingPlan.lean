@@ -160,15 +160,20 @@ def reduceConstructorApp? (e : Expr) : MetaM (Option Expr) := do
   unless ← withNewMCtxDepth (isDefEq e reduced) do return none
   return some reduced
 
+private structure Expansion where
+  key : Name
+  body : Expr
+  inlineProjection? : Option Name := none
+
 /-- The definition applied by `e` and `e` with one layer of it expanded.
 Class projections of concrete instances are reduced first; a projection whose
 instance field is written inline (`le x y := ∀ v w, …`) is keyed by the
 projection and the instance (`LE.le.SimpleGraph.instLE`). -/
-partial def step? (e : Expr) (fuel : Nat := 4) : MetaM (Option (Name × Expr)) := do
+private partial def expansion? (e : Expr) (fuel : Nat := 4) : MetaM (Option Expansion) := do
   let .const name _ := e.getAppFn | return none
   if ← eligible name then
     let some body ← unfoldOnce e | return none
-    return some (name, body)
+    return some { key := name, body }
   if fuel == 0 then return none
   let some info ← getProjectionFnInfo? name | return none
   unless info.fromClass do
@@ -179,7 +184,7 @@ partial def step? (e : Expr) (fuel : Nat := 4) : MetaM (Option (Name × Expr)) :
     unless value.isAppOf info.ctorName do return none
     let some field := value.getAppArgs[info.numParams + info.i]? | return none
     let extra := e.getAppArgs.extract (info.numParams + 1) e.getAppNumArgs
-    return some (name, (mkAppN field extra).headBeta)
+    return some { key := name, body := (mkAppN field extra).headBeta }
   -- Instances built by definitions such as `Function.Injective.preorder`
   -- only reduce to their field at default transparency.
   let reduced? ← withTransparency .instances <| unfoldProjInst? e
@@ -188,7 +193,7 @@ partial def step? (e : Expr) (fuel : Nat := 4) : MetaM (Option (Name × Expr)) :
     | none => withTransparency .default <| unfoldProjInst? e
   let some reduced := reduced? | return none
   let reduced ← Core.betaReduce reduced
-  if let some step ← step? reduced (fuel - 1) then return some step
+  if let some step ← expansion? reduced (fuel - 1) then return some step
   if reduced.getAppFn.isConstOf name then return none
   -- Only a field that opens to a formula or a function exposes structure.
   -- Another constant (`Nat.le` for `≤` on `ℕ`, an inductive predicate the
@@ -202,7 +207,10 @@ partial def step? (e : Expr) (fuel : Nat := 4) : MetaM (Option (Name × Expr)) :
   -- instance, whatever the type of the application, so that `{a}` and
   -- `{a} x` at `Set` are decided together and `Finset`'s `{a}` separately.
   let .const instanceName _ := (e.getArg! info.numParams).getAppFn | return none
-  return some (name ++ instanceName, reduced)
+  return some { key := name ++ instanceName, body := reduced, inlineProjection? := some name }
+
+def step? (e : Expr) (fuel : Nat := 4) : MetaM (Option (Name × Expr)) := do
+  return (← expansion? e fuel).map fun step => (step.key, step.body)
 
 /-- *Field equations*, for the `grind` unfolding mode: a class operation at a
 concrete instance whose field is written inline (`S ≤ T` at `Subgroup G`,
@@ -276,11 +284,44 @@ def isTautology (type : Expr) : MetaM Bool :=
     if let some (lhs, rhs) := body.iff? then return lhs == rhs
     return false
 
-/-- Whether the application `e`, keyed `key`, is planned. A requested
-projection name (`Singleton.singleton`, from the goal's introduction) covers
-its applications at every instance, whatever definition they reach. -/
-private def isPlanned (planned : Array Name) (e : Expr) (key : Name) : Bool :=
-  planned.any fun name => name == key || name.isPrefixOf key || e.getAppFn.isConstOf name
+/-- A requested projection covers its inline fields at every instance.
+Definition and field keys otherwise match exactly. -/
+private def isPlanned (planned : Array Name) (e : Expr) (step : Expansion) : Bool :=
+  planned.contains step.key || step.inlineProjection?.any planned.contains ||
+    e.getAppFn.constName?.any planned.contains
+
+/-- Eliminate a forwarding wrapper only when it is applied beyond its own
+parameters to a predicate argument. A bare wrapped predicate can still
+represent an opaque sort. -/
+private def computePredicateWrapper? (e : Expr) : MetaM (Option Expr) := do
+  let .app (.app ..) _ := e | return none
+  let .const name _ := e.getAppFn | return none
+  if excludedNames.contains name then return none
+  let env ← getEnv
+  let rec forwarded (name : Name) (fuel : Nat) : MetaM (Option (Nat × Nat)) := do
+    let some (.defnInfo info) := env.find? name | return none
+    let mut body := info.value.consumeMData
+    if let .const alias _ := body then
+      let fuel + 1 := fuel | return none
+      if (← getReducibilityStatus name) == .irreducible then return none
+      return ← forwarded alias fuel
+    let mut arity := 0
+    while let .lam _ _ next _ := body do
+      arity := arity + 1
+      if arity > 8 then return none
+      body := next.consumeMData
+    let .bvar index := body | return none
+    unless index < arity && (← getReducibilityStatus name) != .irreducible do return none
+    return some (arity, arity - index - 1)
+  let some (arity, index) ← forwarded name 2 | return none
+  let args := e.getAppArgs
+  unless arity < args.size do return none
+  let predicate := args[index]!
+  unless (← inferType predicate).consumeMData.isForall do return none
+  let result := (mkAppN predicate (args.extract arity args.size)).headBeta
+  unless ← isProp result do return none
+  unless ← withNewMCtxDepth (isDefEq e result) do return none
+  return some result
 
 /-- `type` with every application of a planned definition expanded, to the
 bottom: bodies are traversed again, so nested planned definitions open too. -/
@@ -291,19 +332,14 @@ def apply (planned : Array Name) (type : Expr) (constructors : Bool := true) : M
   let type ← Meta.transform type (post := fun e => do
     if constructors then
       if let some reduced ← reduceConstructorApp? e then return .visit reduced
-      -- A set-builder applied to an element is its predicate there
-      -- (`{a | p a} x` is `p x`): a type-preserving step even where the set
-      -- itself must stay opaque, so it does not wait for `Set.ofPred` to be planned.
-      if (e.isAppOf `Set.ofPred || e.isAppOf `setOf) && e.getAppNumArgs ≥ 3 then
-        let args := e.getAppArgs
-        return .visit (mkAppN args[1]! (args.extract 2 args.size)).headBeta
+      if let some reduced ← computePredicateWrapper? e then return .visit reduced
     if (← steps.get) == 0 then return .done e
     if planned.isEmpty then return .done e
     unless ← candidateHead e do return .done e
-    let some (name, body) ← (try step? e catch _ => pure none) | return .done e
-    unless isPlanned planned e name do return .done e
+    let some step ← (try expansion? e catch _ => pure none) | return .done e
+    unless isPlanned planned e step do return .done e
     steps.modify (· - 1)
-    return .visit body)
+    return .visit step.body)
   if planned.isEmpty && type == original then return original
   -- Definition bodies can carry metadata, which monomorphization rejects.
   let type := type.replace fun e => if let .mdata _ inner := e then some inner.consumeMData else none

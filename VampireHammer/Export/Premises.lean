@@ -14,6 +14,7 @@ import VampireHammer.Export.SiblingLemmas
 import VampireHammer.Export.SuggestedLemmas
 import VampireHammer.Export.TacticOracles
 import VampireHammer.Export.DataWitnesses
+import VampireHammer.Export.SearchBudget
 
 /-!
 Collect requested facts, local structure laws and attribute lemmas, and perform checked source
@@ -25,17 +26,14 @@ namespace VampireHammer.Export.Internal
 open Lean Meta Elab Tactic
 
 
-/-- Instantiate projected laws whose binders depend on earlier binders (for
-example `Category.assoc`) at the objects of the problem, so that they can pass
-the quasi-monomorphic gate of monomorphization. Off by default: the
-instantiated facts multiply the saturation work of monomorphization, which
-starves the constant-instance specialization of premises (measured as
-`Category.assoc` losing all of its specialized copies on
-`CoverByImageStructure.fac_assoc`), and produced no recoveries on the
-200-theorem sample. -/
+/-- Match the dependent binder types of projected laws against local family
+types so that the resulting instances can pass the quasi-monomorphic gate.
+Off by default because additional laws increase monomorphization work. The
+earlier category-only experiment produced no recoveries on a 200-theorem
+sample. -/
 register_option vampire.objectLaws : Bool := {
   defValue := false
-  descr := "Instantiate object-quantified local laws at the problem's objects (experimental)"
+  descr := "Specialize projected local laws by matching their dependent binders against local family types (experimental)"
 }
 
 /-- Label prefix of the facts projected from local typeclass instances. -/
@@ -53,33 +51,29 @@ private def maxLawInstantiations : Nat := 3
 /-- Maximum number of laws instantiated per collection. -/
 private def maxObjectLawFacts : Nat := 12
 
-/-- Maximum number of candidate objects per object binder. -/
-private def maxLawObjects : Nat := 8
-
-/-- `Quiver.Hom .. a b` as a pair of objects, if `type` is a hom. The
-constant is compared by name so that no Mathlib import is needed. -/
-private def homPair? (type : Expr) : MetaM (Option (Expr × Expr)) := do
+/-- Key an applied family by its head. Universes and fixed arguments are
+checked when matching the whole dependent binder type. -/
+private def lawFamily? (type : Expr) : MetaM (Option HeadIndex) := do
   let type ← whnfR type
-  let .const name _ := type.getAppFn | return none
-  unless name.toString == "Quiver.Hom" do return none
-  let args := type.getAppArgs
-  if args.size < 2 then return none
-  return some (args[args.size - 2]!, args[args.size - 1]!)
+  unless type.isApp do return none
+  match type.getAppFn with
+  | .const name _ => return some (.const name)
+  | .fvar id => return some (.fvar id)
+  | .proj name idx _ => return some (.proj name idx)
+  | _ => return none
 
-/-- The pairs of objects connected by a morphism of the problem: the types of
-the local hypotheses that are `Quiver.Hom`s. -/
-private def problemHomPairs : MetaM (Array (Expr × Expr)) := do
-  let mut pairs : Array (Expr × Expr) := #[]
-  for fvar in (← getLCtx).getFVars do
-    let decl ← fvar.fvarId!.getDecl
+/-- Index only the local declaration types present before opening any law.
+The law's own bound data must never provide evidence for specialization. -/
+private def localLawTypes : MetaM (Std.HashMap HeadIndex (Array Expr)) := do
+  let mut types : Std.HashMap HeadIndex (Array Expr) := {}
+  for decl in ← getLCtx do
     if decl.isImplementationDetail then continue
-    let type ← instantiateMVars (← inferType fvar)
+    let type ← instantiateMVars decl.type
     if type.hasMVar then continue
-    if let some pair ← homPair? type then
-      unless pair.1.hasMVar || pair.2.hasMVar do
-        unless pairs.any fun (a, b) => a == pair.1 && b == pair.2 do
-          pairs := pairs.push pair
-  return pairs
+    let some family ← lawFamily? type | continue
+    let known := types[family]?.getD #[]
+    unless known.contains type do types := types.insert family (known.push type)
+  return types
 
 /-- Whether some binder of `type` has a type mentioning an earlier binder:
 the quasi-monomorphic gate of monomorphization rejects such facts. -/
@@ -118,86 +112,55 @@ private def objectPrefix? (binders : Array Expr) : MetaM (Option (Array Expr)) :
       return none
   return some objectPrefix
 
-/-- Assignments of the object binders along the morphism graph of the problem:
-every constrained pair of assigned objects must be connected by a morphism of
-the problem. Bounded by `bound` assignments. -/
-private partial def extendLawAssignment
-    (constraints : Array (Nat × Nat)) (domains : Array (Array Expr))
-    (pairs : Array (Expr × Expr)) (bound : Nat)
-    (position : Nat) (assignment : Array Expr) (found : Array (Array Expr)) :
-    MetaM (Array (Array Expr)) := do
-  if found.size >= bound then return found
-  if position == domains.size then return found.push assignment
-  let mut result := found
-  for candidate in domains[position]! do
-    if result.size >= bound then break
-    let mut ok := true
-    for (ia, ib) in constraints do
-      let valueOf (index : Nat) : Option Expr :=
-        if index < position then assignment[index]?
-        else if index == position then some candidate else none
-      match valueOf ia, valueOf ib with
-      | some va, some vb =>
-        unless pairs.any fun (a, b) => a == va && b == vb do ok := false
-      | _, _ => pure ()
-      unless ok do break
-    if ok then
-      result ← extendLawAssignment constraints domains pairs bound (position + 1)
-        (assignment.push candidate) result
-  return result
-
-/-- Instantiate the object prefix of a projected structure law at the
-objects of the problem, along its morphisms; the data binders stay
-quantified. The raw law cannot pass the quasi-monomorphic gate, and the
-instantiated ones connect to the problem through its own morphisms. -/
-private def instantiateLawObjects (proof type : Expr) (label : String) :
+/-- Instantiate the object prefix of a projected law where every dependent
+data binder matches a local type. Matching whole types in one metavariable
+context preserves shared indices, including repeated uses within a binder. -/
+private def instantiateLawObjects (proof type : Expr) (label : String)
+    (localTypes : Std.HashMap HeadIndex (Array Expr)) (limit : Nat) :
     MetaM (Array Lemma) := do
-  let pairs ← problemHomPairs
-  if pairs.isEmpty then return #[]
-  forallTelescope type fun binders _ => do
-    let some objectPrefix ← objectPrefix? binders | return #[]
-    -- Morphism constraints from the data binders' hom types
-    let mut constraints : Array (Nat × Nat) := #[]
-    for binder in binders do
-      if objectPrefix.contains binder then continue
+  let some (objects, patterns) ← forallTelescope type fun binders _ => do
+    let some objects ← objectPrefix? binders | return none
+    let ids := objects.map Expr.fvarId!
+    let patterns ← binders[objects.size:].toArray.filterMapM fun binder => do
       let binderType ← instantiateMVars (← inferType binder)
-      let some (a, b) ← homPair? binderType | continue
-      if let some ia := objectPrefix.findIdx? (· == a) then
-        if let some ib := objectPrefix.findIdx? (· == b) then
-          unless constraints.contains (ia, ib) do
-            constraints := constraints.push (ia, ib)
-    -- Every object binder is anchored by some morphism of the problem
-    let mut anchored : Array Nat := #[]
-    for (ia, ib) in constraints do
-      unless anchored.contains ia do anchored := anchored.push ia
-      unless anchored.contains ib do anchored := anchored.push ib
-    if anchored.size < objectPrefix.size then return #[]
-    -- Candidate objects per object binder
-    let mut domains : Array (Array Expr) := #[]
-    for binder in objectPrefix do
-      let binderType ← instantiateMVars (← inferType binder)
-      let mut domain : Array Expr := #[]
-      for fvar in (← getLCtx).getFVars do
-        if binders.contains fvar then continue
-        let decl ← fvar.fvarId!.getDecl
-        if decl.isImplementationDetail then continue
-        let fvarType ← instantiateMVars (← inferType fvar)
-        if fvarType.hasMVar then continue
-        if ← isDefEq binderType fvarType then
-          domain := domain.push fvar
-          if domain.size >= maxLawObjects then break
-      if domain.isEmpty then return #[]
-      domains := domains.push domain
-    -- Assignments along the morphism graph of the problem
-    let assignments ← extendLawAssignment constraints domains pairs maxLawInstantiations
-      0 #[] #[]
-    let mut facts : Array Lemma := #[]
-    for assignment in assignments do
-      let instantiated := mkAppN proof assignment
-      let type ← instantiateMVars (← inferType instantiated)
-      unless type.hasMVar do
-        facts := facts.push ⟨⟨← mkExpectedTypeHint instantiated type, type, .leaf label⟩, #[]⟩
-    return facts
+      return if binderType.hasAnyFVar ids.contains then some binderType else none
+    return some (objects, patterns)
+    | return #[]
+  let (metas, _, _) ← forallMetaBoundedTelescope type objects.size
+  let mut constraints := #[]
+  for pattern in patterns do
+    let pattern := pattern.replaceFVars objects metas
+    let some family ← lawFamily? pattern | return #[]
+    let some candidates := localTypes[family]? | return #[]
+    constraints := constraints.push (pattern, candidates)
+  constraints := constraints.insertionSort fun left right => left.2.size < right.2.size
+  let context ← getLCtx
+  let attempts ← IO.mkRef (128 : Nat)
+  let rec search (remaining : List (Expr × Array Expr)) (found : Array (Array Expr)) :
+      MetaM (Array (Array Expr)) := do
+    if found.size >= limit then return found
+    let (pattern, candidates) :: rest := remaining | do
+      let values ← metas.mapM instantiateMVars
+      if values.any (fun value => value.hasMVar || value.hasLooseBVars ||
+          (collectFVars {} value).fvarIds.any (!context.contains ·)) || found.contains values then
+        return found
+      return found.push values
+    let mut found := found
+    for candidate in candidates do
+      if found.size >= limit || (← attempts.get) == 0 then break
+      attempts.modify (· - 1)
+      let saved ← saveState
+      if ← isDefEq pattern candidate then
+        found ← search rest found
+      saved.restore
+    return found
+  let assignments ← search constraints.toList #[]
+  assignments.filterMapM fun values => do
+    let instantiated ← instantiateMVars (mkAppN proof values)
+    let type ← instantiateMVars (← inferType instantiated)
+    if instantiated.hasMVar || type.hasMVar then return none
+    Meta.check instantiated
+    return some ⟨⟨← mkExpectedTypeHint instantiated type, type, .leaf label⟩, #[]⟩
 
 /-- Project proposition fields from the actual local structure value, including
 inherited fields. This handles both class instances and ordinary records such
@@ -206,6 +169,10 @@ lemma names are needed. -/
 private def collectLocalStructureLaws (exclude? : Option Name) : MetaM (Array Lemma) := do
   let env ← getEnv
   let mut laws := #[]
+  let mut instantiatedLaws := 0
+  let mut localTypes : Option (Std.HashMap HeadIndex (Array Expr)) := none
+  let allowance ← if vampire.objectLaws.get (← getOptions) then
+    some <$> Export.SearchAllowance.create 1024 else pure none
   for fVarId in (← getLCtx).getFVarIds do
     let decl ← fVarId.getDecl
     if decl.isAuxDecl then continue
@@ -223,9 +190,6 @@ private def collectLocalStructureLaws (exclude? : Option Name) : MetaM (Array Le
     if (Lean.getStructureInfo? env structureName).isNone then continue
     let label := if className?.isSome then typeclassLawLabel else structureLawLabel
     trace[vampire] "Extracting proposition-valued fields from local {structureName} value {decl.userName}"
-    -- Raw laws whose binders depend on earlier binders cannot pass the
-    -- quasi-monomorphic gate; only their object-instantiated versions can.
-    let mut instantiatedLaws := 0
     for fieldName in Lean.getStructureFieldsFlattened env structureName true do
       let saved ← saveState
       try
@@ -250,22 +214,16 @@ private def collectLocalStructureLaws (exclude? : Option Name) : MetaM (Array Le
           -- specialization of other facts (premises such as `Category.assoc`)
           -- during monomorphization.
           laws := laws.push ⟨⟨proof, type, .leaf fieldLabel⟩, #[]⟩
-          let objectLaws := vampire.objectLaws.get (← getOptions)
-          if objectLaws && (← binderDependsOnEarlier type) then
-            -- The raw law cannot pass the export gate itself, so also
-            -- instantiate its object binders at the problem's own objects
-            -- along its morphisms, keeping the data binders quantified.
-            let saved ← saveState
-            let instantiated ←
-              try instantiateLawObjects proof type
-                    s!"{label}{fieldName} at objects from {decl.userName} : {structureName}"
-              catch _ =>
-                saved.restore
-                pure #[]
-            for fact in instantiated do
-              if instantiatedLaws >= maxObjectLawFacts then break
-              laws := laws.push fact
-              instantiatedLaws := instantiatedLaws + 1
+          if let some allowance := allowance then
+            if instantiatedLaws < maxObjectLawFacts && (← binderDependsOnEarlier type) then
+              if localTypes.isNone then
+                localTypes := some ((← allowance.run localLawTypes).getD {})
+              let specializedLabel := s!"{label}{fieldName} at objects from {decl.userName} : {structureName}"
+              let limit := min maxLawInstantiations (maxObjectLawFacts - instantiatedLaws)
+              let instantiated := (← allowance.run
+                (instantiateLawObjects proof type specializedLabel (localTypes.getD {}) limit)).getD #[]
+              laws := laws ++ instantiated
+              instantiatedLaws := instantiatedLaws + instantiated.size
       catch _ =>
         saved.restore
         trace[vampire] "Could not inspect field {fieldName} of local structure {structureName}"

@@ -111,6 +111,7 @@ Set `vampire.outputPath` to keep the TPTP input and Vampire's output.
 | `vampire.normalizeProofArguments` | `true` | Reduce definitionally redundant proof arguments and reflexive equality transports |
 | `vampire.objectLaws` | `false` | Specialize quantified indices of local structure laws using matching local family types. Up to three copies per law and twelve per collection (experimental). |
 | `vampire.outputPath` | `""` | If set, save the TPTP input here and raw Vampire output beside it |
+| `vampire.projectLocalInstances` | `false` | In the wide export for `vampire only [*]`, project up to 32 [checked proof fields](EXPORT.md#1-collecting-the-facts) of local instance binders. Requires the wildcard and leaves library premise selection disabled |
 | `vampire.parallel` | `true` | Race native HO and checked FO search after shared monomorphization, and concurrently try goal decomposition when enabled; overrides routedSlices |
 | `vampire.portfolioCores` | `0` | Maximum workers per portfolio. Zero fills the allocation, accounting for Linux CPU affinity when the Hammer loads. Parallel search gives each HO attempt one processor and divides the rest between direct and split searches. |
 | `vampire.rewriteIndexLemmas` | `true` | Also select equations and equivalences from the whole environment whose side matches a problem term (the index of `rw?`), not only attributed ones |

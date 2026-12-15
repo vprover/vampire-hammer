@@ -746,6 +746,12 @@ def goalSources (request : Premise.Request) (negatedGoal : FVarId) (definitions 
     let (lemmas, _) ← FailureReport.stage report? route .premiseNormalization <|
       Export.Internal.enrichFacts base negatedGoal definitions
         (constructorProjections := true) (focused := focused) (parts? := cache?.map (·.parts))
+    -- This opt-in applies only to wildcard requests. In particular,
+    -- naming an unrelated lemma must not unlock an instance's laws.
+    if onlyFacts && request.localHypotheses && !focused &&
+        vampire.projectLocalInstances.get (← getOptions) then
+      let projected ← Export.Internal.selectedInstanceLaws (← Term.getDeclName?)
+      return (collection, lemmas ++ projected)
     pure (collection, lemmas)
   let lemmas ← if (← SourceNormalization.grindMode) && vampire.irAlignDefinitions.get (← getOptions) then
       pure (lemmas ++ (← Export.DefinitionAlignment.applicationRules lemmas))

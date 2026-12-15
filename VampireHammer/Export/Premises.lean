@@ -21,6 +21,11 @@ Collect requested facts, local structure laws and attribute lemmas, and perform 
 normalization before reification.
 -/
 
+register_option vampire.projectLocalInstances : Bool := {
+  defValue := false
+  descr := "In vampire only [*], let the wide export project proof fields of local instance binders. Does not search for library lemmas"
+}
+
 namespace VampireHammer.Export.Internal
 
 open Lean Meta Elab Tactic
@@ -166,18 +171,21 @@ private def instantiateLawObjects (proof type : Expr) (label : String)
 inherited fields. This handles both class instances and ordinary records such
 as functors. Data fields are ignored; no global instance search or mathematical
 lemma names are needed. -/
-private def collectLocalStructureLaws (exclude? : Option Name) : MetaM (Array Lemma) := do
+private def collectLocalStructureLaws (exclude? : Option Name) (instancesOnly := false) :
+    MetaM (Array Lemma) := do
   let env ← getEnv
   let mut laws := #[]
   let mut instantiatedLaws := 0
   let mut localTypes : Option (Std.HashMap HeadIndex (Array Expr)) := none
-  let allowance ← if vampire.objectLaws.get (← getOptions) then
+  let allowance ← if !instancesOnly && vampire.objectLaws.get (← getOptions) then
     some <$> Export.SearchAllowance.create 1024 else pure none
   for fVarId in (← getLCtx).getFVarIds do
     let decl ← fVarId.getDecl
     if decl.isAuxDecl then continue
+    if instancesOnly && (decl.binderInfo != .instImplicit || decl.isImplementationDetail) then continue
     let structureType ← instantiateMVars decl.type
     let className? ← Meta.isClass? structureType
+    if instancesOnly && className?.isNone then continue
     let structureName ← match className? with
       | some name => pure name
       | none =>
@@ -191,6 +199,7 @@ private def collectLocalStructureLaws (exclude? : Option Name) : MetaM (Array Le
     let label := if className?.isSome then typeclassLawLabel else structureLawLabel
     trace[vampire] "Extracting proposition-valued fields from local {structureName} value {decl.userName}"
     for fieldName in Lean.getStructureFieldsFlattened env structureName true do
+      if instancesOnly && laws.size >= 32 then return laws
       let saved ← saveState
       try
         let proof ← Meta.mkProjection (mkFVar fVarId) fieldName
@@ -208,6 +217,9 @@ private def collectLocalStructureLaws (exclude? : Option Name) : MetaM (Array Le
             (args.extract (info.numParams + 1) args.size)
         let type ← instantiateMVars (← inferType proof)
         if ← Meta.isProp type then
+          if instancesOnly then
+            if proof.hasMVar || type.hasMVar then continue
+            Meta.check proof
           let fieldLabel := s!"{label}{fieldName} from {decl.userName} : {structureName}"
           -- The raw law is always kept: even when the export gate drops it,
           -- its quantified form still drives the constant-instance
@@ -290,6 +302,16 @@ private def lowerDefeqNatCastsInLemma (lemma : Lemma) : MetaM Lemma := do
   let ⟨fact, parameters⟩ := lemma
   let type ← lowerDefeqNatCasts fact.type
   pure ⟨{ fact with type }, parameters⟩
+
+/-- Export the proofs carried by local instance binders. Use the same
+projection checks as ordinary enrichment, without synthesizing classes or
+collecting lemmas from the library. One budget covers all the fields. -/
+def selectedInstanceLaws (exclude? : Option Name) : MetaM (Array Lemma) := do
+  let budget ← Export.SearchBudget.create 1200
+  let result ← budget.run <| withoutModifyingState <| withNewMCtxDepth do
+    let laws ← collectLocalStructureLaws exclude? (instancesOnly := true)
+    laws.mapM fun law => do SourceNormalization.normalizeLemma (← lowerDefeqNatCastsInLemma law)
+  return result.getD #[]
 
 /-- The facts of a base collection that `enrichFacts` builds on. -/
 structure BaseFacts where

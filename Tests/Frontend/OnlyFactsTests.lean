@@ -10,7 +10,7 @@ class Laws (α : Type) extends Mul α, One α where
   identity (x : α) : 1 * x = x
   associative (x y z : α) : (x * y) * z = x * (y * z)
 
--- Class laws are available to ordinary vampire, but never to vampire only.
+-- Ordinary vampire includes local class laws. Restricted calls omit them by default.
 example [Laws α] (x : α) : 1 * x = x := by
   vampire []
   -- Populate the cache before the restricted call in the next example.

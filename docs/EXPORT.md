@@ -109,6 +109,15 @@ If `pointOf s` has a data field of type `↥s`, passing
 needs an element of `↥s`. The structure remains available for ordinary
 data-hint instantiation. [Premise collection](../VampireHammer/Premise.lean)
 
+With `vampire only [*] (projectLocalInstances := true)`, the wide export
+can also use proof fields carried by the selected local instances. For
+example, `[AddGroup α]` supplies the cancellation and identity laws needed
+to reason about a homomorphism. Lean checks the projections, including
+inherited fields. This option takes at most 32 fields from instance binders
+and skips ordinary structure values. It leaves library premise selection
+and `vampire.objectLaws` disabled in restricted calls. Omitting `*` or
+leaving the option at its default of `false` keeps these fields out.
+
 With the experimental `vampire.objectLaws` option, dependent binders in
 a projected law can be matched against the types of local declarations.
 For a law about consecutive arrows, local values `f : Hom a b` and

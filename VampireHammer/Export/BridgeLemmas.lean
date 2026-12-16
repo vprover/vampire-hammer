@@ -195,6 +195,87 @@ private def specializeSynonym (proof goal : Expr) (views : Array (Name × Nat ×
         if let some (some closed) := trial then return some closed
   return none
 
+/-- Recognize the dictionary `⟨fun a b => h.le b a⟩`. The arguments of
+the relation are the innermost two binders in swapped order. -/
+private def reversesComparison (env : Environment) (entry : InstanceEntry) : Bool := Id.run do
+  let some name := entry.globalName? | return false
+  let some (.defnInfo d) := env.find? name | return false
+  let mk := d.value.getLambdaBody.consumeMData
+  unless mk.isAppOfArity ``LE.mk 2 do return false
+  let op := mk.appArg!.consumeMData
+  unless op.isLambda && op.bindingBody!.isLambda do return false
+  let body := op.getLambdaBody.consumeMData
+  unless body.isAppOfArity ``LE.le 4 do return false
+  return body.appArg! == mkBVar 1 && body.appFn!.appArg! == mkBVar 0
+
+/-- Only use unary identity types already indexed as carriers of LE. The
+instance index provides type names, never additional proof premises. -/
+private def reversedCarriers : MetaM (Array Name) := do
+  let env ← getEnv
+  let index ← getGlobalInstancesIndex
+  let erased ← getErasedInstances
+  let some (.node _ children) := index.root.find? (.const ``LE 1) | return #[]
+  let mut out := #[]
+  for (key,trie) in children[:min 384 children.size] do
+    let .const name 1 := key | continue
+    let some (.defnInfo d) := env.find? name | continue
+    let .lam _ (.sort _) (.bvar 0) _ := d.value | continue
+    let .node _ args := trie
+    let some (_, .node entries _) := args.find? (·.1 == .star) | continue
+    if entries.any (fun e => !(e.globalName?.any erased.contains) && reversesComparison env e) then
+      out := out.push name
+    if out.size >= 2 then break
+  return out
+
+/-- Look only at the type parameters of unary classes carrying an order
+in the selected theorem, including inherited comparisons. -/
+private def orderClasses (type : Expr) : MetaM (Array Name) := do
+  let mut result := #[]
+  let mut t := type
+  while t.isForall do
+    let binder := t.binderInfo
+    let domain := t.bindingDomain!.consumeMData
+    t := t.bindingBody!
+    unless binder == .instImplicit && domain.isApp && domain.appArg!.isBVar do continue
+    let .const cls _ := domain.appFn! | continue
+    if result.contains cls || !isStructure (← getEnv) cls then continue
+    let carriesOrder := fun n => n == ``LE || n == ``LT
+    if carriesOrder cls || (← getAllParentStructures cls).any carriesOrder then
+      result := result.push cls
+      if result.size >= 4 then break
+  return result
+
+/-- Specialize an explicitly supplied theorem on the reversed order of
+a type already present in the goal. The typeclass index contributes only
+the name of a type synonym. The ordinary elaborator supplies dictionaries
+for that type and Lean must check the complete application. -/
+def proveByReversedOrder? (target : Expr) (facts : Array Lemma) : MetaM (Option Expr) := do
+  if facts.size > 24 || target.hasMVar then return none
+  let hints := facts.filter fun fact => fact.proof.isConst && fact.type.isForall
+  if hints.isEmpty || hints.size > 4 then return none
+  let budget ← SearchBudget.create 1100
+  return (← budget.run <| withoutModifyingState <| withNewMCtxDepth do
+    let rules ← hints.filterMapM fun hint => do
+      let classes ← orderClasses hint.type
+      return if classes.isEmpty then none else some (hint, classes)
+    if rules.isEmpty then return none
+    let aliases ← reversedCarriers
+    if aliases.isEmpty then return none
+    let carriers ← observedCarriers target
+    if carriers.isEmpty then return none
+    let hypotheses ← facts.filterMapM fun fact => do
+      if !fact.params.isEmpty then return none
+      return some (fact.proof, ← inferType fact.proof)
+    for (hint, classes) in rules do
+      let result ← withoutModifyingState do
+        let levels ← hint.params.mapM fun _ => mkFreshLevelMVar
+        let proof := (hint.instantiateLevelParamsArray levels).proof
+        let views := classes.flatMap fun cls => aliases.map fun name => (cls, 0, name)
+        specializeSynonym proof target views carriers hypotheses
+      if let some proof := result then
+        if !proof.hasMVar && !proof.hasSorry then return some proof
+    return none).getD none
+
 private def specialize (proof : Expr) (patterns : Array Expr)
     (hypotheses : Array (Expr × Expr)) (requireHypothesis : Bool) : MetaM (Option Expr) := do
   let (parameters, _, _) ← forallMetaTelescope (← inferType proof)

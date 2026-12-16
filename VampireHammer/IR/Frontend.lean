@@ -2205,6 +2205,7 @@ private def closeDirect (facts : Array Lemma) (goal : MVarId) (tryRules := false
   let mut result ← Export.Internal.proveWithoutTranslation? target facts
   if tryRules && result.isNone then
     result ← Export.Internal.proveBySelectedRules? target facts
+    if result.isNone then result ← Export.BridgeLemmas.proveByReversedOrder? target facts
   let some proof := result | return false
   if proof.hasMVar || proof.hasSorry || !(← isDefEq (← inferType proof) target) then return false
   goal.assign proof

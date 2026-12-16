@@ -691,6 +691,23 @@ It does not look up additional lemmas or try an instance search to close
 an explicit proof obligation.
 [Rule chain tests](../Tests/Frontend/SelectedChainTests.lean)
 
+When that search fails, the original goal can also determine how to use
+a supplied rule about an ordered type. For example, `symmDiff_eq_left`
+interpreted on `OrderDual α` gives `bihimp_eq_left` on `α`. The supplied
+lemma can omit all mention of `OrderDual`. To find the type synonym the
+tactic examines the carrier keys in Lean's `LE` instance index. It accepts
+only unary identity definitions with an active dictionary of the form
+`⟨fun a b => h.le b a⟩`. The index supplies no proof premises. Lean must
+synthesize the dictionaries and check the complete application against
+the goal.
+
+This step considers up to four selected quantified constants among at
+most 24 facts. Only unary classes carrying `LE` or `LT`, including through
+a parent class, qualify. It checks up to 384 carrier keys, tries at most
+two reversed type synonyms and uses up to 1,100 heartbeats within the
+original direct proof budget.
+[Reversed order tests](../Tests/Frontend/ReversedOrderTests.lean)
+
 The direct proof step can use one more
 selected rule to discharge each of up to four premises left by a direct
 application. For example, `sInf_le_sInf` requires a subset proof. After

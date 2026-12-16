@@ -118,6 +118,27 @@ and skips ordinary structure values. It leaves library premise selection
 and `vampire.objectLaws` disabled in restricted calls. Omitting `*` or
 leaving the option at its default of `false` keeps these fields out.
 
+`vampire only [*] (projectLocalStructures := true)` does the same for
+ordinary record arguments. For example, a lower adjoint `l` carries a
+proof that `l x ≤ y ↔ x ≤ u y`. Its field type is a named predicate.
+Exposing the universal quantifiers lets Vampire use it directly, with
+the original projection as evidence. This option skips instance binders,
+local definitions, proof hypotheses and implementation details. An
+ordinary argument of class type is a record argument.
+
+The two options are independent and both default to `false`. Each can
+project up to 32 proof fields with a shared budget of 1,200 heartbeats
+per option. For a lower adjoint on ordered types, both the Galois
+connection and the order laws can matter. To make both available, use
+
+```lean
+vampire only [*] (projectLocalStructures := true) (projectLocalInstances := true)
+```
+
+The wide export checks these projections without retrieving library
+theorems. Both options require the wildcard in a restricted call.
+[Record field tests](../Tests/Frontend/SelectedRecordFieldTests.lean)
+
 With the experimental `vampire.objectLaws` option, dependent binders in
 a projected law can be matched against the types of local declarations.
 For a law about consecutive arrows, local values `f : Hom a b` and

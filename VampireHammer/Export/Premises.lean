@@ -26,6 +26,11 @@ register_option vampire.projectLocalInstances : Bool := {
   descr := "In vampire only [*], let the wide export project proof fields of local instance binders. Does not search for library lemmas"
 }
 
+register_option vampire.projectLocalStructures : Bool := {
+  defValue := false
+  descr := "In vampire only [*], let the wide export project proof fields of local record arguments. Does not search for library lemmas"
+}
+
 namespace VampireHammer.Export.Internal
 
 open Lean Meta Elab Tactic
@@ -167,25 +172,37 @@ private def instantiateLawObjects (proof type : Expr) (label : String)
     Meta.check instantiated
     return some ⟨⟨← mkExpectedTypeHint instantiated type, type, .leaf label⟩, #[]⟩
 
+/-- Unrestricted enrichment and the two independent wildcard opt-ins. -/
+private inductive LawScope where
+  | ordinary
+  | instances
+  | records
+  deriving BEq
+
 /-- Project proposition fields from the actual local structure value, including
 inherited fields. This handles both class instances and ordinary records such
 as functors. Data fields are ignored; no global instance search or mathematical
 lemma names are needed. -/
-private def collectLocalStructureLaws (exclude? : Option Name) (instancesOnly := false) :
+private def collectLocalStructureLaws (exclude? : Option Name) (scope : LawScope := .ordinary) :
     MetaM (Array Lemma) := do
   let env ← getEnv
   let mut laws := #[]
   let mut instantiatedLaws := 0
   let mut localTypes : Option (Std.HashMap HeadIndex (Array Expr)) := none
-  let allowance ← if !instancesOnly && vampire.objectLaws.get (← getOptions) then
+  let restricted := scope != .ordinary
+  let allowance ← if !restricted && vampire.objectLaws.get (← getOptions) then
     some <$> Export.SearchAllowance.create 1024 else pure none
   for fVarId in (← getLCtx).getFVarIds do
     let decl ← fVarId.getDecl
     if decl.isAuxDecl then continue
-    if instancesOnly && (decl.binderInfo != .instImplicit || decl.isImplementationDetail) then continue
+    if restricted && decl.isImplementationDetail then continue
+    if scope == .instances && decl.binderInfo != .instImplicit then continue
+    if scope == .records && (decl.isLet || decl.binderInfo == .instImplicit) then continue
     let structureType ← instantiateMVars decl.type
+    if scope == .records then
+      if ← isProp structureType then continue
     let className? ← Meta.isClass? structureType
-    if instancesOnly && className?.isNone then continue
+    if scope == .instances && className?.isNone then continue
     let structureName ← match className? with
       | some name => pure name
       | none =>
@@ -199,7 +216,7 @@ private def collectLocalStructureLaws (exclude? : Option Name) (instancesOnly :=
     let label := if className?.isSome then typeclassLawLabel else structureLawLabel
     trace[vampire] "Extracting proposition-valued fields from local {structureName} value {decl.userName}"
     for fieldName in Lean.getStructureFieldsFlattened env structureName true do
-      if instancesOnly && laws.size >= 32 then return laws
+      if restricted && laws.size >= 32 then return laws
       let saved ← saveState
       try
         let proof ← Meta.mkProjection (mkFVar fVarId) fieldName
@@ -217,9 +234,16 @@ private def collectLocalStructureLaws (exclude? : Option Name) (instancesOnly :=
             (args.extract (info.numParams + 1) args.size)
         let type ← instantiateMVars (← inferType proof)
         if ← Meta.isProp type then
-          if instancesOnly then
+          if restricted then
             if proof.hasMVar || type.hasMVar then continue
             Meta.check proof
+          -- A record can carry a relation as a named property. For example
+          -- a lower adjoint's Galois connection unfolds to a quantified
+          -- equivalence. Retain the original term as evidence of that law.
+          let type ← if scope == .records && !type.isForall then do
+              let expanded ← withTransparency .default <| whnf type
+              pure (if expanded.isForall then expanded else type)
+            else pure type
           let fieldLabel := s!"{label}{fieldName} from {decl.userName} : {structureName}"
           -- The raw law is always kept: even when the export gate drops it,
           -- its quantified form still drives the constant-instance
@@ -303,15 +327,23 @@ private def lowerDefeqNatCastsInLemma (lemma : Lemma) : MetaM Lemma := do
   let type ← lowerDefeqNatCasts fact.type
   pure ⟨{ fact with type }, parameters⟩
 
-/-- Export the proofs carried by local instance binders. Use the same
-projection checks as ordinary enrichment, without synthesizing classes or
-collecting lemmas from the library. One budget covers all the fields. -/
-def selectedInstanceLaws (exclude? : Option Name) : MetaM (Array Lemma) := do
+/-- Each kind of local projection gets one shared budget. These searches
+never synthesize additional classes or collect library theorems. -/
+private def selectedLaws (exclude? : Option Name) (scope : LawScope) :
+    MetaM (Array Lemma) := do
   let budget ← Export.SearchBudget.create 1200
   let result ← budget.run <| withoutModifyingState <| withNewMCtxDepth do
-    let laws ← collectLocalStructureLaws exclude? (instancesOnly := true)
+    let laws ← collectLocalStructureLaws exclude? scope
     laws.mapM fun law => do SourceNormalization.normalizeLemma (← lowerDefeqNatCastsInLemma law)
   return result.getD #[]
+
+/-- Export the proofs carried by local instance binders. -/
+def selectedInstanceLaws (exclude? : Option Name) : MetaM (Array Lemma) :=
+  selectedLaws exclude? .instances
+
+/-- Export the proofs carried by ordinary record arguments. -/
+def selectedRecordLaws (exclude? : Option Name) : MetaM (Array Lemma) :=
+  selectedLaws exclude? .records
 
 /-- The facts of a base collection that `enrichFacts` builds on. -/
 structure BaseFacts where

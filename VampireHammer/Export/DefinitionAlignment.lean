@@ -113,13 +113,53 @@ private def unfoldOnce (e : Expr) : MetaM (Option Expr) := do
   let some body ← withTransparency .all <| unfoldDefinition? e | return none
   return some (← Core.betaReduce body)
 
+/-- A curried relation lift can expose the same lift at the next argument.
+Stop at a different predicate so that, for example, the final comparison
+keeps the problem's order symbol. -/
+private def openApplication (name : Name) (body : Expr) (fuel : Nat) : MetaM Expr := do
+  let fuel + 1 := fuel | return body
+  unless body.isAppOf name do return body
+  let some rhs ← unfoldOnce body | return body
+  unless rhs.isForall && rhs.sizeWithoutSharing ≤ body.sizeWithoutSharing + maxGrowth do
+    return body
+  unless rhs.getForallBody.isAppOf name do return rhs
+  forallTelescope rhs fun xs rest => do
+    mkForallFVars xs (← openApplication name rest fuel)
+
+/-- Match the operator of a curried lift before unfolding its arguments.
+The occurrence of `prod G _ N _` fixes *both* carriers at once. Matching
+the individual order relations first also generates unrelated pairs. -/
+private def atObservedOperator? (rule : Lemma) (facts : Array Lemma) :
+    MetaM (Option Lemma) := withoutModifyingState <| withNewMCtxDepth do
+  let rule := rule.instantiateLevelParamsArray (← rule.params.mapM fun _ => mkFreshLevelMVar)
+  let (args, _, body) ← forallMetaTelescope rule.type
+  for op in body.getAppArgs do
+    let some head := op.getAppFn.constName? | continue
+    unless op.hasMVar && op.isApp do continue
+    let matchesOp (e : Expr) := e.isAppOfArity head op.getAppNumArgs &&
+      !e.hasLooseBVars && !e.hasMVar
+    let locals := facts.filter (fun fact => side fact.deriv == .local)
+    let some seen := locals.findSome? (·.type.find? matchesOp) | continue
+    -- If several instances occur, leave the choice to the regular grounding pass.
+    if locals.any (fun l => (l.type.find? (fun e => matchesOp e && e != seen)).isSome) then
+      continue
+    let instance? ← withoutModifyingState do
+      unless ← withTransparency .instances (isDefEq op seen) do return none
+      let proof ← instantiateMVars (mkAppN rule.proof args)
+      if proof.hasMVar || proof.hasSorry then return none
+      check proof
+      return some {rule with proof, type := ← instantiateMVars body}
+    if instance?.isSome then return instance?
+  return none
+
 /-- A premise such as `∀ u, Monotone (map u)` can remain polymorphic.
 The equations generated at ground occurrences then never see `Monotone`.
-Give the prover the application rule already proved by that premise, keeping
-its folded form for uses as a predicate. Only open a single definition at the
-conclusion, with its parameters still bound by the original theorem. -/
-def applicationRules (lemmas : Array Lemma) (limit : Nat := 8) : MetaM (Array Lemma) := do
+Expose the application rule at the conclusion, including successive arguments
+of a curried lift. Keep the folded fact wherever it is used as a predicate. -/
+private def collectApplications (lemmas : Array Lemma) (limit : Nat) (focused : Bool) :
+    MetaM (Array Lemma × Array Lemma) := do
   let mut rules := #[]
+  let mut replaced := #[]
   let budget ← SearchBudget.create 4000
   for lemma in lemmas do
     if rules.size >= limit || (← budget.exhausted) then break
@@ -131,19 +171,36 @@ def applicationRules (lemmas : Array Lemma) (limit : Nat := 8) : MetaM (Array Le
     -- an actual application or a fixed argument, e.g. Monotone (map u).
     if conclusion.getAppArgs.all (·.isBVar) then continue
     let some (.defnInfo _) := (← getEnv).find? name | continue
+    let nested := conclusion.getAppArgs.any (·.isAppOf name)
+    let source ← if focused && nested then do
+        pure ((← budget.run (atObservedOperator? lemma lemmas)).join.getD lemma)
+      else pure lemma
     let some (some type) ← budget.run (do
         unless ← eligible name do return none
         if (← getReducibilityStatus name) == .irreducible then return none
-        forallTelescope lemma.type fun xs body => do
-          let some rhs ← unfoldOnce body | return none
+        forallTelescope source.type fun xs body => do
+          let rhs ← openApplication name body 4
           unless rhs.isForall && rhs.sizeWithoutSharing ≤ body.sizeWithoutSharing + maxGrowth do
             return none
           return some (← mkForallFVars xs rhs)) | continue
     if lemmas.any (·.type == type) || rules.any (·.type == type) then continue
-    let proof := FactReporting.markUnfolded #[name] type (← mkExpectedTypeHint lemma.proof type)
+    let proof := FactReporting.markUnfolded #[name] type (← mkExpectedTypeHint source.proof type)
     let label := s!"application of {name} in {lemma.deriv}"
-    rules := rules.push ⟨⟨proof, type, .leaf label⟩, lemma.params⟩
-  return rules
+    rules := rules.push ⟨⟨proof, type, .leaf label⟩, source.params⟩
+    -- An isolated nested lift makes an otherwise first-order problem
+    -- higher-order. Keep the folded fact if another assertion mentions it.
+    if focused && nested &&
+        !lemmas.any (fun l => l.type != lemma.type && (l.type.find? (·.isConstOf name)).isSome) then
+      replaced := replaced.push lemma.type
+  let kept := if replaced.isEmpty then lemmas else lemmas.filter (!replaced.contains ·.type)
+  return (kept, rules)
+
+def applicationRules (lemmas : Array Lemma) (limit : Nat := 8) : MetaM (Array Lemma) :=
+  return (← collectApplications lemmas limit false).2
+
+def withApplicationRules (lemmas : Array Lemma) (focused : Bool) : MetaM (Array Lemma) := do
+  let (kept, rules) ← collectApplications lemmas 8 focused
+  return kept ++ rules
 
 /-- The definition applied by `e` and `e` with one layer of it expanded.
 Class projections of concrete instances are reduced first; a proposition such

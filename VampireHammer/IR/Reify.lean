@@ -60,6 +60,9 @@ structure ReifyConfig where
   /-- Check individual application types before committing to their structural
   translation. Used only when a fully reified fact fails the IR type checker. -/
   checkApplications : Bool := false
+  /-- Shared quantified subformulas to represent by interpreted predicates.
+  The keys abstract over the surrounding binders. -/
+  namedQuantifiers : Array Expr := #[]
   deriving Inhabited
 
 structure ReifyContext where
@@ -102,6 +105,13 @@ partial def eraseMData (e : Expr) : Expr :=
   e.replace fun
     | .mdata _ body => some (eraseMData body)
     | _ => none
+
+/-- Recognize the same subformula under different numbers of outer binders.
+This only chooses when to abstract. `atomTermCore` gives each resulting
+symbol its checked interpretation, including all bound arguments. -/
+def quantifierKey (e : Expr) (bound : FVarId → Bool) : Expr :=
+  let vars := (collectFVars {} e).fvarIds.filter bound
+  (eraseMData e).abstract (vars.map .fvar)
 
 /-- Run `structural`; if it fails, discard its symbol table changes and run
 `fallback` instead. Interrupts and runtime limits are never caught. -/
@@ -790,9 +800,15 @@ partial def atomType (e : Expr) : ReifyM Ty := do
 /-- Translate a Lean term (including propositions). -/
 partial def reifyTerm (e : Expr) : ReifyM Tm := do
   let e := e.consumeMData
-  withFallback (do
+  let normal := withFallback (do
     let term ← structuralTerm e
     if e.isApp then validateApplication term else pure term) (atomTerm e)
+  if e.isForall || e.isAppOf ``Exists then
+    let ctx ← read
+    if !ctx.config.namedQuantifiers.isEmpty &&
+        ctx.config.namedQuantifiers.contains (quantifierKey e ctx.bound.contains) then
+      return ← withFallback (atomTermCore e #[]) normal
+  normal
 
 partial def structuralTerm (e : Expr) : ReifyM Tm := do
   match e with

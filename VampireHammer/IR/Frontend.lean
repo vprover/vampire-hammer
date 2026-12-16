@@ -25,6 +25,7 @@ import VampireHammer.IR.IteAxioms
 import VampireHammer.Premise
 import VampireHammer.Export.Premises
 import VampireHammer.Export.BridgeLemmas
+import VampireHammer.Export.QuantifiedIff
 import VampireHammer.Export.Processors
 import VampireHammer.Export.Parallel
 import VampireHammer.Export.SearchBudget
@@ -730,6 +731,10 @@ def goalSources (request : Premise.Request) (negatedGoal : FVarId) (definitions 
           let .app _ target ← negatedGoal.getType | throwError "expected a negated goal"
           let specialized ← liftMetaM <| Export.BridgeLemmas.collect collection.premises target
             (← Term.getDeclName?) (!onlyFacts)
+          let specialized ← if vampire.irAlignDefinitions.get (← getOptions) then do
+              let extra ← Export.QuantifiedIff.collect collection.premises target
+              pure (specialized ++ extra.filter fun p => !specialized.any (·.origin == p.origin))
+            else pure specialized
           pure (collection, specialized)
         if let some cache := cache? then
           if premisesClosed collection specialized then
@@ -757,7 +762,7 @@ def goalSources (request : Premise.Request) (negatedGoal : FVarId) (definitions 
       return (collection, extended)
     pure (collection, lemmas)
   let lemmas ← if (← SourceNormalization.grindMode) && vampire.irAlignDefinitions.get (← getOptions) then
-      pure (lemmas ++ (← Export.DefinitionAlignment.applicationRules lemmas))
+      Export.DefinitionAlignment.withApplicationRules lemmas focused
     else pure lemmas
   if let some out := lemmasOut? then out.set lemmas
   let inhabitants := collection.inhabitants.filterMap fun hint =>
@@ -1058,6 +1063,42 @@ private def foldDefinitionalFact (source : Source) : MetaM Source := do
     return {source with statement}
   return folded.getD source
 
+/-- When a selected equivalence relates two quantified propositions, a
+repeated block can serve as one predicate in the focused problem. This
+avoids Skolemizing a shared index type which may be empty in Lean.
+Keep the full bodies in the wide export. -/
+private def sharedQuantifiers (sources : Array Source) : MetaM (Array Expr) := do
+  let quantified (e : Expr) := e.isForall || e.isAppOf ``Exists
+  let some goal := sources.find? (·.role == .negatedConjecture) | return #[]
+  let some (lhs, rhs) := goal.statement.not?.bind (·.iff?) | return #[]
+  unless quantified lhs || quantified rhs do return #[]
+  let outer ← getLCtx
+  let rec keys (e : Expr) (fuel : Nat) : MetaM (Array Expr) := do
+    let fuel + 1 := fuel | return #[]
+    unless quantified e do return #[]
+    let key := Reify.quantifierKey e (!outer.contains ·)
+    let .forallE n d b bi := e | return #[key]
+    let rest ← withLocalDecl n bi d fun x => keys (b.instantiate1 x) fuel
+    return if b.hasLooseBVar 0 then #[key] ++ rest else rest
+  let goalKeys := (← keys lhs 4) ++ (← keys rhs 4)
+  let mut seen := goalKeys
+  let mut repeated := #[]
+  let mut candidates := #[]
+  for s in sources do
+    unless s.role == .axiom do continue
+    let some (l, r) := s.statement.getForallBody.iff? | continue
+    unless quantified l || quantified r do continue
+    let found ← forallTelescope s.statement fun _ body => do
+      let some (l, r) := body.iff? | return #[]
+      return (← keys l 4) ++ (← keys r 4)
+    for key in found do
+      if seen.contains key && !repeated.contains key then repeated := repeated.push key
+    seen := seen ++ found
+    -- Unrelated quantified facts may need their bodies for other inferences.
+    if quantified l && quantified r && found.any goalKeys.contains then
+      candidates := candidates ++ found
+  return repeated.filter candidates.contains
+
 /-- Collect, translate and render the problem for the negated goal `h`.
 Throws `goalDroppedMessage` if the negated goal cannot be translated with the
 other facts: without it, the problem has no refutation to find. -/
@@ -1168,10 +1209,14 @@ private def exportGoalOnce (request : Premise.Request) (h : Expr) (definitions :
   -- Specializing constants to their ground instances would hide the
   -- problem's operations from the polymorphic facts in the equations mode.
   let erasedInstances := instances && !monomorphize && vampire.irEraseInstanceSorts.get options
+  let namedQuantifiers ← if focused && vampire.irAlignDefinitions.get options then do
+      let budget ← Export.SearchBudget.create 300
+      pure ((← budget.run (sharedQuantifiers sources)).getD #[])
+    else pure #[]
+  let config : ReifyConfig := { specializeInstances := instances && monomorphize
+                                opaqueSets := !vampire.irSetsAsPredicates.get options
+                                erasedInstances, namedQuantifiers }
   let translation ← FailureReport.stage report? route .translation do
-    let config : ReifyConfig := { specializeInstances := instances && monomorphize
-                                  opaqueSets := !vampire.irSetsAsPredicates.get options
-                                  erasedInstances }
     let translation ← translate sources config fixedLevels
     let bridges ← if focused then pure #[] else SubtypeProjection.operationBridges sources collected
     let additional := unguardedGoals ++ bridges
@@ -1197,9 +1242,6 @@ private def exportGoalOnce (request : Premise.Request) (h : Expr) (definitions :
   -- (`refuteRendering`). With `vampire.irGroundUniverses`, the whole problem
   -- is made ground before the search instead.
   -- Extend each variant's checked signature with alignment facts before rendering.
-  let config : ReifyConfig := { specializeInstances := instances && monomorphize
-                                opaqueSets := !vampire.irSetsAsPredicates.get options
-                                erasedInstances }
   let finish (problem : Problem) : TacticM (Translation × Output) := do
     let base := { translation with problem }
     let aligns := vampire.irAlignDefinitions.get options && (!focused || mode == .grind)

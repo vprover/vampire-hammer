@@ -4,6 +4,7 @@ import VampireHammer.GoalPreparation
 import VampireHammer.UnfoldingPlan
 import VampireHammer.Replay.Diagnostics
 import VampireHammer.Export.SearchBudget
+import Lean.Meta.Tactic.Backtrack
 
 
 register_option vampire.directProof : Bool := {
@@ -412,6 +413,41 @@ premise discharge and structural handlers. Exhaustion leaves the main route
 the original goal and facts, with no speculative assignments. -/
 def proveWithoutTranslation? (target : Expr) (facts : Array Lemma) : MetaM (Option Expr) :=
   withDirectBudget (proveWithoutTranslationCore target facts)
+
+/-- Try short chains of the original selected rules. Every application gets
+fresh universe levels. Only hypotheses introduced inside the current branch
+can augment the input list. Do not query the library or try to synthesize
+arbitrary remaining goals as instances. -/
+def proveBySelectedRules? (target : Expr) (facts : Array Lemma) : MetaM (Option Expr) := do
+  if facts.isEmpty || facts.size > 24 then return none
+  let budget ← SearchBudget.create 250
+  return (← budget.run <| withoutModifyingState <| withNewMCtxDepth do
+    let before ← getLCtx
+    let goal ← mkFreshExprMVar target .syntheticOpaque
+    let resolve (g : MVarId) : MetaM (Meta.Iterator (List MVarId)) := g.withContext do
+      let mut rules := facts.toList
+      for decl in ← getLCtx do
+        if !decl.isImplementationDetail && !before.contains decl.fvarId && (← isProp decl.type) then
+          rules := ⟨⟨decl.toExpr, decl.type, .leaf "introduced"⟩, #[]⟩ :: rules
+      pure <| (← Meta.Iterator.ofList rules).filterMapM fun fact => g.withContext <| observing? do
+        let levels ← fact.params.mapM fun _ => mkFreshLevelMVar
+        g.apply (fact.instantiateLevelParamsArray levels).proof
+    let discharge (g : MVarId) : MetaM (Option (List MVarId)) := g.withContext do
+      let type ← instantiateMVars (← g.getType)
+      unless ← isProp type do failure
+      -- A constructor of an arbitrary user-defined proposition is another
+      -- rule. It has to occur in the selected facts like any other theorem.
+      if [``True, ``And, ``Iff, ``Exists, ``Eq, ``HEq].any (type.isAppOf ·) then
+        if let some gs ← observing? (g.constructor { newGoals := .all }) then return some gs
+      return some [(← g.intro1P).2]
+    -- Five proof steps plus the final check for an empty list of goals.
+    let some gs ← observing? (Lean.Meta.Tactic.Backtrack.backtrack { maxDepth := 6, discharge }
+        `Meta.Tactic.solveByElim resolve [goal.mvarId!]) | return none
+    unless gs.isEmpty do return none
+    let proof ← instantiateMVars goal
+    if proof.hasMVar || proof.hasSorry then return none
+    check proof
+    return some proof).getD none
 
 /-- Use the same definition bodies on both sides before simplifying with the
 selected propositions. In particular a composition law can match the goal

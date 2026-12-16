@@ -678,6 +678,19 @@ example, a rewrite mentioning `x ≠ 0` can match that exact notation
 before the exporter unfolds it to `¬ (x = 0)`.
 [Original goal tests](../Tests/Frontend/SelectedOriginalGoalTests.lean)
 
+If that first attempt fails, the tactic can work backwards from the
+original goal through a chain of selected rules. For example, with
+`P`, `P → Q`, `Q → R` and `R → S` it can prove `S` even if another
+rule for `S` leaves an unsolvable subgoal. Each application gets fresh
+universe levels. The search can introduce hypotheses within a branch
+and try introductions for `True`, `And`, `Iff`, `Exists`, `Eq` and `HEq`.
+Constructors of user-defined propositions must be supplied explicitly.
+This step uses at most 24 selected facts,
+a depth bound of five and up to 250 of the direct proof heartbeat budget.
+It does not look up additional lemmas or try an instance search to close
+an explicit proof obligation.
+[Rule chain tests](../Tests/Frontend/SelectedChainTests.lean)
+
 The direct proof step can use one more
 selected rule to discharge each of up to four premises left by a direct
 application. For example, `sInf_le_sInf` requires a subset proof. After

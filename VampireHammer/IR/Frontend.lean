@@ -2200,9 +2200,12 @@ private def selectedDirectFacts (request : Premise.Request) (specialize := false
     let base := baseFacts { collection with premises := specialized ++ collection.premises }
     return base.lemmas.filter (!·.proof.containsFVar h.fvarId!)
 
-private def closeDirect (facts : Array Lemma) (goal : MVarId) : TacticM Bool := goal.withContext do
+private def closeDirect (facts : Array Lemma) (goal : MVarId) (tryRules := false) : TacticM Bool := goal.withContext do
   let target ← instantiateMVars (← goal.getType)
-  let some proof ← Export.Internal.proveWithoutTranslation? target facts | return false
+  let mut result ← Export.Internal.proveWithoutTranslation? target facts
+  if tryRules && result.isNone then
+    result ← Export.Internal.proveBySelectedRules? target facts
+  let some proof := result | return false
   if proof.hasMVar || proof.hasSorry || !(← isDefEq (← inferType proof) target) then return false
   goal.assign proof
   return true
@@ -2280,12 +2283,11 @@ private def tryDirectBeforeIndex (request : Premise.Request) (splitLimit : Nat)
   let saved ← saveState
   let attempt ← observing <| exportCheckpoint allowance do
     let facts ← selectedDirectFacts request (originalStatements := originalStatements)
-    let close := closeDirect facts
     let goal ← getMainGoal
-    unless ← close goal do
+    unless ← closeDirect facts goal (tryRules := originalStatements) do
       if splitLimit == 0 then return false
       let some branches ← decompositionBranches? goal splitLimit | return false
-      unless ← branches.allM close do return false
+      unless ← branches.allM (fun branch => closeDirect facts branch) do return false
     replaceMainGoal []
     return true
   match attempt with

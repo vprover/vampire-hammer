@@ -1343,6 +1343,9 @@ private partial def instantiateBinders (source : Source) (levelParams : List Nam
     else pure ((values[i]?).bind id)
     if let some v := given then
       unless ← isDefEq (← inferType v) domain do return none
+      -- Matching a projection can introduce a constructor by eta expansion.
+      -- Its result type alone does not check the types of its fields.
+      unless v.isFVar || v.isConst || v.isSort do check v
     let value? ← if given.isSome then pure given
       else if (← isClass? domain).isNone then pure none
       else match ← (try synthInstance? domain catch _ => pure none) with

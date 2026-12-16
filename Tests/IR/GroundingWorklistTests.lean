@@ -93,4 +93,35 @@ run_meta do
   unless ← facts.anyM (fun fact => isDefEq fact.statement expected) do
     throwError "grounding lost the useful specialization"
 
+namespace MatchedFields
+
+structure Box (n : Nat) where
+  value : Fin n
+
+axiom probe : (n : Nat) → Box n → Prop
+axiom introBox (n : Nat) (x : Box n) : probe n x
+axiom one : Box 1
+axiom two : Box 2
+
+-- Reproduce the intermediate term produced by matching a projection.
+-- Both constructor applications have inferred result type `Box 2`. Only
+-- the second has a field that checks against `Fin 2`.
+run_meta do
+  let rule ← source ``introBox
+  let index := mkNatLit 2
+  for (n, x) in [(1, ``one), (2, ``two)] do
+    let field := mkApp2 (mkConst ``Box.value) (mkNatLit n) (mkConst x)
+    let candidate := mkApp2 (mkConst ``Box.mk) index field
+    let observation : Source :=
+      { name := `observed, statement := mkApp2 (mkConst ``probe) index candidate }
+    let facts ← Instances.specializeAgainst rule #[observation] []
+    for fact in facts do
+      check fact.statement
+      let some pf := fact.proof? | throwError "expected a proof"
+      check pf
+    if n == 2 && !facts.any (·.statement == observation.statement) then
+      throwError "a well-typed constructor did not instantiate the fact"
+
+end MatchedFields
+
 end GroundingWorklistTests

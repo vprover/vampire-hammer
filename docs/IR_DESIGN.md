@@ -753,7 +753,12 @@ options forced in every worker.
   step, to `Classical.choose` of the prenexed parent. Its type is inferred
   from the parent: the enclosing universal variables (type parameters first)
   are its arguments, and the existential variable's type is its codomain.
-  Vampire's declaration only serves as a cross-check.
+  Vampire's declaration only serves as a cross-check. In a higher-order
+  proof the formula can apply `sK` to `X1` then `X0` even when the
+  annotation lists `X0` then `X1`. Replay binds `sK` in the order used by
+  the formula. The handler checks that the lambda applies the same witness
+  to each binder exactly once and that the resulting proof establishes
+  the displayed conclusion. See the [permutation tests](../Tests/Backend/SkolemPermutationTests.lean).
 * **Difference witnesses.** With its default, Vampire gives up on
   higher-order goals that need function extensionality; such a search is
   retried with `--func_ext abstraction` (not the default, because of the

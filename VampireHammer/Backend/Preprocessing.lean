@@ -17,6 +17,22 @@ open Lean Meta Elab Tactic
 open VampireHammer.ClauseMeta
 open Internal
 
+/-- A higher-order step can apply a Skolem function to its universal
+arguments in a different order. IR replay binds such a symbol to a lambda
+abstracting the chosen witness in that order. Check that the body applies
+the same witness to every binder exactly once. The residual proof must
+still have the displayed conclusion after unfolding the local definitions. -/
+private def matchesSkolemWitness (witness symbol : Expr) : MetaM Bool := do
+  if ← isDefEq witness symbol then return true
+  unless symbol.isFVar do return false
+  let some value := (← symbol.fvarId!.getDecl).value? | return false
+  unless value.isLambda do return false
+  lambdaTelescope value fun xs body => do
+    unless body.getAppNumArgs ≥ xs.size do return false
+    let args := body.getAppArgsN xs.size
+    unless xs.all (args.contains ·) do return false
+    isDefEq witness (body.getBoundedAppFn xs.size)
+
 /-- Adapt the parser/replay structures to the independent Skolemization
 backend.  The actual `Classical.choose_spec` proof lives in
 `Backend_Skolemization.lean`; this wrapper only enforces the common replay
@@ -42,7 +58,7 @@ def skolemize (input : RuleInput) (info : SkolemizationInfo) :
     -- `Replay` has introduced the local `let` named by `binding.symbol`.
     -- Checking definitional equality here verifies that this particular
     -- prenex witness, rather than an annotation position, supplies it.
-    unless ← isDefEq witness symbol do return none
+    unless ← matchesSkolemWitness witness symbol do return none
     residual := nextResidual
   BackendSkolemization.finish input.target residual
 

@@ -56,13 +56,24 @@ example {α : Type*} {ι : Sort*} [CompleteLattice α] (f : ι → α) (a : α) 
 
 -- Keep the surrounding parameter when the same existential occurs under
 -- a different number of binders. No witness of ι is available.
-example {α : Type*} {ι : Sort*} [CompleteLinearOrder α] (f : ι → α) (x : α)
+theorem prelimit {α : Type*} {ι : Sort*} [CompleteLinearOrder α] (f : ι → α) (x : α)
     (h : Order.IsSuccPrelimit x) : x ≤ iSup f ↔ ∀ a < x, ∃ i, a ≤ f i := by
   vampire only [h, Order.IsSuccPrelimit.le_sSup_iff, Set.exists_range_iff]
 
 -- Both LiftFun layers must expose their order relations.
-example {G N : Type*} [Group G] [Group N] (H : Subgroup N) :
+theorem prodMono {G N : Type*} [Group G] [Group N] (H : Subgroup N) :
     Monotone fun K : Subgroup G => K.prod H := by
   vampire only [Subgroup.prod_mono, le_refl]
+
+-- Check the accepted terms, including a polymorphic search replayed on
+-- a ground problem. Referencing such a theorem alone is a direct proof.
+run_meta do
+  for (name, mode) in #[(``prelimit, "ho"), (``prodMono, "fo")] do
+    let .thmInfo info ← getConstInfo name | throwError "expected a theorem"
+    unless VampireHammer.Replay.reconstructionModes info.value == #[mode] do
+      throwError "unexpected replay dialect for {name}"
+    let ref := mkConst name (info.levelParams.map Level.param)
+    unless (VampireHammer.Replay.reconstructionModes ref).isEmpty do
+      throwError "mistook a reference to {name} for a new refutation"
 
 end QuantifiedExportTests

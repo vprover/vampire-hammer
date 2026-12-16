@@ -82,6 +82,26 @@ which records none, a metavariable that type-checking the formula assigns
 (`solveHoles`).
 -/
 
+namespace VampireHammer.Replay
+
+open Lean
+
+/-- Record the dialect of a refutation in the accepted proof. Failed
+attempts and successful searches discarded during backtracking leave no mark. -/
+theorem firstOrderRefutation (proof : False) : False := proof
+theorem higherOrderRefutation (proof : False) : False := proof
+
+/-- Keep the original Hammer adapter interface. Inspect direct references
+only, so using a previously proved theorem does not count as a replay. -/
+def reconstructionModes (proof : Expr) : Array String := Id.run do
+  let names := proof.getUsedConstants
+  let mut modes := #[]
+  if names.contains ``firstOrderRefutation then modes := modes.push "fo"
+  if names.contains ``higherOrderRefutation then modes := modes.push "ho"
+  return modes
+
+end VampireHammer.Replay
+
 namespace VampireHammer.IR
 
 /-- TPTP types are nonempty; the IR replay represents them as `NonemptyType`s. -/
@@ -1612,7 +1632,9 @@ def replay (problem : Problem) (output : Output) (proof : DecodedProof)
           for (law, h) in laws.zip lawHyps do
             factProofs := factProofs.push (← factProof law (← expectedOf h) fixedLevels)
           let closed ← mkLambdaFVars (locals ++ hyps.map (·.2) ++ lawHyps) body
-          return mkAppN closed (values ++ factProofs)
+          let marker := if output.dialect.higherOrder then
+            ``VampireHammer.Replay.higherOrderRefutation else ``VampireHammer.Replay.firstOrderRefutation
+          return mkApp (mkConst marker) (mkAppN closed (values ++ factProofs))
 
 end Replay
 

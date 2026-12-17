@@ -69,6 +69,29 @@ theorem nested_chain (domain : Domain) (a b c : domain.carrier) (q : Prop)
   fail_if_success vampire [ab, bc, hq] (unfoldMode := "plan") (alignNestedDefinitions := false)
   vampire [ab, bc, hq] (unfoldMode := "grind") (alignNestedDefinitions := false)
 
+-- A reduced export still needs the definition under the conjunction.
+-- With four unrelated atoms Vampire previously returned Satisfiable.
+open Lean Elab Tactic in
+set_option vampire.decomposeGoals false in
+set_option vampire.irStagedExportHeartbeats 1 in
+set_option vampire.directProof false in
+set_option vampire.parallel false in
+set_option vampire.portfolioCores 1 in
+set_option vampire.cache false in
+example (domain : Domain) (a b c : domain.carrier) (q : Prop)
+    (ab : Connected domain a b) (bc : Connected domain b c) (hq : q) :
+    Connected domain a c ∧ q := by
+  run_tac do
+    let saved ← getTraceState
+    try
+      withOptions (·.setBool `trace.vampire.routes true) do
+        evalTactic (← `(tactic| vampire only [*]))
+      let messages ← (← getTraces).toArray.mapM (·.msg.toString)
+      unless messages.any (·.contains "focused base route/tf0 replayed successfully".toSlice) do
+        throwError "expected the reduced export to retain the nested predicate equation"
+    finally
+      setTraceState saved
+
 #print axioms class_law
 #print axioms alias_law
 #print axioms explicit_law

@@ -124,7 +124,7 @@ register_option vampire.datatypes : Bool := {
 
 register_option vampire.irAlignDefinitions : Bool := {
   defValue := true
-  descr := "vampire: expose quantified implications in grind mode and add definition alignment and coercion facts over ground facts"
+  descr := "Use selected implication rules during goal preparation and export, and add equations and coercion facts over ground facts"
 }
 
 register_option vampire.irDefinitionEquations : Bool := {

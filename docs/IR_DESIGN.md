@@ -243,12 +243,15 @@ The original hints remain available for collection.
   through the reducible instance to `Nat.lt`, which no longer meets a
   polymorphic lemma's `@LT.lt α (toLT …)`. Instance equations relate the two
   instead. Class abbreviations (`DecidableEq α`) stay folded too.
-* **Enrichment** (`Export.Internal.enrichFacts`): structure and typeclass laws, attribute, sibling and suggested
-  lemmas, data witnesses, instance and projection definitions, constructor
-  facts, law instances, coercion bridges, `Bool` and `decide` facts, and
-  definition alignment. It exchanges `Lemma` values (`VampireHammer/Lemma.lean`);
-  the tactic converts its base collection to them and the result back to
-  translation sources.
+* **Enrichment** (`Export.Internal.enrichFacts`) supplies structure and
+  typeclass laws, attribute, sibling and suggested lemmas, data witnesses,
+  instance and projection definitions, constructor facts, law instances,
+  coercion bridges, `Bool` facts and `decide` facts. It exchanges `Lemma`
+  values (`VampireHammer/Lemma.lean`).
+* **Unfolding** (`UnfoldingPlan.Plan.sources`) applies the goal's decisions
+  to the collected facts before translation. Fixed-premise calls use the
+  same pass. A selected implication carries its source derivation and proof.
+  The ground pass extends this plan independently for each rendering.
 * **Structure projections** (`constructorProjections`), added as facts: `∀ fields, proj (mk fields) = field` for independent fields;
   ground `proj (mk args) = arg` for the constructor applications of the
   source, which also covers dependent proof fields; and
@@ -598,9 +601,11 @@ has no TF1 encoding.
 
 `IR/Frontend` drives a call in this order (`proveMainGoal`):
 
-1. **Goal preparation.** `GoalPreparation.introduceFirstOrderGoal`, shared
-   with the `vampire` tactic, introduces the goal's binders, applies function
-   extensionality and exposes definitions. The observational tactics
+1. **Goal preparation.** `GoalPreparation.introduceFirstOrderGoal` introduces
+   the goal's binders and applies function extensionality. It consults the
+   unfolding plan before opening each property, including properties behind
+   aliases. A selected implication can preserve a matching comparison of
+   fixed operators. The observational tactics
    (`vampire_export`, `_status`, `_decode`) prepare the goal too, then
    restore the proof state.
 2. **Refutation.** The prepared goal is negated and refuted

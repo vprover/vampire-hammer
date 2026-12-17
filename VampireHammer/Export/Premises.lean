@@ -2,7 +2,6 @@ import VampireHammer.Lemma
 import VampireHammer.FactReporting
 import VampireHammer.Replay.Diagnostics
 import VampireHammer.SourceNormalization
-import VampireHammer.UnfoldingPlan
 import VampireHammer.AttributeLemmas
 import VampireHammer.Options
 import VampireHammer.Export.ConstructorFacts
@@ -390,15 +389,13 @@ def EnrichParts.closed (parts : EnrichParts) : Bool :=
 requested ones: laws contained in local structure values (including the
 theorem's typeclass parameters), attribute, sibling and suggested lemmas, data
 witnesses, instance and projection definitions, constructor facts, law
-instances, coercion bridges, `Bool` and `decide` facts, and definition
-alignment. `constructorProjections` adds the projection laws of structure
-constructors. -/
-def enrichFacts (base : BaseFacts) (negHyp : FVarId) (exposedDefinitions : Array Name := #[])
+instances, coercion bridges, `Bool` and `decide` facts, and checked source
+normalization. The unfolding plan is applied after collection on all routes.
+`constructorProjections` adds the projection laws of structure constructors. -/
+def enrichFacts (base : BaseFacts) (negHyp : FVarId)
     (constructorProjections : Bool := false) (focused : Bool := false)
     (parts? : Option (IO.Ref (Option EnrichParts)) := none) :
     TacticM (Array Lemma × Array Lemma) := do
-  let nestedDefinitions ← liftMetaM <|
-    SourceNormalization.collectLogicalDefinitions (← negHyp.getType)
   let hintInhabitants := base.hintInhabitants
   let hintValues := base.hintValues
   let witnesses := base.witnesses
@@ -415,16 +412,6 @@ def enrichFacts (base : BaseFacts) (negHyp : FVarId) (exposedDefinitions : Array
         if (← isProp (← id.getType)) && !selected.fvarSet.contains id then return false
       return true
     let lemmas ← liftMetaM <| lemmas.mapM SourceNormalization.normalizeLemma
-    -- The unfolding plan adds no facts, so it applies here as well: a
-    -- hypothesis `Monotone f` kept folded would be an atom that no other
-    -- fact of the problem can meet. Not with `only`: the user's facts are
-    -- taken as they are written.
-    if !onlyFacts && SourceNormalization.unfoldMode (← getOptions) == .plan then
-      let requested := exposedDefinitions ++ nestedDefinitions.filter (!exposedDefinitions.contains ·)
-      let lemmas ← liftMetaM do
-        let facts := lemmas.map fun lemma => (lemma.type, UnfoldingPlan.side lemma.deriv)
-        UnfoldingPlan.applyToLemmas (← UnfoldingPlan.plan facts requested) lemmas
-      return (lemmas, inhs)
     return (lemmas, inhs)
   -- Bridges match the functions as the user wrote them; normalization can
   -- expand `∏ i ∈ s, f i` into `Multiset`/`Quot` internals.
@@ -545,38 +532,6 @@ def enrichFacts (base : BaseFacts) (negHyp : FVarId) (exposedDefinitions : Array
     else lemmas
   let lemmas := lemmas.map fun lemma =>
     if requestedProofs.contains lemma.proof then lemma else FactReporting.markLemma lemma
-  -- `grind` mode: the facts stay folded above the reducible boundary, which
-  -- `normalizeLemma` already opened; equation lemmas relate the rest.
-  if ← SourceNormalization.grindMode then return (lemmas, inhs)
-  if vampire.unfoldingPlan.get (← getOptions) then
-    -- One decision per definition for the whole problem; see `UnfoldingPlan`.
-    let requested := exposedDefinitions ++ nestedDefinitions.filter (!exposedDefinitions.contains ·)
-    let lemmas ← liftMetaM do
-      let facts := lemmas.map fun lemma => (lemma.type, UnfoldingPlan.side lemma.deriv)
-      UnfoldingPlan.applyToLemmas (← UnfoldingPlan.plan facts requested) lemmas
-    return (lemmas, inhs)
-  let mut exposedDefinitions := exposedDefinitions
-  for name in nestedDefinitions do
-    unless exposedDefinitions.contains name do exposedDefinitions := exposedDefinitions.push name
-  if exposedDefinitions.isEmpty then return (lemmas, inhs)
-  trace[vampire.unfold] "Aligning selected facts with goal definitions: {exposedDefinitions}"
-  -- Preserve the interface facts and add definitionally equal expanded
-  -- copies only for the definitions opened in the goal. The original proof
-  -- objects justify every copy; this introduces neither axioms nor hints.
-  let mut expanded := #[]
-  for lemma in lemmas do
-    unless (lemma.type.find? fun expression =>
-        expression.isConst && exposedDefinitions.contains expression.constName!).isSome do
-      continue
-    let copy ← liftMetaM do
-      let type ← UnfoldingPlan.apply exposedDefinitions (← instantiateMVars lemma.type) (constructors := false)
-      SourceNormalization.normalizeLemma { lemma with type }
-    if copy.type == lemma.type || copy.type.sizeWithoutSharing > lemma.type.sizeWithoutSharing + 4096 then
-      continue
-    unless lemmas.any (·.type == copy.type) || expanded.any (·.type == copy.type) do
-      let proof := FactReporting.markUnfolded exposedDefinitions copy.type copy.proof
-      expanded := expanded.push { copy with proof }
-  trace[vampire.unfold] "Added {expanded.size} definitionally expanded source facts"
-  pure (lemmas ++ expanded, inhs)
+  return (lemmas, inhs)
 
 end VampireHammer.Export.Internal

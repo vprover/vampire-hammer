@@ -996,9 +996,14 @@ a raced search worker with a single thread (`-j 1`) never returns. Equations
 already in the environment are used as they are, and a non-recursive
 definition gets its equation `∀ xs, f xs = body` directly, by `rfl`, the
 statement of its `eq_1`. Recursive definitions without generated equations
-then have none. -/
+then have none.
+
+With `onlyDefinitions?` the reduced export visits just the definitions
+identified in the goal. Instance implementations and closed constructor
+values are left for the full pass. -/
 def equationClosure (facts : Array Source) (limit : Nat := 128) (rounds : Nat := 3)
-    (propositions : Bool := false) (realize : Bool := true) :
+    (propositions : Bool := false) (realize : Bool := true)
+    (onlyDefinitions? : Option (Array Name) := none) :
     MetaM (Array Source) := do
   let original ← getLCtx
   let found ← IO.mkRef (#[] : Array Source)
@@ -1107,7 +1112,9 @@ def equationClosure (facts : Array Source) (limit : Nat := 128) (rounds : Nat :=
   let scan (statement : Expr) : MetaM Unit := do
     let _ ← Meta.transform statement (pre := fun e => do
       if (← found.get).size ≥ limit then return .done e
-      unless e.getAppFn.isConst do return .continue
+      let .const head _ := e.getAppFn | return .continue
+      if let some names := onlyDefinitions? then
+        unless names.contains head do return .continue
       -- Once per occurrence shape: the explicit arguments do not matter.
       let info ← getFunInfoNArgs e.getAppFn e.getAppNumArgs
       let shape := mkAppN e.getAppFn (← e.getAppArgs.mapIdxM fun i a => do
@@ -1119,7 +1126,7 @@ def equationClosure (facts : Array Source) (limit : Nat := 128) (rounds : Nat :=
         if (← inferType e).isSort then
           unless propositions && (← isProp e) do return .continue
       catch _ => return .continue
-      implementation e
+      if onlyDefinitions?.isNone then implementation e
       equations e
       return .continue)
   let mut frontier := facts.map (·.statement)
@@ -1131,6 +1138,7 @@ def equationClosure (facts : Array Source) (limit : Nat := 128) (rounds : Nat :=
     let now ← found.get
     if now.size == before then break
     frontier := (now.extract before now.size).map (·.statement)
+  if onlyDefinitions?.isSome then return ← found.get
   -- The constructor forms of closed values.
   let values ← IO.mkRef (#[] : Array Expr)
   let mentionsSucc ← IO.mkRef false

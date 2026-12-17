@@ -31,14 +31,16 @@ the proof needs ends in `Satisfiable` (saturation) or in a `Timeout`.
 
 ```mermaid
 flowchart TD
-    G[Negated goal and local hypotheses] --> C[Premise collection]
+    P[Selected statements and goal] --> U0[Unfolding plan and binder introduction]
+    U0 --> C[Premise collection]
     C --> E[Enrichment]
-    E --> L[Generated laws]
+    E --> S[Apply the plan to the selected sources]
+    S --> L[Generated laws]
     L --> D[Guarded domains and indexed constructor facts]
     D --> I[Instances: grounding, monomorphization, canonical instances]
     I --> T[Translation to the IR and faithfulness check]
     T --> U[Universes: universe-free TF1 or ground]
-    U --> A[Facts over the ground problem]
+    U --> A[Extend the plan with ground facts]
     A --> T2[Check new facts against the existing signature]
     T2 --> R[Rendering: TF0, TF1, TH0, TH1, encodings]
     R --> V[Vampire]
@@ -53,7 +55,14 @@ and for all `vampire only` calls.
 
 ## 1. Collecting the facts
 
-`goalSources` gathers the facts of the refutation.
+Goal preparation and `plannedSources` share an
+[unfolding plan](../VampireHammer/UnfoldingPlan/Sources.lean). The plan
+records which definitions were opened to introduce binders and which
+predicates the supplied theorems already use. It also checks the implications
+exposed by unfolding their conclusions. If an implication concludes the
+goal's comparison of the same operator, preparation can stop there. A
+generic reflexivity lemma alone leaves the binders available, including
+binders whose type could be empty.
 
 * **Base collection** (`Premise.collect`): the negated goal, the hypotheses
   that goal preparation introduced, the local hypotheses (`*`), the explicit
@@ -68,9 +77,16 @@ and for all `vampire only` calls.
 * **Enrichment** (`Export.Internal.enrichFacts`): structure and typeclass laws,
   attribute, sibling and suggested lemmas, data witnesses, instance and
   projection definitions, constructor facts, law instances, coercion facts,
-  `Bool` and `decide` facts, and definition alignment. The 10k benchmark
+  `Bool` facts and `decide` facts. The 10k benchmark
   disables suggested and sibling lemmas. The wide route can still collect
   matching attribute and rewrite lemmas.
+* **Source unfolding** (`UnfoldingPlan.Plan.sources`) runs after collection
+  on every route, including `vampire only`. In `grind` mode it keeps the
+  source predicates and supplies checked applications and copies for
+  properties opened during introduction. In `plan` mode it applies the
+  problem-wide selection to all the collected statements. Each expansion
+  uses a proof from the current collection. A statement inspected during
+  preparation cannot supply a missing proof.
 
 A focused search can finish before the first lookup in Lean's imported
 rewrite index. A wide search builds the index on first use. When goal
@@ -505,14 +521,24 @@ the retry fails, the tactic reports the original replay error.
 
 ## 5. Facts over the ground problem
 
-Vampire needs explicit facts to reason across Lean definitions. In
-`grind` mode, `vampire.irAlignDefinitions` first looks at quantified
-premises before grounding. For example, `∀ u, Monotone (map u)` can
-provide `∀ u f g, f ≤ g → map u f ≤ map u g`. This still works when
-the relevant application appears only under a binder. The exporter
-keeps the original and adds up to eight distinct rules, each obtained
-by unfolding the conclusion once. It skips conclusions whose arguments
+Vampire needs explicit facts to reason across Lean definitions. With
+`vampire.irAlignDefinitions`, the plan can expose up to eight distinct
+implications before grounding in `grind` and `plan` modes. For example,
+`∀ u, Monotone (map u)` can provide `∀ u f g, f ≤ g → map u f ≤ map u g`.
+The plan opens up to four successive applications of the same definition
+and stops at a different predicate. It skips conclusions whose arguments
 are all bound variables. [Tests](../Tests/Frontend/AppliedDefinitionTests.lean)
+
+For `Subgroup.prod_mono_left`, opening `Monotone` introduces `A ≤ B`
+and leaves `A.prod H ≤ B.prod H`. Opening both `Relator.LiftFun` layers
+in the selected `Subgroup.prod_mono` gives
+`∀ A B, A ≤ B → ∀ C D, C ≤ D → A.prod C ≤ B.prod D`. On the focused route
+the observed product fixes both group types together. The original lifted
+predicate can be omitted if no other fact mentions it. The negated goal,
+the hypothesis, this implication and `le_refl` then form a four-assertion
+problem. The focused export defers ground equations in this case. A wide
+retry can still add equations for membership and other operations.
+[Replay tests](../Tests/Frontend/QuantifiedExportTests.lean)
 
 The wide routes then add facts over the ground problem (`alignedFacts`).
 
@@ -521,8 +547,8 @@ The wide routes then add facts over the ground problem (`alignedFacts`).
   The `vampire.definitionalInverses` switch also controls checked inverse
   equations for observed unary functions and injectivity facts for eligible
   constructor projections. In `grind` mode with `vampire.unfoldingPlan`
-  enabled, problems of at most 32 facts can receive an additional expansion
-  plan. The exporter keeps the whole plan if it adds up to three facts
+  enabled, problems of at most 32 facts can extend the source plan at
+  concrete instances. The exporter keeps the extension if it adds up to three facts
   and none of them applies a bound variable to multiple arguments.
   This still permits unary predicates. Larger expansions remain available
   in `plan` mode.
@@ -627,9 +653,22 @@ the wide route. If the usual export finishes, Vampire can use that input
 immediately. A model can trigger a refinement of the same problem with up
 to 200 ms of remaining solver time. If the export reaches its heartbeat
 allowance, the tactic rolls it back and prepares a smaller
-input from the same selected premises, leaving full instance grounding and
-definition alignment for later. This reduced pass has a separate ceiling
-of 12,000 Lean heartbeats so that it can translate a large premise list.
+input from the same selected premises. This pass retains the goal and
+source unfolding decisions, including the selected implications. In `grind`
+mode it can add up to eight equations for definitions opened during
+introduction or found inside the goal. This uses the ordinary equation
+generator with a 1,000-heartbeat allowance. For example, a definition
+inside a conjunction still needs its equation when introduction stops at
+the conjunction. [Regression](../Tests/Frontend/GoalBinderTests.lean)
+The reduced export defers general ground enrichment and instance
+specialization. With `vampire.irInstances` enabled it still identifies
+definitionally equal instance terms. In equations mode it can also retain
+up to eight checked instance equations for polymorphic facts. These two
+steps share another 1,000 heartbeats within the 12,000-heartbeat ceiling.
+For example, the goal of `le_iInf_iff` and its premises can reach the same
+order along different projections of a complete lattice. The reduced
+export now gives Vampire the same order in both places.
+[Regression](../Tests/Frontend/QuantifiedExportTests.lean)
 Each checkpoint reserves at least half the caller's remaining heartbeats
 when the caller has a limit. The negated goal must pass the usual round-trip
 check before any input is sent. Each staged problem uses the same TPTP
@@ -656,9 +695,10 @@ Lean proof to `1` gives a rule that Vampire can use at `a`.
 [Checked example](../Tests/IR/TargetedEnrichmentTests.lean)
 
 When direct proof search is enabled, Lean can close the goal from the
-collected facts before invoking Vampire. Otherwise the reduced problem
-gets up to 200 ms of search. If it fails to close the
-goal, its refinement can spend the rest of their combined 400 ms. These
+collected facts before invoking Vampire. Otherwise the first search on the
+reduced problem gets up to 200 ms. If its proof requires a ground search
+for Lean replay, that search can use the remaining staged allowance.
+Refinement can use whatever remains of the combined 400 ms. These
 attempts draw from the focused route's one-second **solver** allowance.
 Lean preprocessing has a separate heartbeat limit. The regular focused and
 wide routes can still run after the early searches. Use

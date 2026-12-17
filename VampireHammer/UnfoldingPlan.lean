@@ -4,6 +4,11 @@ import VampireHammer.FactReporting
 
 /-! A problem-level decision of which definitions to unfold.
 
+`Plan` follows a goal from binder introduction to the normalized sources
+and their ground instances. `UnfoldingPlan.Sources` builds it from selected
+statements and makes application rules available before grounding. The
+fixed-point pass below extends the same decisions when more facts are known.
+
 A definition unfolded in one fact but folded in another separates the two
 for the prover: `y ∈ f '' s` opened to `∃ x, x ∈ s ∧ f x = y` cannot meet a
 fact about `f '' s`. Deciding per fact, under per-fact budgets, produces such
@@ -34,22 +39,63 @@ recursive definitions, matchers and quotient primitives folded. A separate
 application rule computes a constructor branch or projection wherever it can
 reduce. Unfolding is definitional; facts keep their proofs. -/
 
-/-- Set by the tactic for one query: definitions concluded by explicit premise
-constants, separated by spaces. The plan does not force them open. -/
-register_option vampire.foldedDefinitions : String := {
-  defValue := ""
-  descr := "Internal: definitions concluded by the explicit premises of the current query"
-}
-
 namespace VampireHammer.UnfoldingPlan
 
 open Lean Meta
+
+/-- A selected conclusion and its implication form, closed over the original
+binders. This is a template, never a proof source. Only a matching fact from
+the current collection may supply a proof. -/
+structure Application where
+  head : Name
+  source : Expr
+  params : Array Name
+  expanded : Expr
+  nested : Bool
+
+/-- A comparison matched by a selected implication. The projection is
+shared by orders on many types, so only protect this concrete field key. -/
+structure Comparison where
+  projection : Name
+  key : Name
+  rule : Application
+
+/-- Decisions for one goal. The goal prefix is shared by every export
+attempt. Source and ground passes extend their own immutable copy, so a
+failed attempt cannot leak choices or metavariables into a retry. -/
+structure Plan where
+  /-- Heads already opened while introducing binders. -/
+  opened : Array Name := #[]
+  /-- User instructions have priority over automatic preservation. -/
+  explicit : Array Name := #[]
+  /-- Conclusion heads available from the selected theorems. -/
+  folded : Array Name := #[]
+  /-- Implications available from the selected theorems. -/
+  applications : Array Application := #[]
+  comparison? : Option Comparison := none
+  /-- Logical definitions under connectives in the prepared goal. -/
+  nested : Array Name := #[]
+  /-- Decisions accepted by the problem-wide pass so far. -/
+  selected : Array Name := #[]
+
+/-- A matched projection belongs to the current target. Other goals sharing
+the same theorem statements must check their own operands. -/
+def Plan.preserved (p : Plan) : Array Name :=
+  match p.comparison? with
+  | some c => p.folded.push c.projection
+  | none => p.folded
+
+def Plan.requested (p : Plan) : Array Name :=
+  (p.opened ++ p.nested.filter (!p.opened.contains ·)).filter (!p.preserved.contains ·)
+
+def Plan.recordOpening (p : Plan) (name : Name) : Plan :=
+  if p.opened.contains name then p else { p with opened := p.opened.push name }
 
 /-- Bounds: planned definitions, fixed-point rounds, expression growth of one
 expansion, and expansions within one fact. -/
 private def maxPlanned : Nat := 48
 private def maxRounds : Nat := 8
-private def maxGrowth : Nat := 4096
+def maxGrowth : Nat := 4096
 private def maxSteps : Nat := 512
 /-- Growth of one fact under the whole plan. -/
 private def maxFactGrowth : Nat := 8192
@@ -290,6 +336,13 @@ private def isPlanned (planned : Array Name) (e : Expr) (step : Expansion) : Boo
   planned.contains step.key || step.inlineProjection?.any planned.contains ||
     e.getAppFn.constName?.any planned.contains
 
+/-- Use the same key for ground equations and expression rewriting, including
+an inline field reached through a different class projection. -/
+def Plan.selectedStep? (p : Plan) (e : Expr) : MetaM (Option (Name × Expr)) := do
+  let some step ← expansion? e | return none
+  unless isPlanned p.selected e step do return none
+  return some (step.key, step.body)
+
 /-- Eliminate a forwarding wrapper only when it is applied beyond its own
 parameters to a predicate argument. A bare wrapped predicate can still
 represent an opaque sort. -/
@@ -375,10 +428,18 @@ inductive Side where
   | local | premise | neutral
   deriving BEq, Inhabited
 
+def Side.tag : Side → String
+  | .local => "[local]"
+  | .premise => "[premise]"
+  | .neutral => "[neutral]"
+
+def alignmentPrefix : String := "definition alignment "
+
 partial def side : DTr → Side
   | .leaf label =>
-    if label.startsWith "lctxLem " || label.startsWith "vampire required negated goal" then .local
-    else if label.startsWith "❰" then .premise
+    if label.startsWith "lctxLem " || label.startsWith "vampire required negated goal" ||
+        label.startsWith (alignmentPrefix ++ Side.local.tag) then .local
+    else if label.startsWith "❰" || label.startsWith (alignmentPrefix ++ Side.premise.tag) then .premise
     else .neutral
   | .node _ premises => premises.foldl (fun found deriv =>
       if found != .neutral then found else side deriv) .neutral
@@ -588,15 +649,12 @@ private def scan (type : Expr) (factSide : Side)
 A definition is planned when an application cannot be first-order, when it is
 `requested`, or when it occurs on only one side of the problem: folded there,
 it could never meet the other side. -/
-def plan (facts : Array (Expr × Side)) (requested : Array Name := #[]) : MetaM (Array Name) := do
-  -- A definition that an explicit premise concludes is not forced open: the
-  -- premise is stated in its terms. It still opens if it occurs on one side only.
-  let folded := (vampire.foldedDefinitions.get (← getOptions)).splitOn " "
-    |>.filter (!·.isEmpty) |>.map String.toName |>.toArray
-  let mut planned : Array Name := requested.filter (!folded.contains ·)
+def plan (facts : Array (Expr × Side)) (requested : Array Name := #[])
+    (keep? : Option Name := none) (rounds := maxRounds) : MetaM (Array Name) := do
+  let mut planned := requested
   let mut rejected : Array Name := #[]
   let mut current ← facts.mapM fun (type, factSide) => return (← reduceConstructors type, factSide)
-  for _ in [:maxRounds] do
+  for round in [:rounds] do
     let usages ← IO.mkRef ({} : Std.HashMap Name Usage)
     for (type, factSide) in current do
       bounded (scan type factSide usages) ()
@@ -618,7 +676,7 @@ def plan (facts : Array (Expr × Side)) (requested : Array Name := #[]) : MetaM 
       current ← facts.mapM fun (type, factSide) => return (← applyBounded planned type, factSide)
       continue
     let open? (usage : Usage) (name : Name) :=
-      !usage.rejected && !rejected.contains name && !planned.contains name
+      keep? != some name && !usage.rejected && !rejected.contains name && !planned.contains name
     -- A definition only the premises use waits while a one-sided definition
     -- of the hypotheses and the goal that opens now refers to it: that
     -- expansion is stated in the premises' vocabulary (`s ⊻ t` is
@@ -647,14 +705,27 @@ def plan (facts : Array (Expr × Side)) (requested : Array Name := #[]) : MetaM 
           break
       if grows then rejected := rejected.push name else accepted := accepted.push name
     let additions := accepted
-    if additions.isEmpty then break
+    -- Check the initial requests on the original occurrences first. Even
+    -- when there are no other additions, scan their bodies in the next round.
+    if additions.isEmpty && (round != 0 || planned.isEmpty) then break
     if planned.size + additions.size > maxPlanned then
       trace[vampire.unfold] "Unfolding plan is full; keeping {additions} folded"
       break
     planned := planned ++ additions
+    if round + 1 == rounds then break
     current ← facts.mapM fun (type, factSide) => return (← applyBounded planned type, factSide)
   trace[vampire.unfold] "Unfolding plan: {planned}; kept folded: {rejected}"
   return planned
+
+/-- Instantiate the same requests on the vocabulary visible in this phase.
+Recheck existing choices against new occurrences before expanding them. -/
+def Plan.resolve (p : Plan) (facts : Array (Expr × Side)) (rounds := maxRounds) : MetaM Plan := do
+  let seed := p.selected ++ p.requested.filter (!p.selected.contains ·)
+  let keep? := p.comparison?.map (·.key)
+  return { p with selected := ← plan facts (seed.filter (some · != keep?)) keep? rounds }
+
+def Plan.resolveLemmas (p : Plan) (lemmas : Array Lemma) (rounds := maxRounds) : MetaM Plan :=
+  p.resolve (lemmas.map fun fact => (fact.type, side fact.deriv)) rounds
 
 /-- Apply a plan to source facts, which keep their proofs (the expansion is
 definitional). Facts that become tautologies are dropped. -/
@@ -672,22 +743,18 @@ def applyToLemmas (planned : Array Name) (lemmas : Array Lemma) :
     let proof := FactReporting.markUnfolded planned type lemma.proof
     return some (← SubtypeRelativization.relativize { lemma with type, proof })
 
-/-- After monomorphization, instantiation creates applications of definitions
-that the generic facts did not show (`s ≤ t` of an arbitrary order becomes
-`Set.Subset s t`). The same plan, recomputed on the instantiated facts, gives
-each fact still containing a planned definition its expanded copy; the
-monomorphization extension can only add facts. -/
-def expandInstantiated (facts : Array Lemma) (requested : Array Name) :
+/-- Ground alignment is additive. Keep each original fact and add a checked
+copy only when a planned expansion exposes a new statement. -/
+def Plan.instantiatedCopies (p : Plan) (facts : Array Lemma) :
     MetaM (Array Lemma) := do
-  let facts := facts.filter (·.params.isEmpty)
-  let planned ← plan (facts.map fun fact => (fact.type, side fact.deriv)) requested
+  let planned := p.selected
   let mut copies := #[]
   for fact in facts do
     let type ← applyBounded planned fact.type
     if type == fact.type || (← isTautology type) || facts.any (·.type == type) ||
         copies.any (·.type == type) then
       continue
-    let label := s!"unfolding plan {planned.toList} in {fact.deriv}"
+    let label := s!"{alignmentPrefix}{(side fact.deriv).tag} {planned.toList} in {fact.deriv}"
     copies := copies.push (← SubtypeRelativization.relativize
       ⟨⟨FactReporting.markUnfolded planned type (← mkExpectedTypeHint fact.proof type), type, .leaf (label.take 300).toString⟩, #[]⟩)
   trace[vampire.unfold] "Expanded {copies.size} instantiated facts with {planned}"

@@ -43,6 +43,54 @@ run_meta do
   unless (← Export.DefinitionAlignment.applicationRules #[← lemmaOf ``generic_rule]).isEmpty do
     throwError "expanded a property of arbitrary operations"
 
+-- A comparison can itself hide a universal binder. Keep the comparison
+-- only for the particular operator in a matching selected rule.
+structure Family (ι : Type) where
+  holds : ι → Prop
+
+instance {ι : Type} : LE (Family ι) := ⟨fun f g => ∀ i, f.holds i → g.holds i⟩
+
+def shift {ι : Type} (f : Family ι) := f
+def other {ι : Type} (f : Family ι) := f
+def Shifted {ι : Type} (f g : Family ι) := shift f ≤ shift g
+
+theorem shift_mono {ι : Type} : Preserves (α := Family ι) (· ≤ ·) (· ≤ ·) shift :=
+  fun _ _ h => h
+
+theorem family_refl {ι : Type} (f : Family ι) : f ≤ f := fun _ h => h
+
+run_meta do
+  let rule ← lemmaOf ``shift_mono
+  let refl ← lemmaOf ``family_refl
+  let p ← UnfoldingPlan.forGoal #[rule, refl]
+  let domain := mkApp (mkConst ``Family) (mkConst ``Empty)
+  withLocalDeclD `a domain fun a => withLocalDeclD `b domain fun b => do
+    let comparison (op : Name) : MetaM Expr := do
+      mkAppM ``LE.le #[← mkAppM op #[a], ← mkAppM op #[b]]
+    let target ← comparison ``shift
+    let some kept ← p.stopAt? target | throwError "missed the rule's conclusion"
+    let alias ← mkFreshExprMVar (← mkAppM ``Shifted #[a, b])
+    let (xs, subgoal, afterAlias) ← GoalPreparation.introduceFirstOrderGoal alias.mvarId! p
+    unless xs.isEmpty && afterAlias.opened == #[``Shifted] && (← subgoal.getType) == target do
+      throwError "unfolded past a matching predicate behind an alias"
+    if (← kept.stopAt? (← comparison ``other)).isSome ||
+        (← (← UnfoldingPlan.forGoal #[refl]).stopAt? target).isSome then
+      throwError "preserved an unrelated comparison"
+    if (← (← UnfoldingPlan.forGoal #[rule] #[``LE.le]).stopAt? target).isSome then
+      throwError "overrode the explicit unfolding request"
+    let disabled ← withOptions (vampire.irAlignDefinitions.set · false) <|
+      UnfoldingPlan.forGoal #[rule]
+    unless disabled.applications.isEmpty do throwError "ignored disabled alignment"
+    let (stripped, facts) ← kept.sources #[] (mkNot target) true
+    unless facts.isEmpty && stripped.comparison?.isNone do
+      throwError "used a statement template without its selected proof"
+    -- Without a matching rule the hidden element of the empty index type
+    -- must still be introduced into the local context.
+    let g ← mkFreshExprMVar (← comparison ``other)
+    let (xs, _, exposed) ← GoalPreparation.introduceFirstOrderGoal g.mvarId! p
+    unless xs.size == 2 && exposed.opened.contains ``LE.le do
+      throwError "failed to introduce the binder and premise of the unrelated comparison"
+
 inductive Seen (n : Nat) : Prop where
   | intro
 
@@ -104,6 +152,18 @@ run_meta do
 set_option vampire.cache false
 set_option vampire.parallel false
 set_option vampire.portfolioCores 1
+
+-- Fixed-premise planning applies to the selected statements even without
+-- ground alignment. No unselected local proposition may enter the export.
+def Together (p q : Prop) := p ∧ q
+
+set_option linter.unusedTactic false in
+set_option vampire.directProof false in
+set_option vampire.unfoldMode "plan" in
+set_option vampire.irAlignDefinitions false in
+example (p q : Prop) (h : Together p q) : p := by
+  fail_if_success vampire only []
+  vampire only [h]
 
 structure AllCovered : Prop where
   atIndex : ∀ i, Covered i

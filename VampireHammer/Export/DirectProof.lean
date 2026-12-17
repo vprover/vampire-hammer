@@ -453,10 +453,11 @@ def proveBySelectedRules? (target : Expr) (facts : Array Lemma) : MetaM (Option 
 selected propositions. In particular a composition law can match the goal
 once its pointwise definition has been exposed. No global simp set or
 unselected equation hypotheses are available to the discharger. -/
-def proveBySelectedPlan? (target : Expr) (facts : Array Lemma) : MetaM (Option Expr) :=
+def proveBySelectedPlan? (target : Expr) (facts : Array Lemma) (plan : UnfoldingPlan.Plan := {}) :
+    MetaM (Option Expr) :=
     withDirectBudget <| withoutModifyingState <| withNewMCtxDepth do
   if facts.isEmpty || facts.size > 16 then return none
-  let planned ← UnfoldingPlan.plan (#[(target, .local)] ++ facts.map fun l => (l.type, .premise))
+  let planned := (← plan.resolve (#[(target, .local)] ++ facts.map fun l => (l.type, .premise))).selected
   if planned.isEmpty then return none
   let unfolded ← UnfoldingPlan.apply planned target
   let some rules ← selectedRules? facts 16 planned | return none

@@ -17,7 +17,16 @@ done
 input=$(mktemp)
 trap 'rm -f -- "$input"' EXIT
 cat >"$input"
-if grep -qF '!>' "$input"; then
+if [[ "$seed" == 1702 ]]; then
+    # The first staged query gets 200 ms. Spend over 100 ms of it so
+    # ground replay must use the rest of the combined staged allowance.
+    if grep -qF '!>' "$input"; then
+        [[ "$limit" == 2d ]]
+        sleep 0.11
+    else
+        [[ "$limit" =~ ^[12]d$ ]]
+    fi
+elif grep -qF '!>' "$input"; then
     sleep 0.62
 elif [[ "$limit" =~ ^[1-3]d$ ]]; then
     if [[ "$seed" == 1701 ]]; then

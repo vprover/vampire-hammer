@@ -60,15 +60,77 @@ theorem prelimit {α : Type*} {ι : Sort*} [CompleteLinearOrder α] (f : ι → 
     (h : Order.IsSuccPrelimit x) : x ≤ iSup f ↔ ∀ a < x, ∃ i, a ≤ f i := by
   vampire only [h, Order.IsSuccPrelimit.le_sSup_iff, Set.exists_range_iff]
 
--- Both LiftFun layers must expose their order relations.
+open Lean.Elab.Tactic
+
+-- A later successful wide proof would conceal the disconnected first
+-- export. Check the actual route on which the refutation replayed.
+private def checkOrderExport (route : String) (action : TacticM Unit)
+    (expected := "application of Relator.LiftFun") : TacticM Unit := do
+  let saved ← getTraceState
+  try
+    withOptions (·.setBool `trace.vampire.routes true) action
+    let messages ← (← getTraces).toArray.mapM (·.msg.toString)
+    unless messages.any (fun m => m.contains route.toSlice && m.contains "replayed successfully".toSlice) do
+      throwError "expected replay on {route}"
+    unless messages.any (fun m => m.contains route.toSlice && m.contains expected.toSlice) do
+      throwError "missing {expected} on {route}"
+    if messages.any (fun m => m.contains route.toSlice &&
+        (m.contains "field_equation".toSlice || m.contains "Satisfiable".toSlice)) then
+      throwError "the order goal should close without expanding the order field"
+  finally
+    setTraceState saved
+
+-- The goal and the polymorphic lemma reach the same order through
+-- different projections of the complete lattice. The reduced export
+-- must retain their checked equality without expanding the lattice.
+set_option vampire.irStagedExportHeartbeats 1 in
+theorem infStaged {α : Type*} {ι : Sort*} [CompleteLattice α] (f : ι → α) (a : α) :
+    a ≤ iInf f ↔ ∀ i, a ≤ f i := by
+  run_tac do
+    checkOrderExport "focused base route/" (evalTactic (← `(tactic|
+      vampire only [le_isGLB_iff, Set.forall_mem_range, isGLB_iInf]))) "instance_eq_"
+
+-- Both LiftFun layers must expose their order relations. The goal stops
+-- at the comparison which that rule concludes.
 theorem prodMono {G N : Type*} [Group G] [Group N] (H : Subgroup N) :
     Monotone fun K : Subgroup G => K.prod H := by
-  vampire only [Subgroup.prod_mono, le_refl]
+  run_tac do
+    checkOrderExport "focused route/" (evalTactic (← `(tactic| vampire only [Subgroup.prod_mono, le_refl])))
+
+-- Force the checkpoint before any rich preprocessing can complete.
+set_option vampire.irStagedExportHeartbeats 1 in
+theorem prodMonoStaged {G N : Type*} [Group G] [Group N] (H : Subgroup N) :
+    Monotone fun K : Subgroup G => K.prod H := by
+  run_tac do
+    checkOrderExport "focused base route/" (evalTactic (← `(tactic| vampire only [Subgroup.prod_mono, le_refl])))
+
+-- A local copy has no outer type binders. An explicitly opened copy
+-- already has the implication form when it reaches the source pass.
+set_option vampire.irStagedExportHeartbeats 1 in
+example {G N : Type*} [Group G] [Group N] (H : Subgroup N) :
+    Monotone fun K : Subgroup G => K.prod H := by
+  have law := @Subgroup.prod_mono G _ N _
+  run_tac do
+    checkOrderExport "focused base route/" (evalTactic (← `(tactic| vampire only [*, le_refl])))
+
+set_option vampire.irStagedExportHeartbeats 1 in
+example {G N : Type*} [Group G] [Group N] (H : Subgroup N) :
+    Monotone fun K : Subgroup G => K.prod H := by
+  run_tac do
+    checkOrderExport "focused base route/" (evalTactic (← `(tactic|
+      vampire only [Subgroup.prod_mono, le_refl] (unfold := [Relator.LiftFun]))))
+
+set_option vampire.unfoldMode "plan" in
+theorem prodMonoPlan {G N : Type*} [Group G] [Group N] (K : Subgroup G) :
+    Monotone fun H : Subgroup N => K.prod H := by
+  run_tac do
+    checkOrderExport "focused route/" (evalTactic (← `(tactic| vampire only [Subgroup.prod_mono, le_refl])))
 
 -- Check the accepted terms, including a polymorphic search replayed on
 -- a ground problem. Referencing such a theorem alone is a direct proof.
 run_meta do
-  for (name, mode) in #[(``prelimit, "ho"), (``prodMono, "fo")] do
+  for (name, mode) in #[(``prelimit, "ho"), (``infStaged, "ho"), (``prodMono, "fo"),
+      (``prodMonoStaged, "fo"), (``prodMonoPlan, "fo")] do
     let .thmInfo info ← getConstInfo name | throwError "expected a theorem"
     unless VampireHammer.Replay.reconstructionModes info.value == #[mode] do
       throwError "unexpected replay dialect for {name}"

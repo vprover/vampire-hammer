@@ -1,5 +1,6 @@
 import Lean
 import VampireHammer.Options
+import VampireHammer.UnfoldingPlan.Sources
 
 /-!
 # Goal preparation
@@ -20,52 +21,55 @@ namespace VampireHammer.GoalPreparation
 
 open Lean Meta
 
+/-- Decide where to stop before introducing binders. A property alias may
+expose a selected predicate or comparison partway through its definition
+chain. Check that boundary before reducing the rest of the chain. -/
+private def prepareHead (goal : MVarId) (plan : UnfoldingPlan.Plan) :
+    MetaM (MVarId × UnfoldingPlan.Plan × Bool) := goal.withContext do
+  let stated := (← instantiateMVars (← goal.getType)).consumeMData
+  if let some kept ← plan.stopAt? stated then return (goal, kept, true)
+  let original ← withTransparency .instances <| whnf stated
+  let target ← if vampire.exposeGoalBinders.get (← getOptions) then whnfD original else pure original
+  -- Keep scalar predicates in their original form.
+  unless target.isForall do return (goal, plan, false)
+  let mut plan := plan
+  if original.isForall then
+    -- An inline class field may expose binders at instance transparency.
+    if let .const name _ := stated.getAppFn then
+      if (← getProjectionFnInfo? name).any (·.fromClass) then plan := plan.recordOpening name
+  else
+    let mut cursor := original
+    for _ in [:32] do
+      if cursor != stated then
+        if let some kept ← plan.stopAt? cursor then
+          return (← goal.replaceTargetDefEq cursor, kept, true)
+      let .const name _ := cursor.getAppFn | break
+      let some (.defnInfo _) := (← getEnv).find? name | break
+      let some body ← unfoldDefinition? cursor (ignoreTransparency := true) | break
+      plan := plan.recordOpening name
+      let body := body.consumeMData.headBeta
+      let next ← withTransparency .instances <| whnf body
+      if next != body then
+        if let some kept ← plan.stopAt? body then
+          return (← goal.replaceTargetDefEq body, kept, true)
+      cursor := next
+      if cursor.isForall then break
+  return (← goal.replaceTargetDefEq target, plan, false)
+
 /-- Reduce function equality to pointwise equality before entering first-order
 logic. Each extensionality step is justified by Lean's `funext`, and its
 arguments become ordinary local elements, even when their type can be empty.
 Repeated steps also handle curried and dependent function equality. -/
-def introduceFirstOrderGoal (initial : MVarId) (folded : Array Name := #[]) :
-    MetaM (Array FVarId × MVarId × Array Name) := do
+def introduceFirstOrderGoal (initial : MVarId) (plan : UnfoldingPlan.Plan := {}) :
+    MetaM (Array FVarId × MVarId × UnfoldingPlan.Plan) := do
   let mut goal := initial
   let mut binders := #[]
-  let mut exposedDefinitions := #[]
-  -- Head unfolding only changes the target when it exposes a binder. This
-  -- leaves scalar predicates opaque and introduces actual local witnesses,
-  -- rather than assuming that a quantified domain is inhabited.
+  let mut plan := plan
   for _ in [:32] do
-    let (nextGoal, definitions) ← goal.withContext do
-      let stated ← instantiateMVars (← goal.getType)
-      -- A premise concluding this very head can only match the folded goal.
-      if let .const name _ := stated.getAppFn then
-        if folded.contains name then return (goal, #[])
-      let original ← withTransparency .instances <| whnf stated
-      let transparency := if vampire.exposeGoalBinders.get (← getOptions) then
-        TransparencyMode.default else TransparencyMode.instances
-      let target ← withTransparency transparency <| whnf original
-      let mut definitions := #[]
-      -- An operation whose instance field is written inline, such as `≤` of
-      -- `SimpleGraph`, is opened by instance reduction alone.
-      if let .const name _ := stated.getAppFn then
-        if original.isForall && !stated.isForall then
-          if let some info ← getProjectionFnInfo? name then
-            if info.fromClass then definitions := definitions.push name
-      if target.isForall && !original.isForall then
-        -- Remember the definition chain so source facts using the same
-        -- property can also expose its binders. Otherwise the negated body
-        -- can become disconnected from an opaque positive hypothesis.
-        let mut cursor := original
-        for _ in [:32] do
-          let .const name _ := cursor.getAppFn | break
-          let some (.defnInfo _) := (← getEnv).find? name | break
-          let some body ← unfoldDefinition? cursor (ignoreTransparency := true) | break
-          definitions := definitions.push name
-          cursor ← withTransparency .instances <| whnf body
-          if cursor.isForall then break
-      let next ← if target.isForall then goal.replaceTargetDefEq target else pure goal
-      return (next, definitions)
+    let (nextGoal, nextPlan, stop) ← prepareHead goal plan
+    if stop then return (binders, nextGoal, nextPlan)
     goal := nextGoal
-    for name in definitions do
-      unless exposedDefinitions.contains name do exposedDefinitions := exposedDefinitions.push name
+    plan := nextPlan
     let (introduced, body) ← goal.intros
     binders := binders ++ introduced
     goal := body
@@ -80,11 +84,11 @@ def introduceFirstOrderGoal (initial : MVarId) (folded : Array Name := #[]) :
       -- one (`Matrix n n k`) has its own operations and laws, which the
       -- pointwise goal would bypass (`(A * B) i j` unfolds to a sum).
       return (← whnfR type).isForall
-    unless functionEquality do return (binders, goal, exposedDefinitions)
+    unless functionEquality do return (binders, goal, plan)
     let [pointwise] ← goal.withContext <| goal.apply (← mkConstWithFreshMVarLevels ``funext)
       | throwError "Function extensionality did not produce a single pointwise goal"
     goal := pointwise
-  return (binders, goal, exposedDefinitions)
+  return (binders, goal, plan)
 
 
 end VampireHammer.GoalPreparation

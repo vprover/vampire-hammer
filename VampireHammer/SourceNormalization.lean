@@ -156,7 +156,7 @@ def hasBoundProofArgument (expression : Expr) (original : LocalContext) : MetaM 
 /-- Discover logical property definitions occurring anywhere in the goal.
 The caller adds definitionally equal copies of existing selected facts; this
 does not look up additional theorems. Keep the original interface forms too. -/
-def collectLogicalDefinitions (type : Expr) : MetaM (Array Name) := do
+def collectLogicalDefinitions (type : Expr) (folded : Array Name := #[]) : MetaM (Array Name) := do
   unless vampire.alignNestedDefinitions.get (← getOptions) do return #[]
   -- Applying byContradiction can leave the target behind an assigned mvar.
   -- Traverse its instantiated body rather than treating that mvar as a leaf.
@@ -166,7 +166,8 @@ def collectLogicalDefinitions (type : Expr) : MetaM (Array Name) := do
   let _ ← Meta.transform type (pre := fun expression => do
     if (← names.get).size >= 8 then return .done expression
     let .const name _ := expression.getAppFn | return .continue expression
-    if logicalHeads.contains name || (← names.get).contains name then return .continue expression
+    if logicalHeads.contains name || folded.contains name || (← names.get).contains name then
+      return .continue expression
     let some (.defnInfo _) := (← getEnv).find? name | return .continue expression
     unless ← isProp expression do return .continue expression
     let reduced ← withTransparency .default <| whnf expression

@@ -52,7 +52,7 @@ Set `vampire.outputPath` to keep the TPTP input and Vampire's output.
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `vampire.alignInstantiatedDefinitions` | `true` | After monomorphization, expand definitions that were unfolded in the goal or occur on only one side of the problem in every instantiated fact, and add their instantiated defining equations |
+| `vampire.alignInstantiatedDefinitions` | `true` | In per-fact unfolding mode, extend the ground problem with expanded copies and defining equations |
 | `vampire.alignNestedDefinitions` | `true` | Align logical definitions nested in the goal with the same definitions in selected facts |
 | `vampire.attributeLemmaLimit` | `24` | Maximum automatically selected simp/grind/rewrite-index theorem instances |
 | `vampire.attributeLemmaRounds` | `2` | Bounded rounds of premise discovery at newly exposed terms (at most four) |
@@ -85,7 +85,7 @@ Set `vampire.outputPath` to keep the TPTP input and Vampire's output.
 | `vampire.feedbackSeconds` | `2` | Seconds allocated to the feedback probe, capped at half of the remaining finite search budget. Zero disables the probe. |
 | `vampire.grindMaxHeartbeats` | `100000` | Heartbeat limit (in thousands) for each `grind` fallback step; 0 uses only the enclosing limit |
 | `vampire.instanceDefinitions` | `true` | Add the defining equivalence of proposition-valued class operations whose instance is declared in the current module and reduces to a logical formula |
-| `vampire.irAlignDefinitions` | `true` | Enable implication rules for defined properties in `grind` mode and the alignment pass over ground facts, including equations, unfoldings, coercions and inverses |
+| `vampire.irAlignDefinitions` | `true` | Use selected implication rules during preparation and export in `grind` and `plan` modes. Enable ground equations, unfoldings, coercions and inverses. |
 | `vampire.irAlternativeAttempt` | `true` | vampire with irInstances, when a selected fact is polymorphic over a class instance: also search the goal's export in the other irInstanceMode ("monomorphize" behind the default "equations", and the reverse), racing the other renderings in parallel mode and after they fail otherwise |
 | `vampire.irAlternativeShare` | `30` | Percentage reserved for the alternative instance mode in sequential search. The implicit share is 55 for monomorphic retries in `only` mode with at least four seconds remaining. An explicit value always takes precedence. |
 | `vampire.irConstructorWitness` | `true` | Try a bounded search after a selected existential equality exposes a constructor for a local value. In `only` mode also expose related facts about witnesses of selected existential hypotheses. |
@@ -135,7 +135,7 @@ Set `vampire.outputPath` to keep the TPTP input and Vampire's output.
 | `vampire.focusedSearch` | `true` | When more than one second remains, spend up to one second trying local and specialized premises first. If a mixed-universe refutation leads to a timeout on its full grounded query, the tactic can retry that query once before wide search, using the smaller of 500 ms and one quarter of the remaining budget. |
 | `vampire.irStagedExport` | `true` | Try a smaller checked problem when focused preprocessing reaches its heartbeat allowance. A model can trigger an additional search with checked facts derived from unresolved selected premises. |
 | `vampire.irStagedExportHeartbeats` | `3000` | Lean heartbeat allowance for the initial focused export, in the same units as `maxHeartbeats`. Set to `0` to disable staged export. The focused attempts share one solver budget. |
-| `vampire.unfoldMode` | `"grind"` | In `grind` mode unfold only `[reducible]` definitions in source facts. Alignment can add equations, implication rules and small expanded copies. In `plan` mode unfold selected definitions throughout the problem. |
+| `vampire.unfoldMode` | `"grind"` | In `grind` mode unfold `[reducible]` definitions in source facts and add checked implications, equations and small expanded copies. In `plan` mode unfold selected definitions throughout the problem, including with `vampire only`. |
 | `vampire.unfoldingPlan` | `true` | In `plan` mode decide which definitions to unfold once per problem. Disabling the option makes that decision per fact. In `grind` mode allow the wide alignment pass to add small expansion plans. |
 | `vampire.use_portfolio` | `true` | Use Vampire portfolio mode, for first- and higher-order problems |
 
@@ -189,8 +189,11 @@ the sole field projection of a non-class structure.
 `vampire.irAlignDefinitions` controls the entire alignment pass over ground
 facts, including the equation and coercion stages that have their own settings.
 It also controls the earlier step that exposes implications inside quantified
-premises in `grind` mode. For example, a premise proving monotonicity can
-then be applied to an inequality. See [definition alignment](EXPORT.md#5-facts-over-the-ground-problem).
+premises in `grind` and `plan` modes. The reduced fallback keeps these
+implications and limits equations to definitions requested by the goal.
+Use `set_option trace.vampire.unfold true`
+to see which comparisons stay folded and which properties are opened.
+See [definition alignment](EXPORT.md#5-facts-over-the-ground-problem).
 
 To compare the inverse and projection-injectivity stage for one example,
 keep the selected premises and other options identical across both runs.
@@ -213,7 +216,5 @@ Set by the tactic itself; listed for completeness.
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `vampire.foldedDefinitions` | `""` | Internal: definitions concluded by the explicit premises of the current query |
-| `vampire.goalDefinitions` | `""` | Internal: definitions unfolded while introducing the current goal |
 | `vampire.onlyFacts` | `false` | Internal: restrict vampire only to selected source facts |
 | `vampire.opaqueSets` | `false` | Internal (set by vampire): a `Set α` argument is first-order data, not a predicate, so its applications are not unfolded |

@@ -235,6 +235,17 @@ example : reached := by
       #["focused route/tf0 failed during search: vampire: Vampire did not find a proof (tf0, SZS status Satisfiable)",
         "focused targeted route/tf0 replayed successfully"] #["focused base route"]
 
+-- A refutation can arrive with less than 100 ms remaining in the initial
+-- 200 ms search. The ground proof must still be able to start.
+set_option vampire.executable "Tests/testdata/scripts/focused-ground-timeout-vampire.sh" in
+set_option vampire.focusedSearch true in
+set_option vampire.irStagedExportHeartbeats 1 in
+set_option vampire.irOptions "--random_seed 1702" in
+example {α : Type u} (x : α) (m : Nat) : (wrap x, wrap m) = (x, m) := by
+  run_tac do
+    expectRoutes (← `(tactic| vampire only [wrap_eq, noise0, noise1, noise2, noise3]))
+      #["focused base route/tf1/ground/tf0 replayed successfully"] #["focused targeted route"]
+
 set_option vampire.focusedSearch true in
 set_option vampire.irStagedExportHeartbeats 1 in
 set_option vampire.timeLimit 2 in

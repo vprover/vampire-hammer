@@ -69,6 +69,27 @@ theorem argument_congruence_curried (A : Prop) (f g : Nat → Nat → Nat) (h : 
     ∀ x y, f x y = g x y ∨ A := by
   run_tac replayEquality "argument_congruence" #[] #["X", "Y"]
 
+-- The new argument appears before the retained one after beta reduction.
+-- It cannot be recovered by peeling the last argument from each side.
+theorem argument_congruence_lambda (A : Nat → Prop) (f g : Bool → Nat → Nat)
+    (h : ∀ j, (fun i => f i j) = (fun i => g i j) ∨ A j) :
+    ∀ j i, f i j = g i j ∨ A j := by
+  run_tac replayEquality "argument_congruence" #["J"] #["J", "I"]
+
+example (f g : Bool → Nat → Nat)
+    (h : ∀ j, (fun i => f i j) = (fun i => g i j)) :
+    ∀ i j, f i j = g i j := by
+  run_tac withMainContext do
+    let goal ← getMainGoal
+    let proof ← lookup "h"
+    let input ← clauseInput proof (← goal.getType) #["J"] #["I", "J"]
+    let #[source] := input.parents | throwError "expected one parent"
+    let parent := { source with clauseForm := false, proof }
+    let input := { input with parents := #[parent], clauseLiterals? := none }
+    let some result ← higherOrderEquality input "argument_congruence"
+      | throwError "formula equality rule declined"
+    goal.assign result
+
 theorem positive_extensionality_clause (A : Prop) (f g : Nat → Nat)
     (h : ∀ x, A ∨ f x = g x) : A ∨ f = g := by
   run_tac replayEquality "positive_extensionality" #["X"] #[]

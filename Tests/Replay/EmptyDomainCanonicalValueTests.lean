@@ -37,6 +37,16 @@ example {α : Type u} (f : Reading α) (h : ¬ Nonempty α) : isEmptyReading f =
 example {α β : Type} (f : α → β) (g : β → α) (h : ¬ Nonempty α) : g ∘ f = id := by
   close_empty α using h
 
+-- No inhabitant of the outer index is needed to eliminate the inner one.
+example {α β γ : Type*} (f g : α → β → γ) (h : ¬ Nonempty β) : f = g := by
+  close_empty β using h
+
+private def Table (α β γ : Type*) := α → β → γ
+
+-- Keep the named carrier when simp compares the two canonical values.
+example {α β γ : Type*} (f g : Table α β γ) (hne : f ≠ g) (h : ¬ Nonempty β) : False := by
+  close_empty β using h
+
 -- An empty type elsewhere in the context does not justify replacing a
 -- function on an inhabited domain by its type's designated empty value.
 example {α : Type} (_h : ¬ Nonempty α) : (fun _ : Bool => 0) ≠ (∅ : Reading Bool) := by

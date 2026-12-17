@@ -149,6 +149,35 @@ private def openPropositions (type : Expr) : MetaM Expr := do
     steps.modify (· - 1)
     return .visit body)
 
+/-- A curried function with an empty index is unique even if the empty
+index comes after other arguments. Construct its canonical value and
+the equality to it by extensionality, without choosing any index. -/
+private def canonicalFunction? (term domain eliminate : Expr) (collection : Option Expr)
+    (fuel : Nat) : MetaM (Option (Expr × Expr)) := do
+  let fuel + 1 := fuel | return none
+  let .forallE _ argument result _ ← whnfD (← inferType term) | return none
+  if result.hasLooseBVars then return none
+  let pair ← withLocalDeclD `y argument fun y => do
+    if ← isDefEq argument domain then
+      let value ← match collection with
+        | some value => pure (mkApp value y).headBeta
+        | none => mkFalseElim result (mkApp eliminate y)
+      let equation ← mkEq (mkApp term y) value
+      return some (← mkLambdaFVars #[y] value,
+        ← mkLambdaFVars #[y] (← mkFalseElim equation (mkApp eliminate y)))
+    let some (value, proof) ← canonicalFunction? (mkApp term y) domain eliminate none fuel
+      | return none
+    return some (← mkLambdaFVars #[y] value, ← mkLambdaFVars #[y] proof)
+  let some (value, pointwise) := pair | return none
+  -- Keep the declared carrier of e.g. a matrix. A bare lambda has an
+  -- arrow type, so simp's reducible matching can miss `eq_self` on the
+  -- original carrier after rewriting both sides to that lambda.
+  let declared ← inferType term
+  let canonical ← if let some c := collection then pure c
+    else if declared.isForall then pure value else mkExpectedTypeHint value declared
+  let equation ← mkExpectedTypeHint (← mkAppM ``funext #[pointwise]) (← mkEq term canonical)
+  return some (canonical, equation)
+
 /-- Close as much of `goal` as the emptiness of `type` (`h : ¬ Nonempty type`)
 gives; the remaining goal, if any. -/
 private def simplifyEmptyCore (goal : MVarId) (type empty : Expr) : MetaM (Option MVarId) :=
@@ -234,23 +263,18 @@ private def simplifyEmptyCore (goal : MVarId) (type empty : Expr) : MetaM (Optio
               continue
           let .forallE _ argument result _ ← whnf declared | continue
           if result.hasLooseBVars || (← isProp declared) then continue
-          unless ← isDefEq argument domain do continue
+          let first ← isDefEq argument domain
+          unless first || result.isForall do continue
           let mut collection := emptyCollections[declared]?.getD none
-          if !emptyCollections.contains declared then
+          if first && !emptyCollections.contains declared then
             let searched ← collectionBudget.run do
               let some inst ← synthInstance? (← mkAppM ``EmptyCollection #[declared]) | return none
               return some (← mkAppOptM ``EmptyCollection.emptyCollection #[declared, inst])
             collection := searched.getD none
             emptyCollections := emptyCollections.insert declared collection
-          let canonical ← match collection with
-            | some value => pure value
-            | none => withLocalDeclD `y domain fun y => do
-              mkLambdaFVars #[y] (← mkFalseElim result (mkApp eliminate y))
+          let some (canonical, equation) ← canonicalFunction? term domain eliminate collection 4
+            | continue
           if term == canonical then continue
-          let pointwise ← withLocalDeclD `y domain fun y => do
-            let equation ← mkEq (mkApp term y) (mkApp canonical y).headBeta
-            mkLambdaFVars #[y] (← mkFalseElim equation (mkApp eliminate y))
-          let equation ← mkExpectedTypeHint (← mkAppM ``funext #[pointwise]) (← mkEq term canonical)
           canonicalEquations := canonicalEquations.push (term, equation, collection.isSome)
           if collection.isNone then
             theorems ← theorems.add (.other `emptyDomainFunction) #[] equation

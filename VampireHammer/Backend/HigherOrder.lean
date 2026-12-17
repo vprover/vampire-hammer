@@ -226,6 +226,20 @@ private partial def withEqualityParent (proof : Expr) (binders : List FormulaBin
       unless ← isDefEq (← inferType argument) type.bindingDomain! do return none
       withEqualityParent (mkApp proof argument) rest bindings removed variable? k
 
+/-- Applying equality of two lambdas can hide the new argument after
+beta reduction. Use the extra binders of this inference in order, and
+check the result against the literal printed by Vampire. -/
+private def applyEquality (proof : Expr) (binders : Array FormulaBinder)
+    (bindings : Array (String × Expr)) (target : Expr) : MetaM (Option Expr) := do
+  let mut result := proof
+  for (name, arg) in bindings do
+    if binders.any (·.name == name) then continue
+    let some (type, _, _) := (← inferType result).eq? | return none
+    let .forallE _ domain _ _ ← whnfD type | return none
+    unless ← isDefEq domain (← inferType arg) do return none
+    result ← mkCongrFun result arg
+  asExpectedType result target
+
 /-- Reconstruct equality rules in a regular clause with all other literal
 occurrences retained. For extensionality one parent binder disappears; for
 congruence the child may quantify additional application arguments. -/
@@ -257,8 +271,10 @@ private def higherOrderEqualityClause (input : RuleInput) (rule : String) : Meta
             let some source ← VampireHammer.ClauseMeta.reorderAndNormalize view.proof
                 view.regular.toList (sourceLiteral :: tail.toList) | continue
             let transition ← withLocalDeclD `functionEquality sourceLiteral fun equality => do
-              let some result ← extendEquality equality u v left right | return none
-              let some result ← asExpectedType result target[index]! | return none
+              let result ← match ← extendEquality equality u v left right with
+                | some result => asExpectedType result target[index]!
+                | none => applyEquality equality parent.binders bindings target[index]!
+              let some result := result | return none
               some <$> mkLambdaFVars #[equality] result
             let some transition := transition | continue
             return some (← mkAppM ``higherOrderMapHead
@@ -286,13 +302,9 @@ def higherOrderEquality (input : RuleInput) (rule : String) : MetaM (Option Expr
     if rule == "positive_extensionality" then
       return ← asExpectedType (← mkAppM ``funext #[proof]) input.target
     unless rule == "argument_congruence" do return none
-    forallTelescopeReducing input.target fun arguments body => do
-      let mut result := proof
-      for argument in arguments do
-        result ← mkAppM ``congrFun #[result, argument]
-      let some checked ← asExpectedType result body | return none
-      let abstraction ← mkLambdaFVars arguments checked
-      asExpectedType abstraction input.target
+    underConclusionBinders input fun bindings body =>
+      withEqualityParent proof parent.binders.toList bindings none none fun equality _ =>
+        applyEquality equality parent.binders bindings body
   catch _ => pure none
 
 end VampireHammer.Backend

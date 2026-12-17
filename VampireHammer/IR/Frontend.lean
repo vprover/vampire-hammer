@@ -1137,8 +1137,11 @@ private def sharedQuantifiers (sources : Array Source) : MetaM (Array Expr) := d
     for key in found do
       if seen.contains key && !repeated.contains key then repeated := repeated.push key
     seen := seen ++ found
-    -- Unrelated quantified facts may need their bodies for other inferences.
-    if quantified l && quantified r && found.any goalKeys.contains then
+    -- If the entire equivalence is the conclusion of a selected rule,
+    -- Vampire needs to prove the rule's guards. Naming even a single
+    -- shared quantified side avoids Skolemizing that side twice.
+    let same := l == lhs && r == rhs || l == rhs && r == lhs
+    if same || (quantified l && quantified r && found.any goalKeys.contains) then
       candidates := candidates ++ found
   return repeated.filter candidates.contains
 
@@ -1163,7 +1166,8 @@ private def exportGoalOnce (request : Premise.Request) (h : Expr) (plan : Unfold
     match selectedOut? with
     | some selected => ProofSelectorProjection.encode sources (← selected.get)
     | none => pure sources
-  let labels := (← lemmasRef.get).foldl (fun m l => m.insert (sourceOf l).name l.deriv) {}
+  let labels : Std.HashMap Name DTr := (← lemmasRef.get).foldl
+    (fun m l => m.insert (sourceOf l).name l.deriv) {}
   let options ← getOptions
   let instances := profile != .base && vampire.irInstances.get options
   let monomorphize := vampire.irInstanceMode.get options == "monomorphize"
@@ -1288,7 +1292,9 @@ private def exportGoalOnce (request : Premise.Request) (h : Expr) (plan : Unfold
     -- The wide retry still has the full alignment pass.
     let aligns := vampire.irAlignDefinitions.get options && match profile with
       | .base => mode == .grind && !plan.requested.isEmpty
-      | .focused => mode == .grind && plan.comparison?.isNone
+      | .focused => mode == .grind && plan.comparison?.isNone &&
+          (plan.shared.isEmpty || !plan.explicit.isEmpty ||
+            !plan.shared.all fun d => problem.facts.any fun f => labels[f.name]? == some d)
       | .wide => true
     let enriched ← if !aligns then pure base else
       FailureReport.stage report? route .definitionAlignment do

@@ -85,7 +85,7 @@ Set `vampire.outputPath` to keep the TPTP input and Vampire's output.
 | `vampire.feedbackSeconds` | `2` | Seconds allocated to the feedback probe, capped at half of the remaining finite search budget. Zero disables the probe. |
 | `vampire.grindMaxHeartbeats` | `100000` | Heartbeat limit (in thousands) for each `grind` fallback step; 0 uses only the enclosing limit |
 | `vampire.instanceDefinitions` | `true` | Add the defining equivalence of proposition-valued class operations whose instance is declared in the current module and reduces to a logical formula |
-| `vampire.irAlignDefinitions` | `true` | Use selected implication rules during preparation and export in `grind` and `plan` modes. Enable ground equations, unfoldings, coercions and inverses. |
+| `vampire.irAlignDefinitions` | `true` | Expose selected implications and align shared function arguments in `grind` and `plan` modes. Enable ground equations, unfoldings, coercions and inverses. |
 | `vampire.irAlternativeAttempt` | `true` | vampire with irInstances, when a selected fact is polymorphic over a class instance: also search the goal's export in the other irInstanceMode ("monomorphize" behind the default "equations", and the reverse), racing the other renderings in parallel mode and after they fail otherwise |
 | `vampire.irAlternativeShare` | `30` | Percentage reserved for the alternative instance mode in sequential search. The implicit share is 55 for monomorphic retries in `only` mode with at least four seconds remaining. An explicit value always takes precedence. |
 | `vampire.irConstructorWitness` | `true` | Try a bounded search after a selected existential equality exposes a constructor for a local value. In `only` mode also expose related facts about witnesses of selected existential hypotheses. |
@@ -189,10 +189,12 @@ the sole field projection of a non-class structure.
 `vampire.irAlignDefinitions` controls the entire alignment pass over ground
 facts, including the equation and coercion stages that have their own settings.
 It also controls the earlier step that exposes implications inside quantified
-premises in `grind` and `plan` modes. The reduced fallback keeps these
-implications and limits equations to definitions requested by the goal.
-Use `set_option trace.vampire.unfold true`
-to see which comparisons stay folded and which properties are opened.
+premises and matches [shared function arguments](EXPORT.md#shared-function-arguments)
+in `grind` and `plan` modes. The reduced fallback keeps these statements
+and limits equations to definitions requested by the goal.
+Use `set_option trace.vampire.unfold true` to see which comparisons stay
+folded and which predicates connect selected statements.
+Use `set_option trace.vampire.routes true` to inspect the resulting assertions.
 See [definition alignment](EXPORT.md#5-facts-over-the-ground-problem).
 
 To compare the inverse and projection-injectivity stage for one example,

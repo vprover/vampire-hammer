@@ -540,6 +540,41 @@ problem. The focused export defers ground equations in this case. A wide
 retry can still add equations for membership and other operations.
 [Replay tests](../Tests/Frontend/QuantifiedExportTests.lean)
 
+### Shared function arguments
+
+The focused and reduced exports also look for a higher-order predicate
+that one selected statement concludes and another assumes. For example,
+`Metric.uniformity_basis_dist` supplies a family of sets of pairs.
+`nhds_basis_uniformity` takes that family as a parameter. The goal
+`Metric.nhds_basis_ball` mentions only the resulting balls. The name
+`Metric.ball` alone does not tell Vampire which family of pairs to use.
+
+The plan matches the shared `Filter.HasBasis` propositions in Lean.
+It checks that the resulting neighborhood basis is definitionally equal
+to the one in the goal. Writing `U` for the uniformity basis and `B` for
+the ball basis, the three assertions are `U`, `U → B` and `¬ B`. Each
+positive assertion has its own proof from a single selected source.
+In `Filter.mem_nhds_iff` the same parameter passes through three supplied
+statements, so the input consists of `A`, `A → U`, `U → B` and `¬ B`.
+
+The pass considers at most twelve supplied statements and two successive
+matches. An unambiguous local record such as `gi : GaloisInsertion l u`
+can fix the functions in a selected law. A selected local predicate can
+also fix parameters by its type. All unresolved proof arguments stay
+quantified, including proposition-valued instance arguments. No fields
+or library lemmas are added by this pass. If the aligned conclusion is
+the goal and every matched statement survives translation, the focused
+route can defer ground equations. The wide retry keeps the general laws.
+
+For function equalities the plan can expose a wrapper that just forwards
+indices. When the local hypothesis equates two matrix-vector products,
+`Matrix.mulVec_single_one` can show its right side as `fun i => M i j`.
+Lean checks the expansion and the exporter checks that it preserves
+the translated type. If another statement mentions `Matrix.col`, the
+plan keeps the shared name. [Regression tests](../Tests/Frontend/SharedPremiseTests.lean)
+
+### Ground equations
+
 The wide routes then add facts over the ground problem (`alignedFacts`).
 
 * **Definition alignment** (`DefinitionAlignment`): expanded copies and defining

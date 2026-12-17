@@ -1,4 +1,4 @@
-import VampireHammer.UnfoldingPlan
+import VampireHammer.UnfoldingPlan.Specialization
 import VampireHammer.Options
 import VampireHammer.Export.SearchBudget
 
@@ -209,6 +209,11 @@ def Plan.sources (p : Plan) (lemmas : Array Lemma) (negation : Expr) (focused : 
   let align := vampire.irAlignDefinitions.get options
   let p ← if mode == .grind && !align then pure p else do
     pure { p with nested := ← SourceNormalization.collectLogicalDefinitions negation p.preserved }
+  let (p, lemmas) ← if focused && align && mode != .perFact then do
+      match (← instantiateMVars negation).not? with
+      | some target => p.specialize lemmas target
+      | none => pure (p, lemmas)
+    else pure (p, lemmas)
   let (p, lemmas) ← if align && mode != .perFact then do
       let (p, kept, rules) ← p.collectApplications lemmas maxApplications focused
       pure (p, kept ++ rules)

@@ -73,6 +73,10 @@ structure Plan where
   /-- Implications available from the selected theorems. -/
   applications : Array Application := #[]
   comparison? : Option Comparison := none
+  /-- Selected statements sharing higher-order arguments with a rule
+  whose conclusion is the goal. Defer ground equations only if all of
+  these statements survive translation. -/
+  shared : Array DTr := #[]
   /-- Logical definitions under connectives in the prepared goal. -/
   nested : Array Name := #[]
   /-- Decisions accepted by the problem-wide pass so far. -/
@@ -583,6 +587,29 @@ private def preservesTypes (e body : Expr) : MetaM Bool := do
       return .done sub
     return .continue)
   wellTyped.get
+
+/-- Expose a function that just reorders the indices of an argument.
+For instance a column at `j` is `fun i => M i j`. Inspect the result
+under its binders so the wrapper never has to be opened in unrelated
+terms, and reject computations or changes of sort in the export. -/
+def forwardedFunction? (e : Expr) : MetaM (Option Expr) := do
+  let .const head _ := e.getAppFn | return none
+  let args := e.getAppArgs
+  unless args.all (·.isFVar) && (← getReducibilityStatus head) != .irreducible &&
+      (← eligible head) do return none
+  let type ← inferType e
+  unless type.isForall && !(← isProp type) do return none
+  forallBoundedTelescope type (some 3) fun xs rest => do
+    if rest.isForall || rest.isSort then return none
+    let body ← whnfD (mkAppN e xs)
+    let fn := body.getAppFn
+    unless fn.isFVar && args.contains fn do return none
+    let indices := body.getAppArgs
+    unless xs.all indices.contains && indices.all (fun i => xs.contains i || args.contains i) &&
+        indices.toList.eraseDups.length == indices.size do return none
+    let view ← Sym.etaReduceAll (← mkLambdaFVars xs body)
+    unless (← preservesTypes e view) && (← isDefEq e view) do return none
+    return some view
 
 /-- Whether the function arguments of `e` (those `hasHigherOrderArgument`
 objects to) are all variables bound in the fact, and there is one. -/

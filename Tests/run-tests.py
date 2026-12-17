@@ -30,6 +30,7 @@ REAL_PROVER_FILES = {
     "RelationIntroTests.lean",
     "AppliedDefinitionTests.lean",
     "QuantifiedExportTests.lean",
+    "SharedPremiseTests.lean",
     "HeterogeneousEqualityTests.lean",
     "DirectSubstitutionTests.lean",
     "ConstructorFactsTests.lean",

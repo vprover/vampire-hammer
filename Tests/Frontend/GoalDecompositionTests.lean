@@ -39,8 +39,8 @@ example : (∃ n : Nat, n = n) := by
 -- Do not discard another user goal while switching between branch goals.
 example (P Q R : Prop) (p : P) (q : Q) (r : R) : (P ∧ Q) ∧ R := by
   constructor
-  · vampire [p, q]
-  · exact r
+  vampire [p, q]
+  exact r
 
 -- At least one leaf must run through export and replay rather than direct
 -- constructor assignment or reflexivity.

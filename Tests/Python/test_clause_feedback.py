@@ -151,8 +151,15 @@ class FeedbackTests(unittest.TestCase):
             self.assertTrue(probes)
             unproved = [p for p in probes if "VH_FEEDBACK" in Path(f"{p}.out").read_text()]
             self.assertTrue(unproved)
-            self.assertFalse(any("reverse_reverse" in p.read_text() for p in unproved))
-            self.assertTrue(any("reverse_reverse" in p.read_text() and
+            # Discovery may unfold reverse and retrieve the reverseAux law.
+            # Check the proof dependency as well as the (truncated) TPTP label.
+            used = next(line for line in proc.stdout.splitlines()
+                        if line.startswith("Feedback used by the checked proof:"))
+            laws = ("reverse_reverse", "reverse_eq_iff", "reverseAux_reverseAux_nil")
+            labels = [law[:24] for law in laws if f"@List.{law}" in used]
+            self.assertTrue(labels, used)
+            self.assertFalse(any(law[:24] in p.read_text() for p in unproved for law in laws))
+            self.assertTrue(any(any(label in p.read_text() for label in labels) and
                                 "SZS status Unsatisfiable" in Path(f"{p}.out").read_text()
                                 for p in Path(work).glob("query.*.p") if p not in probes))
             self.assertTrue(any("SZS status Unsatisfiable" in Path(f"{p}.out").read_text()

@@ -4,6 +4,7 @@ import VampireHammer.Backend
 import VampireHammer.Backend_Skolemization
 import VampireHammer.Backend_Preprocessing
 import VampireHammer.Export.Inhabitation
+import VampireHammer.EmptyDomains
 
 /-!
 # Replay of decoded IR proofs
@@ -39,7 +40,7 @@ a local hypothesis whose type parameters are fixed at another universe is
 rejected.
 
 **Prover symbols.** Skolem functions are bound by `let` at their `skolemize`
-step. Their value is `Classical.choose` of the prenexed parent, so their type is
+step. Their value is normally a local Hilbert epsilon function, with type
 inferred from the parent: one argument per enclosing universal variable (type
 parameters first) and the existential variable's type as codomain. Vampire's
 declaration only serves as a cross-check.
@@ -164,6 +165,8 @@ private structure Context where
   consts : Std.HashMap (Nat × List Ty) Expr
   /-- Local hypotheses of the used facts, by fact index. -/
   facts : Std.HashMap Nat Expr
+  /-- Witnesses introduced by withSorts, shared by every inference. -/
+  sortInhabitants : Array Expr := #[]
   /-- Local hypotheses of the datatype laws. -/
   laws : Array Expr := #[]
   cnfCache : IO.Ref (Std.HashMap String (Option (Array (Expr × Expr))))
@@ -260,9 +263,97 @@ private def carrierEvidence? (type nonempty : Expr) (level : Level) : MetaM (Opt
     return none
   return result.getD none
 
+/-- A constructor already specialized to the parameters of a small record. -/
+private def recordCtor? (type : Expr) (limit : Nat) : MetaM (Option (Expr × Nat)) := do
+  let .const name levels := type.getAppFn | return none
+  let env ← getEnv
+  unless (getStructureInfo? env name).isSome do return none
+  let some (.inductInfo info) := env.find? name | return none
+  let [ctor] := info.ctors | return none
+  let some (.ctorInfo fields) := env.find? ctor | return none
+  unless type.getAppNumArgs == fields.numParams && fields.numFields ≤ limit do return none
+  return some (mkAppN (mkConst ctor levels) type.getAppArgs, fields.numFields)
+
+/-- Some first-order sorts are small dictionaries. A visible value can
+supply their data, even when there is no instance for the dictionary.
+For an equality field, require a real subsingleton instance. The two
+constructor levels also cover a record extending a one-field parent. -/
+private def recordWitness? (type : Expr) (evidence : Inhabitants) (depth : Nat) :
+    MetaM (Option Expr) := do
+  let depth + 1 := depth | return none
+  let some (ctor, count) ← recordCtor? type 2 | return none
+  unless isClass (← getEnv) type.getAppFn.constName! do return none
+  let mut value := ctor
+  for _ in [:count] do
+    let .forallE _ domain _ _ ← whnf (← inferType value) | return none
+    if domain.isSort then return none
+    let field? ← if ← isProp domain then
+        forallBoundedTelescope domain (some 2) fun xs body => do
+          let some (_, lhs, rhs) := body.eq? | return none
+          let proof ← mkAppM ``Subsingleton.elim #[lhs, rhs]
+          return some (← mkLambdaFVars xs proof)
+      else do
+        if let some x ← Export.Internal.localDomainWitness domain
+            (evidence.hints ++ evidence.candidates) evidence.budget 0 then
+          pure (some x)
+        else recordWitness? domain evidence depth
+    let some field := field? | return none
+    value := mkApp value field
+  return some value
+
+/-- A function sort may be inhabited even when its codomain is empty.
+Use an argument or a data projection of one, abstracted back over the
+binders. In particular no element of the domain needs to exist. -/
+private def functionWitness? (type : Expr) : MetaM (Option Expr) :=
+  forallBoundedTelescope type (some 2) fun xs result => do
+    let fields ← IO.mkRef 12
+    for x in xs do
+      let domain ← inferType x
+      if ← isDefEq domain result then return some (← mkLambdaFVars xs x)
+      if let some (ctor, 1) ← recordCtor? result 1 then
+        if let .forallE _ required _ _ ← whnf (← inferType ctor) then
+          if ← isDefEq domain required then return some (← mkLambdaFVars xs (mkApp ctor x))
+      for value in ← Export.Internal.dataWitnessProjections x domain fields do
+        if ← isDefEq (← inferType value) result then
+          return some (← mkLambdaFVars xs value)
+    return none
+
+/-- For records of maps, try the fields of a visible record of the same
+family, including their inverse laws. Otherwise require projections or
+single-field constructors with laws holding by definitional equality. -/
+private def mapRecordWitness? (type : Expr) (evidence : Inhabitants) : MetaM (Option Expr) := do
+  let some (ctor, count) ← recordCtor? type 4 | return none
+  let .forallE _ first _ _ ← whnf (← inferType ctor) | return none
+  unless first.isForall && !(← isProp first) do return none
+  let name := type.getAppFn.constName!
+  let mut fields := #[]
+  for e in evidence.hints ++ evidence.candidates do
+    if fields.size ≥ 12 then break
+    unless (← inferType e).isAppOf name do continue
+    for field in getStructureFields (← getEnv) name do
+      fields := fields.push (← mkProjection e field)
+  let mut value := ctor
+  for _ in [:count] do
+    let .forallE _ domain _ _ ← whnf (← inferType value) | return none
+    let field? ← fields.findM? fun x => do isDefEq (← inferType x) domain
+    if let some field := field? then
+      value := mkApp value field
+    else if ← isProp domain then
+      let some proof ← forallBoundedTelescope (← whnf domain) (some 2) fun xs body => do
+        let some (_, lhs, rhs) := (← whnf body).eq? | return none
+        unless ← isDefEq lhs rhs do return none
+        return some (← mkLambdaFVars xs (← mkEqRefl lhs))
+        | return none
+      value := mkApp value proof
+    else
+      unless domain.isForall do return none
+      let some field ← functionWitness? domain | return none
+      value := mkApp value field
+  return some value
+
 /-- A `Nonempty τ` instance: by instance synthesis, from a hint, or from a
 value the local context provides (possibly through local functions). -/
-private def inhabitant? (type : Expr) (evidence? : Option Inhabitants := none) :
+def inhabitant? (type : Expr) (evidence? : Option Inhabitants := none) :
     MetaM (Option Expr) := do
   let .sort level ← whnfD (← inferType type) | return none
   let nonempty := mkApp (mkConst ``Nonempty [level]) type
@@ -286,6 +377,18 @@ private def inhabitant? (type : Expr) (evidence? : Option Inhabitants := none) :
     if ← isDefEq (← inferType value) type then return some (intro value)
   if let some value ← Export.Internal.localDomainWitness type evidence.candidates evidence.budget 3 then
     return some (intro value)
+  if type.isForall then
+    let budget ← Export.SearchBudget.create 256
+    return (← budget.run (checkedEvidence? nonempty do
+      return (← functionWitness? type).map intro)).getD none
+  if (← isClass? type).isSome && !(← isProp type) then
+    let budget ← Export.SearchBudget.create 256
+    return (← budget.run (checkedEvidence? nonempty do
+      return (← recordWitness? type evidence 2).map intro)).getD none
+  if type.isApp && !(← isProp type) then
+    let budget ← Export.SearchBudget.create 256
+    return (← budget.run (checkedEvidence? nonempty do
+      return (← mapRecordWitness? type evidence).map intro)).getD none
   return none
 
 /-- A proof of a proposition used as a sort: `trivial`, or from the local
@@ -596,7 +699,7 @@ private def collectParents (ctx : Context) (state : State) (step : Proof.Step) :
       return prepared
     return { parent := { name }, binders := parent.step.binders
              existentialVariables := parent.step.existentialVariables
-             componentBinders := #[], target := parent.target, clauseForm := parent.clauseForm
+             componentBinders := parent.step.componentBinders, target := parent.target, clauseForm := parent.clauseForm
              clauseLiterals? := parent.clauseLiterals?, cnfCandidates, proof := parent.proof }
 
 /-- Reconstruct one step whose symbols are all bound. -/
@@ -630,6 +733,7 @@ private def replayNode (ctx : Context) (state : State) (step : Proof.Step) : Met
   let input : RuleInput := {
     step := backendStep step (step.fact?.map toString), target, clauseLiterals?, parents, sourceProof?
     sourceFVars := ctx.facts.toArray.map (·.2.fvarId!) ++ hiddenLaws
+    inhabitants := ctx.sortInhabitants
     symbols := state.symbols, satProof?, avatarAtoms? := some state.avatarAtoms
     datatypeLaws := if datatypeRule then ctx.laws else #[] }
   trace[vampire.replay] "IR replay {step.name}: {step.inference?.map (·.rule) |>.getD "input"}"
@@ -648,7 +752,7 @@ private def replayNode (ctx : Context) (state : State) (step : Proof.Step) : Met
   let finalProof? := if step.formula == .builtin .false [] then some proof else state.finalProof?
   return { state with index := state.index + 1, replayed, finalProof? }
 
-/-- Match `exists_prenex` witness order to the certificate's bindings. -/
+/-- Match the witness order to the certificate's bindings. -/
 private def orderedBindings? (variables : Array String) (info : SkolemizationInfo) :
     Option (Array SkolemBinding) := do
   guard (variables.size == info.bindings.size)
@@ -682,17 +786,17 @@ private partial def skolemArgLevels? (c : Nat) (t : Tm) (depth : Nat := 0) : Opt
     inHead <|> args.findSome? (skolemArgLevels? c · depth)
 
 /-- The witness `value : ∀ x₀ … xₙ₋₁, τ` over the enclosing universals in
-prenex (outermost-first) order, re-abstracted in the order in which the step's
+outermost-first order, re-abstracted in the order in which the step's
 formula applies the Skolem symbol. Vampire's higher-order output can apply
 `sK1 @ X1 @ X0` while its certificate reads `sK1(X0,X1)`. -/
 private def permuteSkolemArgs (value : Expr) (levels : Array Nat) : MetaM Expr := do
   let sorted := levels.qsort (· < ·)
   unless sorted.toList.eraseDups.length == levels.size && sorted != levels do return value
-  -- Formula argument `j` is the prenex argument at rank `rank j`.
+  -- Formula argument `j` is the original argument at rank `rank j`.
   let rank (j : Nat) : Nat := sorted.idxOf levels[j]!
   forallBoundedTelescope (← inferType value) levels.size fun xs _ => do
     unless xs.size == levels.size do return value
-    -- New binder `j` stands for prenex argument `rank j`.
+    -- New binder `j` stands for original argument `rank j`.
     let order := (Array.range levels.size).map rank
     let ys ← order.mapIdxM fun _ r => pure xs[r]!
     -- An argument whose sort depends on a later one (an erased instance,
@@ -705,12 +809,12 @@ private def permuteSkolemArgs (value : Expr) (levels : Array Nat) : MetaM Expr :
 
 /-- Bind the Skolem functions of one `skolemize` step, in witness order. -/
 private partial def withSkolemLets (ctx : Context) (bindings : Array SkolemBinding) (i : Nat)
-    (prenexed : Expr) (state : State) (k : State → MetaM Expr) (formula? : Option Tm := none) :
+    (values : Array Expr) (state : State) (k : State → MetaM Expr) (formula? : Option Tm := none) :
     MetaM Expr := do
   let some binding := bindings[i]? | k state
   let some symbol := ctx.proof.symbols.find? (·.name == binding.symbol)
     | throwError "IR replay: Skolem {binding.symbol} is not declared in the proof"
-  let some (value, residual) ← BackendSkolemization.chooseWitness prenexed
+  let some value := values[i]?
     | throwError "IR replay: no existential witness left for Skolem {binding.symbol}"
   let value ← match formula? >>= skolemArgLevels? symbol.const with
     | some levels => permuteSkolemArgs value levels
@@ -723,7 +827,7 @@ private partial def withSkolemLets (ctx : Context) (bindings : Array SkolemBindi
     throwError "IR replay: Skolem {binding.symbol} has type {type}, but Vampire declares {declared}"
   trace[vampire.replay] "IR Skolem let {binding.symbol} : {type}"
   withLetDecl (Name.mkSimple binding.symbol) type value fun x =>
-    withSkolemLets ctx bindings (i + 1) residual
+    withSkolemLets ctx bindings (i + 1) values
       { state with proofLocals := state.proofLocals.insert symbol.const x
                    symbols := state.symbols.insert binding.symbol x
                    folded := state.folded.insert x.fvarId! } k formula?
@@ -1190,11 +1294,11 @@ private def introduceSymbols? (ctx : Context) (state : State) (step : Proof.Step
     if parent.clauseForm then
       throwError "IR replay: NewCNF Skolemization {step.name} has a clause parent"
     let parentProof ← mkExpectedTypeHint parent.proof parent.target
-    let some prenexed ← BackendSkolemization.existsPrenex parentProof parent.step.existentialVariables
-      | throwError "IR replay: NewCNF Skolemization {step.name} could not prenex its parent{indentExpr parent.target}"
-    let some bindings := orderedBindings? prenexed.variables { bindings := info.bindings }
-      | throwError "IR replay: NewCNF Skolemization {step.name} does not match the witness order {prenexed.variables}"
-    return some (← withSkolemLets ctx bindings 0 prenexed.proof state resume)
+    let some result ← BackendSkolemization.skolemize parentProof parent.step.existentialVariables
+      | throwError "IR replay: NewCNF Skolemization {step.name} could not prenex its parent after epsilon selection failed{indentExpr parent.target}"
+    let some bindings := orderedBindings? result.variables { bindings := info.bindings }
+      | throwError "IR replay: NewCNF Skolemization {step.name} does not match the witness order {result.variables}"
+    return some (← withSkolemLets ctx bindings 0 result.values state resume)
   let some info := step.inference? >>= (·.skolemization?) | return none
   let unbound := info.bindings.filter (!state.symbols.contains ·.symbol)
   if unbound.isEmpty then return none
@@ -1204,11 +1308,11 @@ private def introduceSymbols? (ctx : Context) (state : State) (step : Proof.Step
     | throwError "IR replay: Skolemization {step.name} has an unavailable parent"
   let parentProof ← if parent.clauseForm then pure parent.proof
     else mkExpectedTypeHint parent.proof parent.target
-  let some prenexed ← BackendSkolemization.existsPrenex parentProof parent.step.existentialVariables
-    | throwError "IR replay: Skolemization {step.name} could not prenex its parent{indentExpr parent.target}\nover {parent.step.existentialVariables}"
-  let some bindings := orderedBindings? prenexed.variables info
-    | throwError "IR replay: Skolemization {step.name} does not match the witness order {prenexed.variables}"
-  return some (← withSkolemLets ctx bindings 0 prenexed.proof state resume step.formula)
+  let some result ← BackendSkolemization.skolemize parentProof parent.step.existentialVariables
+    | throwError "IR replay: Skolemization {step.name} could not prenex its parent after epsilon selection failed{indentExpr parent.target}\nover {parent.step.existentialVariables}"
+  let some bindings := orderedBindings? result.variables info
+    | throwError "IR replay: Skolemization {step.name} does not match the witness order {result.variables}"
+  return some (← withSkolemLets ctx bindings 0 result.values state resume step.formula)
 
 private partial def replayFrom (ctx : Context) (state : State) : MetaM Expr := do
   let mut state := state
@@ -1455,7 +1559,9 @@ private def factProof (fact : Fact) (expected : Expr) (fixedLevels : List Name) 
     for arg in args do
       let .forallE _ domain body _ ← whnf applied
         | throwError "IR replay: {fact.name} has fewer than {args.size} type parameters"
-      discard <| isDefEq domain (← inferType arg)
+      let actual ← inferType arg
+      unless ← isDefEq domain actual do
+        throwError "IR replay: universe mismatch for {fact.name}: {arg} has sort {actual}, expected {← instantiateMVars domain}"
       applied := body.instantiate1 arg
     let proof := mkAppN proof args
     if ← isDefEq applied body then return ← mkLambdaFVars αs proof
@@ -1503,7 +1609,7 @@ private def problemEvidence (problem : Problem) (output : Output) (inhabitants :
            candidates := (← Export.Internal.localWitnessCandidates) ++
              (← signatureCandidates problem output) }
 
-private def withOnlyProofLocals (problem : Problem) (inhabitants : Array Expr) (action : MetaM α) :
+def withOnlyProofLocals (problem : Problem) (inhabitants : Array Expr) (action : MetaM α) :
     MetaM α := do
   unless vampire.onlyFacts.get (← getOptions) do return ← action
   let roots := inhabitants ++ problem.facts.flatMap (fun fact => #[fact.statement] ++ fact.proof?.toArray)
@@ -1530,6 +1636,19 @@ def missingSorts (problem : Problem) (output : Output) (inhabitants : Array Expr
       trace[vampire.routes] "No Lean witness found for {real}. This domain may be empty."
       missing := missing.push real
   return missing
+
+/-- Only retry under a Nonempty assumption when emptiness is also unknown.
+This also covers concrete sorts introduced by grounding after normalization. -/
+def assumptionCandidates (problem : Problem) (output : Output) (inhabitants : Array Expr := #[]) :
+    MetaM (Array Expr) := do
+  let missing ← missingSorts problem output inhabitants
+  if missing.isEmpty then return #[]
+  withOnlyProofLocals problem inhabitants do
+    let budget ← Export.SearchBudget.create 400
+    missing.filterM fun type => do
+      let empty? ← budget.run <| withoutModifyingState do
+        return (← EmptyDomains.searchEmpty? type).isSome
+      return !empty?.getD false
 
 /-- The datatype laws to bind: in polymorphic dialects the law facts, in
 monomorphic ones their instances at the rendered ground instances of the
@@ -1604,8 +1723,10 @@ def replay (problem : Problem) (output : Output) (proof : DecodedProof)
             some { evidence with
               candidates := consts.fold (fun acc _ v => acc.push v) #[] ++ sortBoundary.locals }
           else none
+        let sortInhabitants ← sortBoundary.locals.filterM fun x => do
+          return (← x.fvarId!.getDecl).userName.toString.startsWith "vampireInhabitant_"
         let base : Context := { proof, polymorphic, tycons, consts, facts := {}, cnfCache, flips,
-                                evidence? }
+                                evidence?, sortInhabitants }
         let local_ := base.resolver {}
         -- Sort names by their entries: the sort boundary also holds the
         -- sorts' `vampireInhabitant_*` elements, so it does not line up with

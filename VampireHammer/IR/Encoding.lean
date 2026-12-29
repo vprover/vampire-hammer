@@ -51,7 +51,7 @@ private structure State where
   /-- Ground problem: ground new constants and extensionality instances. -/
   ground : Bool
   partials : Std.HashMap (Nat × List Ty × Nat) Nat := {}
-  lambdas : Std.HashMap (Tm × Nat) Nat := {}
+  lambdas : Std.HashMap (Tm × Array Expr × Nat) Nat := {}
   /-- Defining axioms of the new constants: name, type parameters, body. -/
   definitions : Array (Name × Array (Name × Expr) × Tm) := #[]
 
@@ -165,10 +165,22 @@ schema (`encDeclType`). An instance can have more arrows, as `Prod.fst` at
 private def schemaArity (orig : Signature) (c : Nat) : Nat :=
   (orig.consts[c]?.map (·.type.unArrows.1.length)).getD 0
 
-/-- `n` type parameters at sort `Type`, for the definitions of polymorphic
-new constants. -/
-private def typeParams (n : Nat) : Array (Name × Expr) :=
-  (Array.range n).map fun i => (Name.mkSimple s!"T{i}", mkSort Level.one)
+/-- Use a global constant's actual type binders for its partial application
+law. In particular two type parameters may share a universe. Rename only
+the levels which interpretation infers from these binders, keeping them
+distinct from the declaration's fixed universe parameters. -/
+private def partialTypeParams (interp : Interp) (n : Nat) : MetaM (Array (Name × Expr)) := do
+  let fallback := (Array.range n).map fun i => (Name.mkSimple s!"T{i}", mkSort Level.one)
+  if n == 0 || !interp.value.isConst || interp.levelParams.isEmpty then return fallback
+  let levels ← interp.levelParams.mapM fun _ => do return Level.param (← mkFreshId)
+  let mut type := (← inferType interp.value).instantiateLevelParams interp.levelParams levels
+  let mut params := #[]
+  for i in [:n] do
+    let .forallE _ domain body _ := type.consumeMData | return fallback
+    unless domain.isSort do return fallback
+    params := params.push (Name.mkSimple s!"T{i}", domain)
+    type := body
+  return params
 
 /-- `∀ x̄ : ds, body`, outermost binder `ds[0]`. -/
 private def foralls (ds : List Ty) (body : Tm) : EncM Tm := do
@@ -207,7 +219,7 @@ private partial def encTm (orig : Signature) (tyParams : Array (Name × Expr)) (
       let n := min b.arity args.size
       let base := Tm.mkAppN (.builtin b (← tys.mapM enc)) (encoded.extract 0 n)
       if n == args.size then return base
-      let baseTy := (b.type.subst tys.toArray).unArrows.2
+      let (_, baseTy) := splitArrows n (b.type.subst tys.toArray)
       applyAll base baseTy (encoded.extract n encoded.size)
   | .const c tys =>
     let some decl := orig.consts[c]? | throwError "IR encoding: unknown constant {c}"
@@ -263,7 +275,7 @@ private partial def partialConst (orig : Signature) (c : Nat) (tys : List Ty) (n
     rest (vars.extract n m)
   let rhs := Tm.mkAppN (.const c selfTys) vars
   let body ← foralls domains (Tm.mkAppN (.builtin .eq [← enc result]) #[lhs, rhs])
-  let definition := (Name.mkSimple s!"{decl.name}_{n}_def", typeParams k, body)
+  let definition := (Name.mkSimple s!"{decl.name}_{n}_def", ← partialTypeParams interp k, body)
   modify fun s => { s with definitions := s.definitions.push definition }
   return headOf p
 
@@ -282,7 +294,13 @@ private partial def liftLambda (orig : Signature) (tyParams : Array (Name × Exp
   let closed := freeTys.foldr (fun t acc => Tm.lam t acc) (renameFree free lam)
   let bodyTy ← inferOrig orig k (ty :: bound) body
   let params := (List.range k).map Ty.var
-  let id ← match (← get).lambdas[(closed, k)]? with
+  -- Closing an inner lambda over its captures can reproduce the enclosing
+  -- lambda exactly. Only the captures are ordinary arguments of the lifted
+  -- symbol. The remaining arrows use app or appP, so the split matters.
+  -- The IR term also omits its Lean universe constraints. Reuse a symbol
+  -- across binder renamings only when those parameter sorts agree.
+  let key := (closed, tyParams.map (·.2), free.size)
+  let id ← match (← get).lambdas[key]? with
     | some id => pure id
     | none =>
       -- `fun T̄ ȳ x => body`: the fact's type parameters first.
@@ -293,7 +311,7 @@ private partial def liftLambda (orig : Signature) (tyParams : Array (Name × Exp
       let id ← newConst { name := s!"lam{index}", tyParams := k
                           type := Ty.arrows (← freeTys.toList.mapM enc) (← enc (.arrow ty bodyTy))
                           interp := some { levelParams, value } }
-      modify fun s => { s with lambdas := s.lambdas.insert (closed, k) id }
+      modify fun s => { s with lambdas := s.lambdas.insert key id }
       -- ∀ y₁ … yₘ x, app(lam T̄ y₁ … yₘ, x) = body
       let scope := ty :: freeTys.toList.reverse
       let renamedBody := match renameFree free lam with
@@ -403,10 +421,16 @@ def encode (p : Problem) : MetaM (Option Problem) := do
     let headed (c : Nat) : Ty → Bool
       | .con c' _ => c' == c
       | _ => false
+    -- Each argument of funext has its own universe. The encodings of
+    -- Arrow and Pred support the same generality. Fixing these binders to
+    -- Type would drop the law when grounding at a type in Type u.
+    let extParams (n : Nat) : MetaM (Array (Name × Expr)) :=
+      (Array.range n).mapM fun i => do
+        return (Name.mkSimple s!"T{i}", mkSort (.param (← mkFreshId)))
     if sorts.any (headed arrow) then
-      instances := instances.push (typeParams 2, .con arrow [.var 0, .var 1])
+      instances := instances.push (← extParams 2, .con arrow [.var 0, .var 1])
     if sorts.any (headed pred) then
-      instances := instances.push (typeParams 1, .con pred [.var 0])
+      instances := instances.push (← extParams 1, .con pred [.var 0])
   for (tyParams, funTy) in instances do
     let body := match funTy with
       | .con _ [d, r] => extensionalityBody funTy d r fun f x => Tm.mkAppN (.const app [d, r]) #[f, x]
@@ -420,5 +444,94 @@ def encode (p : Problem) : MetaM (Option Problem) := do
   if let .error e := problem.check then
     throwError "IR encoding produced an ill-typed problem: {e}"
   return some problem
+
+namespace PropSort
+
+/- TF1 permits $o as a formula argument. Type parameters need individual sorts.
+Specializing a result variable to Prop can also turn Arrow into Pred.
+Use an ordinary sort for propositions in data positions, so encoding a
+type commutes with substitution. Both changes of representation are the
+identity in Lean. -/
+
+private def dataTy (truth : Ty) : Ty → Ty
+  | .prop => truth
+  | .arrow d r => .arrow (dataTy truth d) (dataTy truth r)
+  | .con id args => .con id (args.map (dataTy truth))
+  | t => t
+
+/-- Only logical builtins consume and produce formulas. All variables,
+applications, and lambda bodies use the data representation. -/
+private partial def lower (truth : Ty) (pack holds : Tm) (formula : Bool) (term : Tm) : Tm :=
+  let ty := dataTy truth
+  let data := lower truth pack holds false
+  let prop := lower truth pack holds true
+  let fromData (t : Tm) := if formula then Tm.app holds t else t
+  let fromFormula (t : Tm) := if formula then t else Tm.app pack t
+  let (head, args) := term.getAppFnArgs
+  match head, args with
+  | .builtin b@(.all) [d], #[.lam _ body]
+  | .builtin b@(.ex) [d], #[.lam _ body] =>
+    fromFormula (.app (.builtin b [ty d]) (.lam (ty d) (prop body)))
+  | .builtin .eq [t], #[a, b] =>
+    fromFormula (Tm.mkAppN (.builtin .eq [ty t]) #[data a, data b])
+  | .builtin .ite [t], _ =>
+    fromData (Tm.mkAppN (.builtin .ite [ty t]) (args.mapIdx fun i a =>
+      if i == 0 then prop a else data a))
+  | .builtin .., _ => fromFormula (Tm.mkAppN head (args.map prop))
+  | .const c tys, _ => fromData (Tm.mkAppN (.const c (tys.map ty)) (args.map data))
+  | .lam d body, _ => fromData (Tm.mkAppN (.lam (ty d) (data body)) (args.map data))
+  | _, _ => fromData (Tm.mkAppN head (args.map data))
+
+private def bridge (sig : Signature) (name : Name) (ty : Ty) (f g : Tm) : MetaM Fact := do
+  let lhs := Tm.app g (.app f (.bvar 0))
+  let body := Tm.app (.builtin .all [ty]) (.lam ty (Tm.mkAppN (.builtin .eq [ty]) #[lhs, .bvar 0]))
+  let fact : Fact := { name, role := .axiom, body, statement := default }
+  let statement ← sig.interpFact fact
+  let proof ← proveByRfl statement
+  Meta.check proof
+  return { fact with statement, proof? := some proof }
+
+private def prepare (p : Problem) : MetaM Problem := do
+  let truth := Ty.con p.sig.tycons.size []
+  let pack := Tm.const p.sig.consts.size []
+  let holds := Tm.const (p.sig.consts.size + 1) []
+  let identity : Interp := { value := .lam `p (mkSort .zero) (.bvar 0) .default }
+  let sig : Signature := { p.sig with
+    tycons := p.sig.tycons.push { name := "Truth", arity := 0, interp := { value := mkSort .zero } }
+    consts := (p.sig.consts.map fun d => { d with type := dataTy truth d.type }) ++
+      #[{ name := "pack", tyParams := 0, type := .arrow .prop truth, interp := some identity },
+        { name := "holds", tyParams := 0, type := .arrow truth .prop, interp := some identity }] }
+  let facts := p.facts.map fun f => { f with body := lower truth pack holds true f.body.etaBuiltins }
+  return { p with sig, facts := facts ++ #[← bridge sig `holds_pack .prop pack holds,
+    ← bridge sig `pack_holds truth holds pack] }
+
+end PropSort
+
+private def mentionsProp : Ty → Bool
+  | .prop => true
+  | .arrow d c => mentionsProp d || mentionsProp c
+  | .con _ args => args.attach.any fun ⟨arg, _⟩ => mentionsProp arg
+  | .var _ => false
+
+/-- A bare predicate result is fine. Prop can also hide in the domain
+of a higher-order declaration, without appearing in any type argument. -/
+def usesPropData (p : Problem) : Bool :=
+  (p.facts.any fun fact => (tmTypes fact.body).any mentionsProp) ||
+    p.sig.consts.any fun decl =>
+      let (domains, result) := decl.type.unArrows
+      domains.any mentionsProp || (result != .prop && mentionsProp result)
+
+/-- Fallback for problems whose polymorphic first-order encoding would
+use Prop as an individual sort. Retain all original statements and proofs. -/
+def encodeWithPropSort (p : Problem) : MetaM (Option Problem) := do
+  let some encoded ← encode (← PropSort.prepare p) | return none
+  -- Check the conversion against the original IR interpretation. This
+  -- preserves the existing treatment of Decidable instances for ite.
+  for original in p.facts, fact in encoded.facts do
+    let unchanged ← withNewMCtxDepth do
+      isDefEq (← encoded.sig.interpFact fact) (← p.sig.interpFact original)
+    unless unchanged do
+      throwError "IR encoding: proposition conversion changed {fact.name}"
+  return some encoded
 
 end VampireHammer.IR.Encoding

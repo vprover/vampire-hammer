@@ -83,7 +83,7 @@ binders whose type could be empty.
 * **Source unfolding** (`UnfoldingPlan.Plan.sources`) runs after collection
   on every route, including `vampire only`. In `grind` mode it keeps the
   source predicates and supplies checked applications and copies for
-  properties opened during introduction. In `plan` mode it applies the
+  properties opened during introduction. In the default `plan` mode it applies the
   problem-wide selection to all the collected statements. Each expansion
   uses a proof from the current collection. A statement inspected during
   preparation cannot supply a missing proof.
@@ -226,6 +226,12 @@ never applies. Before translation:
   value. When a negated finite equivalence reduces to two definitionally
   equal propositions, the exporter uses the same spelling for both sides.
   This includes equivalences whose predicates accept a proof of the bound.
+* **Subtype predicates** (`vampire.irGuardedCarriers`) apply on both focused
+  and wide exports. For each observed subtype projection with a concrete
+  or local argument, Lean supplies `Subtype.property`. The exporter keeps
+  the original predicate for matching membership lemmas and adds its
+  reduced form when distinct. For instance, membership in the complement
+  of a singleton exposes a disequality.
 * **Subtype data equality** (`vampire.projectionDefinitions`): on the wide
   route, when a side of the negated goal computes under the data projection, the exporter
   rewrites the subtype equality to its data equality with a checked
@@ -279,7 +285,15 @@ never applies. Before translation:
   at the leading type and instance binders, sees them too.
 * **Monomorphization** (`irInstanceMode "monomorphize"`, the alternative route; `Instances.monomorphize`): each polymorphic
   fact is instantiated at the instance prefixes it matches (at most 8), and
-  a ground instance prefix becomes one symbol (`c0_hAdd`).
+  a ground instance prefix becomes one symbol (`c0_hAdd`). Matching
+  first considers the original inputs. A specialized equation can reveal
+  an operation at a new type. For example, a rule about `f` can expose
+  `g` at the same type, making a rule about `g` applicable even when it
+  came first. Up to two further passes revisit unmatched collected
+  premises, sharing 800 heartbeats. Each pass uses the instances from
+  completed passes and preserves the original premise order. Unmatched
+  rules stay polymorphic.
+  [Instance matching tests](../Tests/IR/ChainedInstanceTests.lean)
 * **Canonical instances** (`Instances.canonicalize`): closed instance terms
   that are equal at instance transparency become the first one met.
 
@@ -287,6 +301,21 @@ The **equations** mode (`irInstanceMode "equations"`, the default) keeps
 facts polymorphic and exports the equations between their instance terms and
 the problem's instead. The other mode is searched as the *alternative route*
 below (`vampire.irAlternativeAttempt`).
+
+Before search, the equations route can recover a selected lemma that
+failed IR translation. It matches just the rejected premises against the
+checked goal and up to 24 accepted axioms. A lemma without a matching
+instance argument can use the observed type arguments of the same
+operation. For example, `f (g 0)` can supply `Nat` for a rejected rule
+about `f` while an accepted rule about `g` stays polymorphic.
+
+This step shares a 1,600-heartbeat budget and adds at most eight
+proof-carrying instances, with at most two matches per premise. It
+preserves the original signature entries, goal and rejection diagnostics.
+A trace under `trace.vampire.routes` lists the added facts. A rejection
+of the goal itself still fails the export. The normal alternative route
+remains available if search on the mixed problem fails.
+[Selective specialization tests](../Tests/IR/SelectiveSpecializationTests.lean)
 
 Equal applications may use different dictionaries. For example, the zero
 and one of `AddChar A M` represent the same character, but `OfNat _ 0`
@@ -447,8 +476,10 @@ between a source theorem and its exported assertions.
 * an index fixed by local types and class instances, such as the identity
   ring homomorphism in a linear map type, still permits an ordinary
   application. Keeping the map visible in `(S * T) x` lets equality
-  reasoning use `S * T = T * S`. Indices that depend on data or variables
-  bound by the formula retain the dependent encoding.
+  reasoning use `S * T = T * S`. A fixed local type family `β : α → Type`
+  can likewise be a parameter in `Sigma β`. Predicates, applications
+  such as `β i` with a data index, and variables bound by the formula
+  retain the dependent encoding.
   [Fixed-index tests](../Tests/IR/FixedIndexTests.lean)
 * anything else (a dependent application, a proof, a stuck match) becomes an
   **atom**: abstracted over the variables it mentions and declared as a
@@ -489,6 +520,18 @@ export` and left out. If the negated goal is dropped, the route fails.
 is exported universe-free (TF1, Vampire picks the instances), and also as a
 ground variant (instances guessed by matching); both are searched.
 
+By default Vampire can instantiate a lemma with `{α β : Type u}` at
+`α := Nat` and `β := Type`. Lean rejects this candidate during grounding
+because the first argument requires `u = 0` and the second requires `u = 1`.
+With separate binders `{α : Type u} {β : Type v}`, the same pair is legal.
+See [UniverseErasureTests](../Tests/IR/UniverseErasureTests.lean).
+Enable `trace.vampire.routes` to see rejected candidates. A rejected match
+can coexist with a valid proof using other instances.
+
+Set `vampire.irEraseUniverses false` to ground facts with shared or fixed
+levels before mixed-universe search. Setting `vampire.irGroundUniverses true`
+takes precedence and grounds all polymorphic facts in that search.
+
 After a mixed-universe polymorphic refutation, `vampire.irProofDirectedGrounding`
 uses the proof's type occurrences to ground its cited input facts. The
 smaller problem keeps the goal and datatype support and must yield its own
@@ -506,13 +549,33 @@ one quarter of the remaining tactic search budget, whichever is smaller.
 The retry runs only when that increases the limit Vampire receives in
 whole deciseconds. Lean replays the ground proof before closing the goal.
 
+Some sorts stand for class records. When ordinary instance synthesis and
+local witness search fail, replay can build a record from visible values.
+For example, a value of `α` supplies the point of an `Inhabited α`, and
+a subsingleton instance can justify uniqueness. The search allows two
+constructor levels, at most two fields per level and 256 heartbeats.
+It checks each completed witness in the current replay context, including
+the proof restrictions of `vampire only`.
+
+Function sorts can have witnesses even when their domains may be empty.
+Replay tries an identity, an argument projection or a single-field
+constructor under at most two binders. For a record of maps with at most
+four fields, it can reuse the fields and laws of a visible record of the
+same family, or check an inverse law by definitional equality. An arbitrary
+law still needs evidence. These attempts have a 256-heartbeat limit and
+Lean checks the completed witness.
+[Class witness tests](../Tests/Replay/ClassInhabitationTests.lean)
+
 With `vampire.irProofDirectedGrounding` enabled, a validated same-universe
 TF1 certificate can also trigger a ground retry when replay reports that
-it has no `Nonempty` instance or local value for a sort. Each polymorphic
-fact in the retry must have exactly one type parameter. The retry checks
-at most six observed closed type constructors with no arguments, looking
-for a single type with a synthesizable Lean `Inhabited` instance that can
-instantiate all those facts. The export has a 2,000-heartbeat allowance,
+it has no `Nonempty` instance or local value for a sort. For facts with
+one type parameter each, the retry first checks up to six observed closed
+type constructors with no arguments for a common type with a Lean
+`Inhabited` instance. If this fails or the facts have more parameters,
+it tries one matching pass using ground occurrences from the decoded
+proof, with up to four instances per fact. A ground function type may
+then admit a projection as its witness. Both strategies share a
+2,000-heartbeat export allowance,
 capped to half of the remaining elaboration allowance. A TF0
 rendering gets a fresh search of at most one second or one fifth of the
 remaining allowance, whichever is smaller, and at least 100 milliseconds
@@ -650,6 +713,55 @@ The wide routes then add facts over the ground problem (`alignedFacts`).
   and the recursors in the body determine eligibility. This also covers a
   definition that calls a helper declared in its own namespace.
 
+* **Polymorphic equations** (`Instances.polymorphicEquations`). On the wide
+  route, `vampire.irEquationClosure` also discovers definitions inside
+  polymorphic premises. It opens the leading type and class binders locally
+  and quantifies the resulting equations over the parameters they use.
+  For example, a premise mentioning `Filter.Frequently` can expose its
+  definition in terms of `Filter.Eventually` even if no ground fact mentions
+  `Frequently`. This pass uses existing equation lemmas or reflexivity, with
+  up to three rounds per premise, 16 equations and 2,000 heartbeats in total.
+  It leaves concrete instance implementations and constructor values to the
+  ground pass.
+
+* **Iterative discovery** (enabled by default).
+  On the wide route in equations mode, the exporter indexes selected
+  polymorphic premises by the constants in their statements. It first
+  visits aligned negations, then the negated goal and the remaining facts.
+  A new closed operation prefix, including its instance arguments, triggers
+  matching against premises that mention the operation. For example, after
+  reducing pointwise subtraction at an argument, a subtraction law can
+  match the scalar operation even when the original goal only mentioned
+  subtraction of maps. Each match keeps the original premise and adds a
+  proof-checked specialization. The specialization and, when
+  `vampire.irEquationClosure` is enabled, its definition equations can
+  trigger further matches.
+
+  With `vampire.unfoldingPlan` enabled, discovery also revisits the
+  unfolding plan when the matching queue drains. It resolves one round
+  over the selected inputs and new instances, tracking whether each came
+  from the local context or a premise. This keeps vocabulary shared
+  between the two sides unless the plan has another reason to open it.
+  The pass applies the same decision to copies of the proof-bearing
+  negated goal, new specializations and their unfolded descendants.
+  Those copies reenter matching. Generated equations provide observations
+  for matching but do not themselves request further unfolding.
+
+  This runs after ordinary wide alignment in both grind and plan mode.
+  The default `vampire.unfoldMode "plan"` additionally applies planned
+  normalization before translation, including on the focused route.
+  The worklist never replaces the original inputs.
+
+  Per variant the worklist allows 256 tasks, four derivation steps,
+  four instances per premise, 64 additional statements, 32,000 expression
+  nodes across those statements and 10,000 Lean heartbeats. Final IR
+  translation and prover search have their own costs. Use
+  `set_option trace.vampire.routes true` to see the source, trigger, depth,
+  statement size and task allocations. Disable the worklist with
+  `set_option vampire.irIterativeDiscovery false`. To test it
+  without the full alternative export, also set
+  `vampire.irAlternativeAttempt` to `false`. Ground replay remains available.
+
 Each native or grounded variant keeps its checked premises and negated goal.
 Alignment reuses their symbols and appends the new facts that typecheck and
 interpret back to their Lean statements. If an extra fact needs a more
@@ -672,6 +784,30 @@ problem: TF0, TF1, TH0, then TH1.
   logic (`IR/Encoding.lean`: `Arrow`/`Pred` sorts, `app`, lifted λs,
   extensionality).
 
+Three details matter when reusing the first-order encoding.
+
+* Lifting `fun x y => x` gives two symbols. The outer function takes no
+  captured arguments. The inner function takes `x` before it can be
+  applied to `y`. Closing the two lambdas produces the same term, so the
+  cache also compares the capture count and Lean type parameter sorts.
+  [Lambda lifting tests](../Tests/IR/LambdaLiftingTests.lean)
+* When a TF1 proof is grounded, its generated laws must work at the
+  universes of the actual arguments. Function extensionality has separate
+  levels for the domain and codomain. Predicate extensionality and the
+  conditional laws each need one. For a partially applied global constant,
+  the defining equation follows the constant's own type binders, including
+  any shared levels. Lean checks the instantiated proof during replay.
+  [Grounding tests](../Tests/IR/IRTranslationTests.lean)
+* A polymorphic result can specialize to `Prop`. For example, a function
+  of type `Nat → α` is represented by `Arrow`, but `Nat → Prop` normally
+  uses `Pred`. If ordinary encoding or printing fails and the problem uses
+  propositions as data, a bounded fallback uses an individual sort for
+  propositions in data positions. It maps between the sort and formulas
+  using two functions interpreted as the identity in Lean. Lean checks
+  both round trips by reflexivity and compares every original assertion
+  with its new interpretation. The fallback has a 2,000-heartbeat limit.
+  [Proposition encoding tests](../Tests/IR/PropSortEncodingTests.lean)
+
 `Output` keeps the table from every emitted name back to the IR, which the
 proof decoder uses.
 
@@ -685,9 +821,10 @@ export 3,000 Lean heartbeats by default. It runs when more than one second
 of solver time is available and instance grounding or definition alignment
 is enabled. A retry under extra `Nonempty` assumptions goes straight to
 the wide route. If the usual export finishes, Vampire can use that input
-immediately. A model can trigger a refinement of the same problem with up
-to 200 ms of remaining solver time. If the export reaches its heartbeat
-allowance, the tactic rolls it back and prepares a smaller
+immediately. After a model, the first query on the refined problem gets
+up to 200 ms. If Vampire finds a refutation, the ground search needed for
+replay can use the rest of the focused second. If the export reaches its
+heartbeat allowance, the tactic rolls it back and prepares a smaller
 input from the same selected premises. This pass retains the goal and
 source unfolding decisions, including the selected implications. In `grind`
 mode it can add up to eight equations for definitions opened during
@@ -709,8 +846,6 @@ when the caller has a limit. The negated goal must pass the usual round-trip
 check before any input is sent. Each staged problem uses the same TPTP
 dialect selection as the ordinary export.
 
-The solver status tells the tactic when to try refinement. The choice of
-facts comes from the selected Lean statements and the first IR problem.
 The refinement looks for rejected or missing premises, opaque conclusions
 and binders that still need an instance. It looks at the goal first and at
 up to 24 existing axioms. A matching application can supply a checked
@@ -729,6 +864,86 @@ The occurrence in the goal supplies the index `1`. Applying the original
 Lean proof to `1` gives a rule that Vampire can use at `a`.
 [Checked example](../Tests/IR/TargetedEnrichmentTests.lean)
 
+### Focused specialization after a TH1 timeout or TF1 model
+
+With `vampire.irFocusedSpecialization`, a TH1 export that finishes within
+the initial checkpoint gets up to 500 ms for the first query. A refutation
+can use the rest of the focused second for grounding. Only a timeout on
+the initial query triggers a second export. It specializes the same premises at the
+instances in the problem and encodes remaining higher-order applications
+in TF0 or TF1. The unfolding plan stays the same. The retry has a
+6,000-heartbeat export checkpoint and shares the focused second. An
+unavailable encoding or a failed retry leaves the wide route available.
+
+A TF1 model can leave concrete operations disconnected. After targeted
+refinement fails, the tactic can specialize the same premises and try
+a strictly smaller first-order input. There is no advance reservation
+for this case. The tactic uses at most 300 ms of the remaining focused
+second for the initial query and can use the rest for ground replay.
+The export checkpoint is the smaller of 3,000 heartbeats and
+`irStagedExportHeartbeats`.
+
+Both retries require staged export, instance processing in `equations` mode,
+`irAlternativeAttempt` and `irEncoding`. They skip clause feedback
+probes and requests containing arbitrary terms, since elaborating a term
+twice can run tactics twice. To compare the original timing on identical
+premises, disable only `irFocusedSpecialization`.
+[Route tests](../Tests/IR/ProofDirectedGroundingTests.lean) ·
+[Fixed-premise comparison](../Tests/testdata/fixed-premises/README.md#polymorphic-export)
+
+### Trying a smaller input after timeout
+
+A focused timeout can also leave a large input full of definition
+equations. With `vampire.irPlanRetry`, Lean can make one more specialized
+export using a single unfolding plan across all premises. This retry runs
+before wide search, only when at least two seconds remain and the focused
+ground retry has no pending proof. It uses up to 500 ms of the remaining
+solver budget. It submits a query only if the resulting TF0 or TF1 text
+is smaller than the previous focused input, including a specialization
+if one was attempted. The export costs at most twice the staged heartbeat
+allowance, capped at 6,000.
+
+The eligibility checks for focused specialization also apply here, except
+that a timeout in any regular focused dialect can qualify. This requires
+definition alignment and problem-wide planning. An explicit `unfoldMode`
+or a request to unfold or equate specific definitions keeps the chosen
+policy throughout. Set `vampire.irPlanRetry false` to isolate the effect
+of this retry.
+[Route tests](../Tests/IR/ProofDirectedGroundingTests.lean)
+
+### Using a saturation set
+
+After a focused `Satisfiable` or `CounterSatisfiable` result, a short
+`negated_conjecture` clause can reveal a predicate that stayed folded.
+For example, a predicate defined through a record projection may reduce
+to `∃ y, P y ∧ R x y`. Exposing that body lets Vampire use a witness
+already supplied by the selected premises.
+
+With `vampire.irSaturationRefinement`, the exporter matches exact symbol
+tokens against the same rendering, including type instances in monomorphic
+dialects. A goal clause such as `sF0 != sF1` may refer only to names
+introduced by Vampire. The exporter follows up to 32 short positive ground
+naming equations such as `c3_f(c2_x) = sF0` within the same block.
+It inspects up to 24 closed applications, goal first, including guards of
+matching implications. When a symbol on either side of an equality
+survives, it checks both sides. A data reduction must lead to a known
+head symbol, a local value or a literal. Lean checks each reduction by
+`Iff.refl` or `Eq.refl`. The solver text supplies no terms or proof steps. This
+works with the regular Vampire binary and with `vampire only`. The separate
+[clause feedback experiment](CLAUSE_FEEDBACK.md) can retrieve other lemmas.
+
+The pass uses a complete SZS saturation block from output of at most
+64 KiB. It looks for clause bodies under 384 bytes with at most four
+literals. A reduction may expose a logical connective, quantifier or
+local predicate and add at most 128 expression nodes. It uses spare
+slots within the same eight facts and shares the refinement budget.
+Disabling `vampire.irAlignDefinitions` or `vampire.irDefinitionEquations`
+also disables these reductions.
+[Implementation](../VampireHammer/IR/Saturation.lean) ·
+[Fixed-premise comparison](../Tests/testdata/fixed-premises/README.md#saturation-refinement)
+
+### Focused search limits
+
 When direct proof search is enabled, Lean can close the goal from the
 collected facts before invoking Vampire. Otherwise the first search on the
 reduced problem gets up to 200 ms. If its proof requires a ground search
@@ -744,6 +959,7 @@ which proof replayed. [Focused search](../VampireHammer/IR/Frontend.lean) ·
 | Route | What it exports | Budget |
 | --- | --- | --- |
 | Focused | collected facts, hints' bridge lemmas and targeted support such as induction instances, with duplicate and reflexive axioms pruned | at most 1 s of search |
+| Unfolding plan retry | a smaller specialized first-order input after a focused timeout | up to 500 ms before wide search |
 | Wide | everything above, in each rendering: native, ground variant, first-order encoding | the rest |
 | Alternative | the wide export in the other instance mode (`monomorphize` by default) | raced in parallel, or a share of the clock after the wide route in sequential mode |
 | Routed slices | the sequential schedule of the wide renderings: higher-order first, then first-order, then higher-order with another strategy | fixed shares of the clock |
@@ -772,7 +988,19 @@ there before function extensionality changes the goal to a pointwise
 equality. This check also keeps the original premise statements. For
 example, a rewrite mentioning `x ≠ 0` can match that exact notation
 before the exporter unfolds it to `¬ (x = 0)`.
+A second check with the original statements is possible after goal
+preparation introduces binders. All hints must still be identifiers.
 [Original goal tests](../Tests/Frontend/SelectedOriginalGoalTests.lean)
+
+For equalities at a named type that reduces to a function type, the
+direct proof can use up to four applications of function extensionality
+and then propositional extensionality for predicates. The attempt costs
+at most 600 heartbeats and leaves the carrier folded for export on
+failure. For equivalences it can also split a subtype quantifier into
+a value and its membership proof, or transfer a single proof field
+between records with definitionally equal field types. These structural
+steps require no additional selected premises.
+[Pointwise and structural tests](../Tests/Frontend/SelectedPointwiseTests.lean)
 
 If that first attempt fails, the tactic can work backwards from the
 original goal through a chain of selected rules. For example, with
@@ -780,7 +1008,7 @@ original goal through a chain of selected rules. For example, with
 rule for `S` leaves an unsolvable subgoal. Each application gets fresh
 universe levels. The search can introduce hypotheses within a branch
 and try introductions for `True`, `And`, `Iff`, `Exists`, `Eq` and `HEq`.
-Constructors of user-defined propositions must be supplied explicitly.
+In this rule search, constructors of user-defined propositions must be supplied explicitly.
 This step uses at most 24 selected facts,
 a depth bound of five and up to 250 of the direct proof heartbeat budget.
 It does not look up additional lemmas or try an instance search to close

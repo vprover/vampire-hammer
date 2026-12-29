@@ -72,6 +72,9 @@ structure Plan where
   folded : Array Name := #[]
   /-- Implications available from the selected theorems. -/
   applications : Array Application := #[]
+  /-- Direct class conclusions used only to decide whether to expose
+  hidden binders. They require no implication or extra export fact. -/
+  directConclusions : Array Application := #[]
   comparison? : Option Comparison := none
   /-- Selected statements sharing higher-order arguments with a rule
   whose conclusion is the goal. Defer ground equations only if all of
@@ -390,6 +393,19 @@ def apply (planned : Array Name) (type : Expr) (constructors : Bool := true) : M
     if constructors then
       if let some reduced ← reduceConstructorApp? e then return .visit reduced
       if let some reduced ← computePredicateWrapper? e then return .visit reduced
+      -- A projection may expose a predicate wrapper after its arguments
+      -- have reduced. Compute the whole redex without opening membership
+      -- on arbitrary sets, whose IR sort is opaque.
+      if e.isAppOf ``Membership.mem then
+        if let some step ← (try expansion? e catch _ => pure none) then
+          if let some reduced ← computePredicateWrapper? step.body then
+            -- Expose logical structure and direct predicate variables.
+            -- Leave named relations to the problem-wide plan so they
+            -- remain aligned with membership facts in other premises.
+            let head := reduced.getAppFn
+            if reduced.isForall || head.isFVar ||
+                head.constName?.any SourceNormalization.logicalHeads.contains then
+              return .visit reduced
     if (← steps.get) == 0 then return .done e
     if planned.isEmpty then return .done e
     unless ← candidateHead e do return .done e
@@ -443,7 +459,7 @@ partial def side : DTr → Side
   | .leaf label =>
     if label.startsWith "lctxLem " || label.startsWith "vampire required negated goal" ||
         label.startsWith (alignmentPrefix ++ Side.local.tag) then .local
-    else if label.startsWith "❰" || label.startsWith (alignmentPrefix ++ Side.premise.tag) then .premise
+    else if label.startsWith "❰" || label.startsWith "specialized " || label.startsWith (alignmentPrefix ++ Side.premise.tag) then .premise
     else .neutral
   | .node _ premises => premises.foldl (fun found deriv =>
       if found != .neutral then found else side deriv) .neutral
@@ -495,6 +511,15 @@ private def opensImplementation (name : Name) (e body : Expr) : MetaM Bool := do
   let introduces (constant : Name) : Bool :=
     (body.find? (·.isConstOf constant)).isSome && (e.find? (·.isConstOf constant)).isNone
   if choiceOperators.any introduces then return true
+  -- Keep a unary wrapper around a one-field projection. Its argument
+  -- supplies the domain for the checked injectivity law. Opening the
+  -- wrapper can hide that argument behind an opaque dependent sort.
+  if let .const projection _ := body.getAppFn then
+    if let some info ← getProjectionFnInfo? projection then
+      if !info.fromClass && body.getAppNumArgs == info.numParams + 1 &&
+          e.isApp && body.appArg! == e.appArg! then
+        if let some (.ctorInfo ctor) := (← getEnv).find? info.ctorName then
+          if ctor.numFields == 1 then return true
   -- Only imported names are asked whether they are noncomputable. For a
   -- definition of the current file the answer is pending until its
   -- compilation, which runs in the task pool. Asking from a raced worker
@@ -693,8 +718,14 @@ def plan (facts : Array (Expr × Side)) (requested : Array Name := #[])
     let usages := usages.map fun (name, usage) =>
       if (usage.via >>= byName.get?).isSome then (name, { usage with inLocal := true, inPremise := true })
       else (name, usage)
-    let newlyRejected := usages.filterMap fun (name, usage) =>
-      if usage.rejected && !rejected.contains name then some name else none
+    -- A projection request must not bypass a rejection of its concrete
+    -- field. In particular, applying a set as a function changes its IR sort.
+    let mut newlyRejected := #[]
+    for (name, usage) in usages do
+      unless usage.rejected do continue
+      if !rejected.contains name then newlyRejected := newlyRejected.push name
+      if let some op := usage.via then
+        if !rejected.contains op then newlyRejected := newlyRejected.push op
     rejected := rejected ++ newlyRejected
     -- A definition already unfolded elsewhere cannot be withdrawn piecemeal:
     -- start over from the original facts without it.
@@ -702,8 +733,20 @@ def plan (facts : Array (Expr × Side)) (requested : Array Name := #[])
       planned := planned.filter (!rejected.contains ·)
       current ← facts.mapM fun (type, factSide) => return (← applyBounded planned type, factSide)
       continue
+    -- Premises may already meet through a common definition even if it
+    -- is absent from the goal. Preserve that link unless unfolding is needed
+    -- to remove a higher-order argument.
+    let mut mentioned : Std.HashSet Name := {}
+    let mut shared : Std.HashSet Name := {}
+    for (statement, side) in current do
+      if side != .premise then continue
+      for head in statement.getUsedConstants do
+        if mentioned.contains head then shared := shared.insert head
+        mentioned := mentioned.insert head
     let open? (usage : Usage) (name : Name) :=
-      keep? != some name && !usage.rejected && !rejected.contains name && !planned.contains name
+      -- Guarded carriers export bounds using strict comparison. Opening
+      -- Nat.lt to Nat.succ and Nat.le disconnects those bounds from goals.
+      name != ``Nat.lt && keep? != some name && !usage.rejected && !rejected.contains name && !planned.contains name
     -- A definition only the premises use waits while a one-sided definition
     -- of the hypotheses and the goal that opens now refers to it: that
     -- expansion is stated in the premises' vocabulary (`s ⊻ t` is
@@ -717,7 +760,7 @@ def plan (facts : Array (Expr × Side)) (requested : Array Name := #[])
       | _ => acc) ({} : Std.HashSet Name)
     let additions := usages.filterMap fun (name, usage) =>
       if open? usage name && ((usage.blocked && !usage.characterized) || (usage.inLocal != usage.inPremise &&
-          (usage.inLocal || !referenced.contains name))) then some name else none
+          (usage.inLocal || (!referenced.contains name && !shared.contains name)))) then some name else none
     -- Each expansion is bounded, but a chain of them (`IsSheaf`, `IsSheafFor`,
     -- `FamilyOfElements`, …) can still blow a fact up: reject a definition
     -- whose expansion, with the plan so far, grows a fact beyond the bound.

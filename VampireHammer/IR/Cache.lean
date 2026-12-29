@@ -18,7 +18,8 @@ namespace VampireHammer.IR.Cache
 open Lean Meta Elab Tactic
 
 private structure Key where
-  goal : Expr
+  -- Local hints resolve by name, so alpha-equivalence is too coarse.
+  goal : ExprStructEq
   levels : List Name
   request : String
   namespaceName : Name
@@ -66,12 +67,12 @@ private def keyOf (request : String) : TacticM (Option (Key × Array Expr)) := d
       if decl.isImplementationDetail then acc else acc.push decl.toExpr
     let closed ← instantiateMVars (← mkForallFVars locals target (usedLetOnly := false))
     if closed.hasMVar || closed.hasFVar then return none
-    return some ({ goal := closed, levels := ← Term.getLevelNames, request
+    return some ({ goal := ⟨closed⟩, levels := ← Term.getLevelNames, request
                    namespaceName := ← getCurrNamespace, openDecls := ← getOpenDecls
                    options := ← relevantOptions }, locals)
 
 private def diskKey (key : Key) : TacticM (Option String) := do
-  let some goal := DiskCache.exprKey? key.goal | return none
+  let some goal := DiskCache.exprKey? key.goal.val | return none
   let env ← getEnv
   let defaults := (← getOptionDeclsArray).filterMap fun (name, declaration) =>
     if (`vampire).isPrefixOf name && !isCacheOption name then
@@ -124,7 +125,7 @@ private def closedProof (proof : Expr) : Bool :=
 
 private def checkDiskProof (env : Environment) (key : Key) (proof : Expr) : Bool :=
   closedProof proof && match Kernel.check env {} proof with
-  | .ok actualType => Kernel.isDefEqGuarded env {} actualType key.goal
+  | .ok actualType => Kernel.isDefEqGuarded env {} actualType key.goal.val
   | .error _ => false
 
 private abbrev Expansion := StateT (Std.HashMap ExprStructEq (Option Expr)) (Except String)

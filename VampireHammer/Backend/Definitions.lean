@@ -46,10 +46,15 @@ def definitionFolding (input : RuleInput) : MetaM (Option Expr) :=
   withConfig (fun config => { config with zetaDelta := true }) do
   unless input.sourceProof?.isNone do return none
   let some parent := input.parents[0]? | return none
-  if parent.clauseForm then return none
-  if let some proof ← asExpectedType parent.proof input.target then
+  let some formula ← (if parent.clauseForm then
+      fromClauseForm parent.proof parent.target parent.binders.size parent.clauseLiterals?
+    else pure (some parent.proof)) | return none
+  if let some proof ← asExpectedType formula input.target then
     return some proof
-  BackendPreprocessing.symmMatch parent.proof input.target
+  -- symmMatch can return an unfolded formula. Restore the named target
+  -- while zetaDelta is enabled, before converting back to clause form.
+  let some proof ← BackendPreprocessing.symmMatch formula input.target | return none
+  asExpectedType proof input.target
 
 /-- The disjuncts of a proposition, read through beta-redexes. -/
 private partial def disjuncts (proposition : Expr) : List Expr :=

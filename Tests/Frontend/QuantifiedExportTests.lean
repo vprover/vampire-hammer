@@ -56,6 +56,8 @@ example {α : Type*} {ι : Sort*} [CompleteLattice α] (f : ι → α) (a : α) 
 
 -- Keep the surrounding parameter when the same existential occurs under
 -- a different number of binders. No witness of ι is available.
+-- Exercise the higher-order route with the surrounding definitions folded.
+set_option vampire.unfoldMode "grind" in
 theorem prelimit {α : Type*} {ι : Sort*} [CompleteLinearOrder α] (f : ι → α) (x : α)
     (h : Order.IsSuccPrelimit x) : x ≤ iSup f ↔ ∀ a < x, ∃ i, a ≤ f i := by
   vampire only [h, Order.IsSuccPrelimit.le_sSup_iff, Set.exists_range_iff]
@@ -84,6 +86,7 @@ private def checkOrderExport (route : String) (action : TacticM Unit)
 -- different projections of the complete lattice. The reduced export
 -- must retain their checked equality without expanding the lattice.
 set_option vampire.irStagedExportHeartbeats 1 in
+set_option vampire.unfoldMode "grind" in
 theorem infStaged {α : Type*} {ι : Sort*} [CompleteLattice α] (f : ι → α) (a : α) :
     a ≤ iInf f ↔ ∀ i, a ≤ f i := by
   run_tac do

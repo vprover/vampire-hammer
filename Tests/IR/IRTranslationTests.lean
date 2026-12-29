@@ -39,6 +39,73 @@ run_meta do
   expect ((ground.facts.filter (·.name == `same)).size == 2)
     "grounding lost a polymorphic premise with a shared name"
 
+-- A TF1 proof may use extensionality at types outside Type. Both schemas
+-- must survive grounding at the fixed universes of the declaration.
+run_meta do
+  withLocalDeclD `α (mkSort (.succ (.param `u))) fun α =>
+  withLocalDeclD `β (mkSort (.succ (.param `v))) fun β => do
+    let statement ← withLocalDeclD `f (← mkArrow α β) fun f => do
+      withLocalDeclD `p (← mkArrow α (mkSort .zero)) fun p => do
+        mkForallFVars #[f, p] (mkAnd (← mkEq f f) (← mkEq p p))
+    let schematic := (← getConstInfo `ir_append_nil).type
+    let t ← translate #[{ name := `goal, statement }, { name := `lemma, statement := schematic }]
+      (fixedLevels := [`u, `v])
+    for (name, reason) in t.rejected do throwError "{name} rejected: {reason}"
+    let some encoded ← Encoding.encode t.problem | throwError "expected a first-order encoding"
+    let ground ← encoded.monomorphize [`u, `v]
+    let laws := ground.facts.filter (·.name == `function_ext)
+    expect (laws.size == 2) "grounding lost function or predicate extensionality"
+    for law in laws do
+      let some proof := law.proof? | throwError "ground extensionality has no proof"
+      check proof
+      expect (← isDefEq (← inferType proof) law.statement) "incorrect ground extensionality proof"
+
+-- Conditional laws generated before grounding should remain available
+-- when the branch type belongs to a fixed, nonzero universe.
+run_meta do
+  let level := Level.succ (.param `u)
+  withLocalDeclD `α (mkSort level) fun α =>
+  withLocalDeclD `x α fun x =>
+  withLocalDeclD `c (mkSort .zero) fun c => do
+    let term := mkApp5 (mkConst ``ite [level]) α c (mkApp (mkConst ``Classical.propDecidable) c) x x
+    let schematic := (← getConstInfo `ir_append_nil).type
+    let t ← translate #[
+      { name := `goal, statement := ← mkEq term x }, { name := `lemma, statement := schematic }]
+      (fixedLevels := [`u])
+    for (name, reason) in t.rejected do throwError "{name} rejected: {reason}"
+    let ground ← (← t.problem.withIteAxioms).monomorphize [`u]
+    for name in [`ite_true, `ite_false] do
+      let some law := ground.facts.find? (·.name == name) | throwError "grounding lost {name}"
+      let some proof := law.proof? | throwError "{name} has no proof"
+      check proof
+      expect (← isDefEq (← inferType proof) law.statement) s!"incorrect ground proof of {name}"
+
+private def sharedLevels {α β : Type u} (a : α) (_ : β) := a
+
+-- The two arguments of this partial application must range over one
+-- common universe, independently of the fixed level of the use site.
+run_meta do
+  let level := Level.succ (.param `u)
+  withLocalDeclD `α (mkSort level) fun α =>
+  withLocalDeclD `β (mkSort level) fun β => do
+    let f := mkApp2 (mkConst ``sharedLevels [.param `u]) α β
+    let schematic := (← getConstInfo `ir_append_nil).type
+    let t ← translate #[
+      { name := `goal, statement := ← mkEq f f }, { name := `lemma, statement := schematic }]
+      (fixedLevels := [`u])
+    for (name, reason) in t.rejected do throwError "{name} rejected: {reason}"
+    let some encoded ← Encoding.encode t.problem | throwError "expected a first-order encoding"
+    let some law := encoded.facts.find? (fun f => contains f.name.toString "_0_def")
+      | throwError "no partial application equation"
+    let #[(_, sort₀), (_, sort₁)] := law.tyParams | throwError "expected two type parameters"
+    expect (sort₀ == sort₁) "partial application discarded the shared universe"
+    let ground ← encoded.monomorphize [`u]
+    let some instance_ := ground.facts.find? (·.name == law.name)
+      | throwError "grounding lost a partial application"
+    let some proof := instance_.proof? | throwError "partial application has no proof"
+    check proof
+    expect (← isDefEq (← inferType proof) instance_.statement) "incorrect partial application proof"
+
 private def QuotList (α : Type u) : Type u :=
   Quot (fun xs ys : List α => xs = ys)
 

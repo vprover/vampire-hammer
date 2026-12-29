@@ -28,6 +28,31 @@ private def projected? (value : Expr) : Option Expr :=
   | .proj ``Subtype 0 x => some x
   | _ => if value.isAppOfArity ``Subtype.val 3 then some value.appArg! else none
 
+/-- A projected subtype element carries evidence of its predicate. Keep the
+original spelling for membership rules and also expose computed predicates
+(e.g. membership in a complement). Only use values present in this export. -/
+def observedProperties (sources : Array Source) : MetaM (Array Source) := do
+  let seen ← IO.mkRef ({} : Std.HashSet Expr)
+  let out ← IO.mkRef (#[] : Array Source)
+  for source in sources do
+    Meta.forEachExpr source.statement fun e => do
+      let some x := projected? e | return
+      if x.hasLooseBVars || x.hasMVar || (← seen.get).contains x then return
+      seen.modify (·.insert x)
+      let proof ← mkAppM ``Subtype.property #[x]
+      let predicate ← Core.betaReduce (← inferType proof)
+      let reduced ← whnfD predicate
+      let reduced ← match reduced with
+        | .forallE _ domain (.const ``False _) _ => pure (mkNot (← whnfD domain))
+        | _ => pure reduced
+      for statement in #[predicate, reduced] do
+        if sources.any (·.statement == statement) || (← out.get).any (·.statement == statement) then
+          continue
+        unless ← isDefEq (← inferType proof) statement do continue
+        let name := Name.mkSimple s!"observed_property_{(← out.get).size}"
+        out.modify (·.push { name, statement, proof? := some proof })
+  return ← out.get
+
 /-- Reduce a data projection, including a direct alias of that projection.
 The calculation stops at the data field, retaining its operation symbols. -/
 private def reduceProjection? (expression : Expr) : MetaM (Option Expr) := do

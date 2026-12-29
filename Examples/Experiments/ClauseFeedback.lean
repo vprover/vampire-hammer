@@ -7,7 +7,8 @@ Run `lake build vampireFeedback` and then
 The only fact about `p` requires a double reversal. Without the library
 identity, the export has a model. Resolving the negative goal against `step`
 exposes `xs.reverse.reverse ≠ xs`. The candidates include `List.reverse_reverse`
-and `List.reverse_eq_iff`. Let Vampire decide which ones to use. Keep the
+and `List.reverse_eq_iff`, or `List.reverseAux_reverseAux_nil` after unfolding
+`List.reverse`. Let Vampire decide which ones to use. Keep the
 same search budget and premise settings in both arms.
 -/
 

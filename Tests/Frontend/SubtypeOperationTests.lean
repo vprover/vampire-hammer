@@ -27,3 +27,19 @@ run_meta Term.TermElabM.run' do
     let selected := ({} : Std.HashSet Name).insert `selected
     let extras ← SubtypeProjection.operationBridges #[goal, unrelated] selected
     unless extras.isEmpty do throwError "an unrelated premise received an operation bridge"
+
+-- Observing x.val gives evidence for the defining predicate of x, including
+-- when the predicate is a definition hiding a negated equality.
+private def excludes (a x : Nat) := x ≠ a
+
+example (a : Nat) (x : {n : Nat // excludes a n}) : x.val ≠ a := by
+  run_tac do
+    let target ← Lean.Elab.Tactic.getMainTarget
+    let source : Source := {name := `goal, role := .negatedConjecture, statement := mkNot target}
+    let facts ← SubtypeProjection.observedProperties #[source, source]
+    unless facts.size == 2 do throwError "expected a folded and reduced predicate: {facts.map (·.statement)}"
+    for fact in facts do
+      let some proof := fact.proof? | throwError "missing property proof"
+      check proof
+      unless ← isDefEq (← inferType proof) target do throwError "wrong subtype property"
+  exact x.property

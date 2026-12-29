@@ -53,13 +53,21 @@ private def application? (lemma : Lemma) : MetaM (Option Application) := do
 for the predicate as stated. Keep the candidate implications for the export. -/
 def forGoal (hints : Array Lemma) (explicit : Array Name := #[]) : MetaM Plan := do
   let mut folded := #[]
+  let mut directConclusions := #[]
   let mut applications := #[]
   let options ← getOptions
   let align := vampire.irAlignDefinitions.get options && SourceNormalization.unfoldMode options != .perFact
   let budget ← SearchBudget.create 1000
   for hint in hints do
     let .const head _ := hint.type.getForallBody.getAppFn | continue
-    if (← getProjectionFnInfo? head).isSome then continue
+    if let some info ← getProjectionFnInfo? head then
+      -- A selected lemma may already conclude the class operation on
+      -- a compound operand. Opening the goal can lose that operand.
+      if align && info.fromClass && hint.proof.isConst && !hint.type.hasMVar &&
+          applicationCandidate hint.type && directConclusions.size < maxApplications then
+        directConclusions := directConclusions.push {
+          head, source := hint.type, params := hint.params, expanded := hint.type, nested := false }
+      continue
     unless (← getEnv).find? head |>.any (·.isDefinition) do continue
     -- Local properties can supply witnesses when their binders are exposed.
     if hint.proof.isConst && !explicit.contains head && !folded.contains head then
@@ -68,7 +76,7 @@ def forGoal (hints : Array Lemma) (explicit : Array Name := #[]) : MetaM Plan :=
         !hint.type.hasMVar && !(← budget.exhausted) do continue
     if let some (some rule) ← budget.run (application? hint) then
       applications := applications.push rule
-  return { explicit, folded, applications }
+  return { explicit, folded, applications, directConclusions }
 
 /-- A class projection can hide binders over an empty type. Stop there only
 if the expanded rule actually concludes this comparison of fixed operators.
@@ -77,11 +85,11 @@ def Plan.stopAt? (p : Plan) (goal : Expr) : MetaM (Option Plan) := do
   let .const head _ := goal.getAppFn | return none
   if p.explicit.contains head then return none
   if p.folded.contains head then return some p
-  if p.applications.isEmpty then return none
+  if p.applications.isEmpty && p.directConclusions.isEmpty then return none
   let some info ← getProjectionFnInfo? head | return none
   unless info.fromClass do return none
   let budget ← SearchBudget.create 300
-  for rule in p.applications do
+  for rule in p.applications ++ p.directConclusions do
     let result := rule.expanded.getForallBody
     unless result.isAppOfArity head goal.getAppNumArgs do continue
     let mut matched := false
@@ -97,6 +105,7 @@ def Plan.stopAt? (p : Plan) (goal : Expr) : MetaM (Option Plan) := do
         unless ← withTransparency .instances (isDefEq conclusion goal) do return none
         return some (((← step? goal).map Prod.fst).getD head)) | continue
     trace[vampire.unfold] "Keeping {head} for the application of {rule.head}: {goal}"
+    if rule.head == head then return some p
     return some { p with comparison? := some { projection := head, key, rule } }
   return none
 

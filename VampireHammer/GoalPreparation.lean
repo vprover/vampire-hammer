@@ -90,5 +90,59 @@ def introduceFirstOrderGoal (initial : MVarId) (plan : UnfoldingPlan.Plan := {})
     goal := pointwise
   return (binders, goal, plan)
 
+private def closePointwise (goal : MVarId) (solve : Expr → MetaM (Option Expr)) : MetaM Bool := goal.withContext do
+  let target ← instantiateMVars (← goal.getType)
+  if let some proof ← solve target then
+    goal.assign proof
+    return true
+  return false
+
+private def pointwiseCore (target : Expr) (solve : Expr → MetaM (Option Expr)) : MetaM (Option Expr) := do
+  let candidate ← mkFreshExprMVar target .syntheticOpaque
+  let mut goal := candidate.mvarId!
+  for _ in [:4] do
+    let some next ← goal.withContext (do
+      let some (ty, _, _) := (← instantiateMVars (← goal.getType)).eq? | return none
+      if (← isProp ty) || !(← whnfD ty).isForall then return none
+      let [point] ← goal.apply (← mkConstWithFreshMVarLevels ``funext) | return none
+      return some (← point.intro1P).2) | break
+    goal := next
+  if goal == candidate.mvarId! then return none
+  let closed ← goal.withContext do
+    let some (ty, l, r) := (← instantiateMVars (← goal.getType)).eq? | return false
+    if ty != mkSort .zero then return ← closePointwise goal solve
+    let [iff] ← goal.apply (mkConst ``propext) | return false
+    -- Predicate equality can follow from a selected equivalence in
+    -- either direction, including beneath a negation.
+    let close (g : MVarId) : MetaM Bool := do
+      if ← closePointwise g solve then return true
+      let [symm] ← g.apply (mkConst ``Iff.symm) | return false
+      closePointwise symm solve
+    let saved ← saveState
+    if ← close iff then return true
+    saved.restore
+    if let some [sub] ← observing? (iff.apply (mkConst ``not_congr)) then
+      if ← close sub then return true
+    saved.restore
+    let reduced := mkApp2 (mkConst ``Iff) (← whnfD l) (← whnfD r)
+    if reduced == (← instantiateMVars (← iff.getType)) then return false
+    close (← iff.replaceTargetDefEq reduced)
+  unless closed do return none
+  let proof ← instantiateMVars candidate
+  if proof.hasMVar || proof.hasSorry || !(← isDefEq (← inferType proof) target) then return none
+  check proof
+  return some proof
+
+/-- Some carriers are definitionally function types, yet their operations and
+laws are most useful on the carrier itself. Only open them on a speculative
+proof branch. The caller supplies the same selected source facts at every
+point, without changing the problem if this branch fails. -/
+def provePointwise? (target : Expr) (solve : Expr → MetaM (Option Expr)) : MetaM (Option Expr) := do
+  let some (ty, _, _) := target.eq? | return none
+  unless ty.getAppFn.isConst do return none
+  let budget ← Export.SearchBudget.create 600
+  return (← budget.run <| withoutModifyingState <| withNewMCtxDepth do
+    unless (← whnfD ty).isForall do return none
+    pointwiseCore target solve).getD none
 
 end VampireHammer.GoalPreparation

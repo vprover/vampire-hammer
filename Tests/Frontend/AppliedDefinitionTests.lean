@@ -157,7 +157,6 @@ set_option vampire.portfolioCores 1
 -- ground alignment. No unselected local proposition may enter the export.
 def Together (p q : Prop) := p ∧ q
 
-set_option linter.unusedTactic false in
 set_option vampire.directProof false in
 set_option vampire.unfoldMode "plan" in
 set_option vampire.irAlignDefinitions false in

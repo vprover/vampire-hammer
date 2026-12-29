@@ -36,6 +36,21 @@ private def instantiateForallFormula (formula : Expr) (values : Array Expr) : Me
     formula := formula.bindingBody!.instantiate1 value
   pure (some formula)
 
+/-- Open the child in its displayed order but instantiate the definition in
+its own order. If the names differ, retain the positional attempt. Both
+paths check the domains and the complete conclusion. -/
+private def underComponentBinders (input : RuleInput) (parent : ParentProof)
+    (build : Array Expr → Expr → MetaM (Option Expr)) : MetaM (Option Expr) :=
+  underConclusionBinders input fun targetBindings targetBody => do
+    let positional := targetBindings.map Prod.snd
+    if parent.componentBinders.size == targetBindings.size then
+      let aligned := parent.componentBinders.mapM fun binder =>
+        (targetBindings.find? (·.1 == binder.name)).map Prod.snd
+      if let some values := aligned then
+        if values != positional && values.toList.eraseDups.length == values.size then
+          if let some proof ← build values targetBody then return some proof
+    build positional targetBody
+
 /-- Reconstruct `avatar_component_clause` directly from its definition node.
 
 The definition parent is the singleton clause `[split ↔ component]`. Its
@@ -76,8 +91,7 @@ def avatarComponentClause (input : RuleInput) : MetaM (Option Expr) := do
   -- the target binder values; `mkAppN` itself is purely syntactic and cannot
   -- apply through this beta-redex.
   let component ← whnf component
-  underConclusionBinders input fun targetBindings targetBody => do
-    let values := targetBindings.map (·.2)
+  underComponentBinders input parent fun values targetBody => do
     -- Instantiating the component proposition opens its Pi type. Applying a
     -- *proof* of that proposition below is a separate operation and does use
     -- `mkAppN` with these same checked values.

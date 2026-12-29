@@ -70,7 +70,9 @@ private def reconstructDerivedBody (input : RuleInput) : MetaM Expr := do
   if useClauses then
     let some clauseProof ← toClauseForm proof input.target input.step.binders.size
       input.clauseLiterals? (storesAClause input) (avatarAtoms input)
-      | throwError "could not convert reconstructed step `{input.step.name}` to clause form"
+      | do
+        trace[vampire.replay] "clause conversion failed: proof type {← inferType proof}, target {input.target}, literals {input.clauseLiterals?}"
+        throwError "could not convert reconstructed step `{input.step.name}` to clause form"
     pure clauseProof
   else
     unless ← isDefEq (← inferType proof) input.target do

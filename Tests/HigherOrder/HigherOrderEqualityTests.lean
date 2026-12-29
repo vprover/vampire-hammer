@@ -76,6 +76,11 @@ theorem argument_congruence_lambda (A : Nat → Prop) (f g : Bool → Nat → Na
     ∀ j i, f i j = g i j ∨ A j := by
   run_tac replayEquality "argument_congruence" #["J"] #["J", "I"]
 
+example (A : Nat → Prop) (f g : Bool → Nat → Nat)
+    (h : ∀ j, (fun i => f i j) = (fun i => g i j) ∨ A j) :
+    ∀ j i, g i j = f i j ∨ A j := by
+  run_tac replayEquality "argument_congruence" #["J"] #["J", "I"]
+
 example (f g : Bool → Nat → Nat)
     (h : ∀ j, (fun i => f i j) = (fun i => g i j)) :
     ∀ i j, f i j = g i j := by

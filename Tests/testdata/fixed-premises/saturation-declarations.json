@@ -1,0 +1,13 @@
+[
+  {
+    "module": "Mathlib.MeasureTheory.MeasurableSpace.EventuallyMeasurable",
+    "target": "eventuallyMeasurableSet_of_mem_filter",
+    "premises": ["Filter.eventuallyEqSet_univ", "MeasurableSet.univ"],
+    "locals": ["hs"]
+  },
+  {
+    "module": "Mathlib.Combinatorics.SimpleGraph.Connectivity.Connected",
+    "target": "SimpleGraph.preconnected_top",
+    "premises": ["SimpleGraph.Adj.reachable", "SimpleGraph.Reachable.refl"]
+  }
+]

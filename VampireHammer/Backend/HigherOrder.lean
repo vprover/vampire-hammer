@@ -238,7 +238,10 @@ private def applyEquality (proof : Expr) (binders : Array FormulaBinder)
     let .forallE _ domain _ _ ← whnfD type | return none
     unless ← isDefEq domain (← inferType arg) do return none
     result ← mkCongrFun result arg
-  asExpectedType result target
+  if let some checked ← asExpectedType result target then return some checked
+  -- Vampire may orient the applied equality in the opposite direction,
+  -- including after beta reduction of both functions.
+  asExpectedType (← mkEqSymm result) target
 
 /-- Reconstruct equality rules in a regular clause with all other literal
 occurrences retained. For extensionality one parent binder disappears; for

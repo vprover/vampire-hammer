@@ -60,6 +60,9 @@ private def Connected (domain : Domain) (a b : domain.carrier) : Prop :=
   domain.predicate a → domain.predicate b
 
 set_option vampire.decomposeGoals false in
+-- Isolate the source unfolding plan. A later saturation-guided retry can
+-- independently expose the same ground applications of Connected.
+set_option vampire.irSaturationRefinement false in
 set_option vampire.outputPath "artifacts/goal-binders/nested-chain.p" in
 theorem nested_chain (domain : Domain) (a b c : domain.carrier) (q : Prop)
     (ab : Connected domain a b) (bc : Connected domain b c) (hq : q) :

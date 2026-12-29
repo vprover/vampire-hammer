@@ -14,7 +14,8 @@ SPEC.loader.exec_module(evaluator)
 
 class StageTimingTests(unittest.TestCase):
     def test_focused_ablations_keep_focused_search_enabled(self):
-        for feature in ("irStagedExport", "irProofSelectorProjection"):
+        for feature in ("irStagedExport", "irProofSelectorProjection",
+                        "irSaturationRefinement", "irFocusedSpecialization", "irPlanRetry"):
             with self.subTest(feature=feature), tempfile.TemporaryDirectory() as temp:
                 options = {"vampire.focusedSearch", f"vampire.{feature}"}
                 process = Mock(returncode=0)

@@ -441,6 +441,7 @@ tff(f6_instance_eq_1, axiom, (c2_toAdd(t3_Nat, c6_instIRCommNat) = c3_instAddNat
 tff(f7_implementation_0, axiom, (! [X0: t3_Nat] : (! [X1: t3_Nat] : (c0_hAdd(t3_Nat, t3_Nat, t3_Nat, c1_instHAdd(t3_Nat, c3_instAddNat), X0, X1) = c7_add(X0, X1))))).
 tff(f8_equation_1, axiom, (! [X0: t3_Nat] : (c7_add(X0, c8_zero) = X0))).
 tff(f9_equation_2, axiom, (! [X0: t3_Nat] : (! [X1: t3_Nat] : (c7_add(X0, c9_succ(X1)) = c9_succ(c7_add(X0, X1)))))).
+tff(f10_discovery_0_ir_add_comm, axiom, (! [X0: t3_Nat] : (! [X1: t3_Nat] : (c0_hAdd(t3_Nat, t3_Nat, t3_Nat, c1_instHAdd(t3_Nat, c2_toAdd(t3_Nat, c6_instIRCommNat)), X0, X1) = c0_hAdd(t3_Nat, t3_Nat, t3_Nat, c1_instHAdd(t3_Nat, c2_toAdd(t3_Nat, c6_instIRCommNat)), X1, X0))))).
 -/
 #guard_msgs (info) in
 set_option vampire.irInstanceMode "equations" in

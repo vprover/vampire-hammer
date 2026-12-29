@@ -10,8 +10,14 @@ AVATAR assumptions have set semantics; transport checks membership in both
 directions. Regular-clause permutations require a separate checked step.
 
 Component definitions and split certificates connect the propositional names
-to their first-order formulas. SAT conversion checks that mapping, and SAT
-refutation uses checked propagation, LRAT reflection or `bv_decide`.
+to their first-order formulas. The direct split handler follows the
+certificate's variable bindings even when the component quantifiers appear
+in a different order. It checks each argument's type, consumes each component
+binder exactly once per occurrence and checks the resulting literal
+permutation. See the [split tests](../Tests/Backend/AvatarDirectTests.lean).
+
+SAT conversion checks the mapping from propositional names to components.
+SAT refutation uses checked propagation, LRAT reflection or `bv_decide`.
 
 | Implementation | Purpose |
 | --- | --- |

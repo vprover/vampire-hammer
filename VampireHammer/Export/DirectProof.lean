@@ -381,9 +381,60 @@ private def reverseSelected? (target : Expr) (facts : Array Lemma) :
     if let some proof := candidate then return some proof
   return none
 
+/-- A proposition hidden behind a definition may quantify over a
+subtype. Relate the bundled binder to its carrier and guard before the
+IR has to represent a proof-dependent application. -/
+private def unbundle? (lhs rhs : Expr) : MetaM (Option Expr) := do
+  let (kind, domain, body) ← match ← whnfD lhs with
+    | .forallE name d b bi => pure (``Subtype.forall, d, Expr.lam name d b bi)
+    | .app (.app (.const ``Exists _) d) pred => pure (``Subtype.exists, d, pred)
+    | _ => return none
+  let subtype ← whnfD domain
+  unless subtype.isAppOfArity ``Subtype 2 do return none
+  let proof := mkAppN (mkConst kind subtype.getAppFn.constLevels!) (subtype.getAppArgs.push body)
+  unless ← isDefEq (← inferType proof) (mkIff lhs rhs) do return none
+  return some proof
+
+/-- Single-field propositions are often stated through two different
+records. A proof of one supplies the field of the other only when the
+field types agree by definitional equality. -/
+private def singleField? (lhs rhs : Expr) : MetaM (Option Expr) := do
+  let env ← getEnv
+  let some left := (← whnfD lhs).getAppFn.constName? | return none
+  unless (getStructureInfo? env left).isSome do return none
+  let #[field] := getStructureFields env left | return none
+  let right ← whnfD rhs
+  let .const name levels := right.getAppFn | return none
+  unless (getStructureInfo? env name).isSome do return none
+  let some (.inductInfo decl) := env.find? name | return none
+  let [ctor] := decl.ctors | return none
+  let some (.ctorInfo info) := env.find? ctor | return none
+  unless info.numFields == 1 && right.getAppNumArgs == info.numParams do return none
+  withLocalDeclD `h lhs fun h => do
+    let value ← mkProjection h field
+    let mk := mkAppN (mkConst ctor levels) right.getAppArgs
+    let .forallE _ required .. ← inferType mk | return none
+    unless ← isDefEq (← inferType value) required do return none
+    return some (← mkLambdaFVars #[h] (mkApp mk value))
+
+private def structuralIff? (target : Expr) : MetaM (Option Expr) := do
+  let some (lhs, rhs) := target.iff? | return none
+  let budget ← Export.SearchBudget.create 220
+  return (← budget.run <| withoutModifyingState <| withNewMCtxDepth do
+    let proof ← if let some p ← unbundle? lhs rhs then pure p
+      else if let some p ← unbundle? rhs lhs then mkAppM ``Iff.symm #[p]
+      else do
+        let some f ← singleField? lhs rhs | return none
+        let some g ← singleField? rhs lhs | return none
+        mkAppM ``Iff.intro #[f, g]
+    if proof.hasMVar || proof.hasSorry || !(← isDefEq (← inferType proof) target) then return none
+    check proof
+    return some proof).join
+
 private def proveWithoutTranslationCore (target : Expr) (facts : Array Lemma) :
     MetaM (Option Expr) := do
   if let some proof ← applySelected? target facts then return some proof
+  if let some proof ← structuralIff? target then return some proof
   let fixed := vampire.onlyFacts.get (← getOptions)
   if !fixed then
     if let some proof ← proveSelectedConstructorClash? target facts then return some proof
@@ -412,7 +463,10 @@ private def withDirectBudget (action : MetaM (Option Expr)) : MetaM (Option Expr
 premise discharge and structural handlers. Exhaustion leaves the main route
 the original goal and facts, with no speculative assignments. -/
 def proveWithoutTranslation? (target : Expr) (facts : Array Lemma) : MetaM (Option Expr) :=
-  withDirectBudget (proveWithoutTranslationCore target facts)
+  withDirectBudget do
+    if let some proof ← proveWithoutTranslationCore target facts then return some proof
+    if facts.size > 24 then return none
+    GoalPreparation.provePointwise? target (proveWithoutTranslationCore · facts)
 
 /-- Try short chains of the original selected rules. Every application gets
 fresh universe levels. Only hypotheses introduced inside the current branch

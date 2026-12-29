@@ -743,3 +743,17 @@ tff(f1, plain, p,
   match items with
   | #[.formula "f1" "plain" (.sym "p") _] => pure ()
   | _ => throwError "IR proof test failed: unexpected FOOL certificate structure"
+
+-- Both resolution and superposition refer to X through their substitutions.
+-- A grouped AVATAR tail must leave it in the leading universal prefix.
+run_meta do
+  let q := Raw.quant .all [("X", .sym "t")] (.app (.sym "p") [.var "X"])
+  let tail := Raw.conn .or (.not (.sym "a")) (.sym "b")
+  let avatar : Std.HashSet String := {"a", "b"}
+  match Decode.normalizeAClause avatar (.chain .or [q, tail]) with
+  | .quant .all [("X", _)] (.conn .or (.app (.sym "p") [.var "X"])
+      (.conn .or (.not (.sym "a")) (.sym "b"))) => pure ()
+  | _ => throwError "lost binder or split literals"
+  match Decode.normalizeAClause avatar (.conn .or q (.chain .or [tail, .sym "c"])) with
+  | .conn .or (.quant ..) _ => pure ()
+  | _ => throwError "moved a quantifier across a regular disjunct"

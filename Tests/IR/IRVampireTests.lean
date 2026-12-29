@@ -90,7 +90,7 @@ theorem ir_vampire_map_map_cons {α β γ : Type u} (f : α → β) (g : β → 
     ((x :: xs).map f).map g = g (f x) :: xs.map (g ∘ f) := by
   simp only [List.map_cons, List.map_map]
 
-/-- info: vampire: th1, SZS status Unsatisfiable, 16 steps, 7 prover symbols -/
+/-- info: vampire: th1, SZS status Unsatisfiable, 16 steps, 12 prover symbols -/
 #guard_msgs (info, drop warning) in
 set_option vampire.irInstances false in
 example (zs : List Nat) (f g : Nat → Nat) :

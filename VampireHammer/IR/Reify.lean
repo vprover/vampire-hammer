@@ -480,6 +480,10 @@ private def fixedIndex (index : Expr) : ReifyM Bool := do
   for x in (collectFVars {} index).fvarIds do
     if ctx.bound.contains x || ctx.tyVars.contains x then return false
     let type ← instantiateMVars (← x.getType)
+    -- A local type family used as a parameter, as in `Sigma β`, is fixed
+    -- too. Do not treat predicates or expressions containing data indices
+    -- as type families.
+    if index == .fvar x && type.isForall && isTypeParamDomain type.getForallBody then continue
     unless type.isSort || (← isClass? type).isSome do return false
   return true
 

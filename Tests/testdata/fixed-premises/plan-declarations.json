@@ -1,0 +1,52 @@
+[
+  {
+    "module": "Mathlib.Data.List.Count",
+    "target": "List.count_map_of_injective",
+    "premises": [
+      "Function.Injective.beq_eq",
+      "List.countP_map"
+    ],
+    "locals": [
+      "hf"
+    ]
+  },
+  {
+    "module": "Mathlib.SetTheory.Ordinal.FixedPoint",
+    "target": "Ordinal.apply_lt_nfp",
+    "premises": [
+      "Ordinal.apply_lt_nfpFamily_iff",
+      "UnivLE.self",
+      "UnivLE.small",
+      "instNonemptyOfInhabited",
+      "univLE_of_max"
+    ],
+    "locals": [
+      "H"
+    ]
+  },
+  {
+    "module": "Mathlib.Algebra.Order.BigOperators.Group.Multiset",
+    "target": "Multiset.pow_card_le_prod",
+    "premises": [
+      "Multiset.map_const",
+      "Multiset.prod_map_le_prod",
+      "Multiset.prod_replicate"
+    ],
+    "locals": [
+      "h"
+    ]
+  },
+  {
+    "module": "Mathlib.Geometry.Euclidean.Inversion.ImageHyperplane",
+    "target": "EuclideanGeometry.image_inversion_perpBisector",
+    "premises": [
+      "EuclideanGeometry.inversion_involutive",
+      "EuclideanGeometry.preimage_inversion_perpBisector",
+      "Set.image_eq_preimage_of_inverse"
+    ],
+    "locals": [
+      "hR",
+      "hy"
+    ]
+  }
+]

@@ -127,7 +127,12 @@ private def Fact.instantiate (sig : Signature) (fact : Fact) (tys : Array Ty) (f
   let mut statement := fact.statement.instantiateLevelParams params mvars
   for type in types do
     let .forallE _ domain body _ ← whnf statement | return none
-    unless ← isDefEq domain (← inferType type) do return none
+    -- Use one set of level metavariables for the entire application.
+    -- Matching the first type can constrain the universe of the next.
+    let actual ← inferType type
+    unless ← isDefEq domain actual do
+      trace[vampire.routes] "universe mismatch for candidate {fact.name} at {types}: {type} has sort {actual}, expected {← instantiateMVars domain}"
+      return none
     statement := body.instantiate1 type
   let levels ← mvars.mapM fun l => do
     let l ← instantiateLevelMVars l
@@ -249,8 +254,8 @@ def Problem.monomorphize (p : Problem) (fixedLevels : List Name) (limit : Nat :=
 types of any universes: each ranges over `Sort (… u)` for its own level
 parameter `u` (not one of the declaration's `fixedLevels`). Otherwise
 (`∀ β : Type`, or `{α β : Type u}` sharing `u`) an instantiation at types of
-different universes has no Lean counterpart, and the fact is made ground
-before a universe-free TF1 export. -/
+different universes may have no Lean counterpart. With universe erasure
+disabled, such facts are grounded before polymorphic search. -/
 def Fact.universeFree (fact : Fact) (fixedLevels : List Name) : Bool := Id.run do
   let mut seen : Array Name := #[]
   for (_, sort) in fact.tyParams do

@@ -127,6 +127,11 @@ example (n : Nat) : True := by
 
 example (p : Nat → Prop) (n : Nat) : True := by
   check_plan_apply [] (Set.ofPred p n) becomes (p n)
+  check_plan_apply [] (n ∈ Set.ofPred p) becomes (p n)
+  check_plan_apply [] (n ∈ Set.ofPred (fun k : Nat => ∃ j, k = j)) becomes (∃ j, n = j)
+  check_plan_apply [] (n ∈ Set.ofPred (fun k : Nat => k ≤ n))
+    becomes (n ∈ Set.ofPred (fun k : Nat => k ≤ n))
+  check_plan_apply [] (n ∈ (Set.ofPred p ∩ Set.ofPred p)) becomes (n ∈ (Set.ofPred p ∩ Set.ofPred p))
   check_plan_apply [] (predicateWrapper p n) becomes (p n)
   check_plan_apply [] (predicateAlias p n) becomes (p n)
   check_plan_apply [] (predicateWrapper p) becomes (predicateWrapper p)

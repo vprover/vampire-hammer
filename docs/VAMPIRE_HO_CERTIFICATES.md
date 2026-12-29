@@ -24,6 +24,6 @@ Files named `*.mock.tstp` exercise synthetic certificate cases, including
 paths not covered by those real outputs. Raw polymorphic choice syntax
 (`@+`/`@@+`) remains unsupported.
 
-See [replay tests](../Tests/HigherOrder/HigherOrderReplayTests.lean),
-[pipeline tests](../Tests/HigherOrder/HigherOrderPipelineTests.lean) and
+See [higher-order replay tests](../Tests/HigherOrder/),
+[pipeline tests](../Tests/IR/IRVampireTests.lean) and
 [backend handlers](../VampireHammer/Backend/README.md) for concrete contracts.

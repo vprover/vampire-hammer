@@ -6,12 +6,8 @@ import VampireHammer.StrictTactic
 Reconstruction of Vampire's explicit Skolemization rule.
 
 Vampire may eliminate several existential variables in one `skolemize` node.
-The parent is first transformed with VampLean's `exists_prenex`; each leading
-existential is then eliminated by one `Classical.choose` let binding. The
-important point is that `exists_prenex` is allowed to move independent
-existentials through `And`, `Or`, and universal prefixes. We recover its actual
-witness order by matching variable occurrences before and after that checked
-transformation, rather than predicting the simplifier's traversal order.
+We choose each witness by Hilbert epsilon in its original scope. A prenex
+fallback handles formulas for which no independent Nonempty instance exists.
 
 This module owns only the proof-producing operations. `Replay` owns the
 nested local `let` declarations, because it is the only component that can
@@ -218,7 +214,77 @@ def chooseWitness (proof : Expr) : MetaM (Option (Expr × Expr)) := do
   let residual ← mkAppM ``Classical.choose_spec #[proof]
   pure (some (value, residual))
 
-/-- Match the residual proof from `exists_prenex` to Vampire's displayed
+/-- Witnesses in the same order as their source variable names, together
+with the proof after replacing the existential binders. -/
+structure SkolemResult where
+  variables : Array String
+  values : Array Expr
+  proof : Expr
+
+/-- Eliminate positive existentials where they occur. A witness is a function
+of the enclosing universals only. Earlier existential choices are substituted
+into its predicate, so no branch hypothesis escapes into the definition.
+Keep atoms opaque, in particular predicates containing higher-order quantifiers. -/
+private partial def epsilonBody (formula proof : Expr) (xs : Array Expr)
+    (values : IO.Ref (Array Expr)) : OptionT MetaM Expr := do
+  let formula := betaHead formula
+  if let some (domain, predicate) := existential? formula then
+    let level ← getLevel domain
+    let inst ← match ← trySynthInstance (mkApp (mkConst ``Nonempty [level]) domain) with
+      | .some inst => pure inst
+      | _ =>
+        -- A surrounding universal can supply the default point locally,
+        -- even when the sort has no global Nonempty instance.
+        let some x ← xs.findM? (fun x => do isDefEq (← inferType x) domain) | failure
+        pure (mkApp2 (mkConst ``Nonempty.intro [level]) domain x)
+    let value := mkApp3 (mkConst ``Classical.epsilon [level]) domain inst predicate
+    let spec := mkApp4 (mkConst ``Classical.epsilon_spec_aux [level]) domain inst predicate proof
+    let fn ← mkLambdaFVars xs value
+    values.modify (·.push fn)
+    return ← epsilonBody (mkApp predicate value) spec xs values
+  if let .forallE name domain body bi := formula then
+    return ← withLocalDecl name bi domain fun x => do
+      let result ← epsilonBody (body.instantiate1 x) (mkApp proof x) (xs.push x) values
+      mkLambdaFVars #[x] result
+  if formula.isAppOfArity ``And 2 || formula.isAppOfArity ``Or 2 then
+    let before := (← values.get).size
+    let branch (p : Expr) : OptionT MetaM Expr :=
+      withLocalDeclD `branch p fun h => do
+        let result ← epsilonBody p h xs values
+        mkLambdaFVars #[h] result
+    let left ← branch formula.appFn!.appArg!
+    let right ← branch formula.appArg!
+    if (← values.get).size == before then return proof
+    let rule := if formula.isAppOf ``And then ``And.imp else ``Or.imp
+    return ← mkAppM rule #[left, right, proof]
+  return proof
+
+/-- Original existential names and the positive traversal both use syntax
+order. No witness-order search or global simplification is needed. -/
+def epsilonSkolemize (parent : Expr) (names : Array String) : MetaM (Option SkolemResult) := do
+  let values ← IO.mkRef #[]
+  let some proof ← (epsilonBody (← inferType parent) parent #[] values).run | return none
+  let values ← values.get
+  unless values.size == names.size do return none
+  return some { variables := names, values, proof }
+
+/-- Existentials in a possibly empty type can still supply their own
+inhabitation proof when they can be lifted out of the parent. -/
+def prenexSkolemize (parent : Expr) (names : Array String) : MetaM (Option SkolemResult) := do
+  let some prenex ← existsPrenex parent names | return none
+  let mut proof := prenex.proof
+  let mut values := #[]
+  for _ in prenex.variables do
+    let some (value, residual) ← chooseWitness proof | return none
+    values := values.push value
+    proof := residual
+  return some { variables := prenex.variables, values, proof }
+
+def skolemize (parent : Expr) (names : Array String) : MetaM (Option SkolemResult) := do
+  if let some result ← epsilonSkolemize parent names then return some result
+  prenexSkolemize parent names
+
+/-- Match the residual proof to Vampire's displayed
 Skolemized formula. VampLean's structural `symmUnify` supplies the final
 equality-orientation bridge. Calling it directly avoids running a tactic that
 tries to clear the surrounding local context: the nested Skolem lets depend

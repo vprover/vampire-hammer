@@ -239,6 +239,11 @@ register_option vampire.irStagedExport : Bool := {
   descr := "Try a reduced export and targeted checked enrichment before retrying costly focused preprocessing"
 }
 
+register_option vampire.irFocusedSpecialization : Bool := {
+  defValue := true
+  descr := "After a focused TH1 timeout or TF1 model, try a first-order export specialized at the problem's instances within the focused search budget"
+}
+
 register_option vampire.irStagedExportHeartbeats : Nat := {
   defValue := 3000
   descr := "Lean heartbeat checkpoint for focused export before staging (0 disables the checkpoint)"

@@ -64,4 +64,40 @@ run_meta do
   unless t.problem.facts.size == 1 do throwError "quantified value index rejected"
   let .ok _ := t.problem.toTPTPAuto | throwError "failed to render variable index"
 
+-- A type family parameter can be part of an opaque sort without hiding
+-- the polymorphic predicate that takes the sort as its argument.
+structure Bundle {α : Type} (β : α → Type) where
+  x : α
+  y : β x
+
+opaque marked (_ : Type) : Prop
+
+private def checkMarker (goal : Expr) (expected : Bool) : MetaM Unit := do
+  let .forallE _ source _ _ := goal | failure
+  let check : ReifyM Unit := do
+    let term ← Reify.reifyTerm source
+    let actual ← match term with
+      | .const _ [ty] => pure (ty == (← Reify.reifyType source.appArg!))
+      | _ => pure false
+    unless actual == expected do
+      throwError "unexpected representation of {source}, got {repr term}"
+  discard <| (check.run {}).run {}
+
+example {α : Type} (β : α → Type) : marked (Bundle β) → marked (Bundle β) := by
+  run_tac checkMarker (← getMainTarget) true
+  exact id
+
+-- Neither predicates nor ordinary values are fixed type families.
+example {α : Type} (p : α → Prop) : marked (Subtype p) → marked (Subtype p) := by
+  run_tac checkMarker (← getMainTarget) false
+  exact id
+
+example (n : Nat) : marked (Fin n) → marked (Fin n) := by
+  run_tac checkMarker (← getMainTarget) false
+  exact id
+
+example (β : Nat → Type) (n : Nat) : marked (β n) → marked (β n) := by
+  run_tac checkMarker (← getMainTarget) false
+  exact id
+
 end FixedIndex

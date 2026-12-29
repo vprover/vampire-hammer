@@ -71,6 +71,13 @@ set_option vampire.directProof false
 set_option vampire.decomposeGoals false
 set_option vampire.timeLimit 5
 
+-- Both sorts may be empty. A proof lost by deleting the map binder
+-- at TF1 can be recovered with the projection at its ground instance.
+private opaque marker (_ : Type) : Prop
+example {α β : Type} (h : marker α)
+    (step : ∀ {A B : Type}, marker A → (B → A) → marker B) : marker (α × β) := by
+  vampire only [h, step]
+
 private def checkGroundReplay (route : String) : TacticM Unit := do
   let saved ← getTraceState
   try
@@ -225,6 +232,94 @@ private def expectRoutes (tactic : Syntax) (expected : Array String) (absent : A
   finally
     setTraceState saved
 
+opaque accepts {α : Type u} [Inhabited α] : (α → α) → Prop
+axiom accepts_all {α : Type u} [Inhabited α] (f : α → α) : accepts f
+
+-- The unused wrap_eq keeps the problem polymorphic while accepts_all
+-- specializes at f. After a native timeout, both the first-order query
+-- and its cited ground input must be refuted by the real solver.
+set_option vampire.executable "Tests/testdata/scripts/focused-ground-timeout-vampire.sh" in
+set_option vampire.focusedSearch true in
+set_option vampire.irOptions "--random_seed 1703" in
+example {α : Type u} [Inhabited α] (f : α → α) : accepts f := by
+  run_tac do
+    expectRoutes (← `(tactic| vampire only [accepts_all, wrap_eq]))
+      #["focused route/th1 failed during search: vampire: Vampire did not find a proof (th1, SZS status Timeout)",
+        "focused specialized route/tf1/ground/cited/tf0 replayed successfully"] #["wide route"]
+
+-- Disabling the retry leaves the full focused second for native TH1.
+set_option vampire.executable "Tests/testdata/scripts/focused-ground-timeout-vampire.sh" in
+set_option vampire.focusedSearch true in
+set_option vampire.irFocusedSpecialization false in
+set_option vampire.irOptions "--random_seed 1704" in
+example {α : Type u} [Inhabited α] (f : α → α) : accepts f := by
+  run_tac do
+    expectRoutes (← `(tactic| vampire only [accepts_all, wrap_eq]))
+      #["focused route/th1 received"] #["focused specialized route", "wide route"]
+
+-- A costly export has already had the reduced route. Do not collect its
+-- premises yet again when the regular focused search times out.
+set_option vampire.executable "Tests/testdata/scripts/focused-ground-timeout-vampire.sh" in
+set_option vampire.focusedSearch true in
+set_option vampire.irStagedExportHeartbeats 1 in
+set_option vampire.irOptions "--random_seed 1705" in
+example {α : Type u} [Inhabited α] (f : α → α) : accepts f := by
+  run_tac do
+    expectRoutes (← `(tactic| vampire only [accepts_all, wrap_eq]))
+      #["focused base route", "focused route/th1 failed during search", "wide route"]
+      #["focused specialized route"]
+
+section ModelRetry
+
+axiom tag {α : Type} [Inhabited α] : α → α
+
+set_option vampire.executable "Tests/testdata/scripts/focused-ground-timeout-vampire.sh"
+set_option vampire.focusedSearch true
+set_option vampire.irOptions "--random_seed 1707"
+
+example (rule : ∀ {α : Type} [Inhabited α] (a : α), tag a = a)
+    {α : Type} [Inhabited α] (n : α) : tag n = n := by
+  run_tac do
+    expectRoutes (← `(tactic| vampire only [*]))
+      #["focused route/tf1 failed during search", "focused model specialization/tf0 replayed successfully"]
+      #["wide route"]
+
+set_option vampire.irFocusedSpecialization false in
+example (rule : ∀ {α : Type} [Inhabited α] (a : α), tag a = a)
+    {α : Type} [Inhabited α] (n : α) : tag n = n := by
+  run_tac do
+    expectRoutes (← `(tactic| vampire only [*]))
+      #["wide route"] #["focused model specialization"]
+
+end ModelRetry
+
+section PlanRetry
+
+private opaque shift : Nat → Nat
+private def stepOnce (x : Nat) := shift x
+
+set_option vampire.executable "Tests/testdata/scripts/focused-ground-timeout-vampire.sh"
+set_option vampire.focusedSearch true
+set_option vampire.irOptions "--random_seed 1706"
+
+example (a b : Nat) (h : shift a = b) : stepOnce a = b := by
+  run_tac do
+    expectRoutes (← `(tactic| vampire only [*]))
+      #["focused route/tf0 failed during search", "unfolding plan route/tf0 replayed successfully"]
+      #["wide route"]
+
+set_option vampire.irPlanRetry false in
+example (a b : Nat) (h : shift a = b) : stepOnce a = b := by
+  run_tac do
+    expectRoutes (← `(tactic| vampire only [*])) #["wide route"] #["unfolding plan route"]
+
+set_option vampire.unfoldMode "grind" in
+example (a b : Nat) (h : shift a = b) : stepOnce a = b := by
+  run_tac do
+    expectRoutes (← `(tactic| vampire only [*])) #["wide route"] #["unfolding plan route"]
+
+end PlanRetry
+
 -- The two-pass setting leaves the earlier rule unspecialized. The completed
 -- focused export gets a model, then its checked c-at-x fact seeds refinement.
 set_option vampire.focusedSearch true in
@@ -260,7 +355,9 @@ def peel (x : Wrap) : Nat := x.value
 def put (x : Nat) : Wrap := ⟨x⟩
 
 -- A local checkpoint triggers base search, then the original rich wide
--- route recovers the inverse needed by the selected premise.
+-- route recovers the inverse needed by the selected premise. Planned
+-- normalization would already compute the projection before this retry.
+set_option vampire.unfoldMode "grind" in
 set_option vampire.focusedSearch true in
 set_option vampire.irStagedExportHeartbeats 1 in
 set_option vampire.rewriteIndexLemmas false in

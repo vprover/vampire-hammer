@@ -16,10 +16,10 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "Tests/testdata/fixed-premises"
 MODES = ("current", "extra", "worklist")
+FOCUSED_FEATURES = ("irStagedExport", "irProofSelectorProjection",
+                    "irSaturationRefinement", "irFocusedSpecialization", "irPlanRetry")
 FEATURES = ("irGuardedCarriers", "irGuardedSections", "irIndexedInversion",
-            "irDependentTypingGuards", "irConstructorWitness",
-            "irStagedExport", "irProofSelectorProjection")
-FOCUSED_FEATURES = {"irStagedExport", "irProofSelectorProjection"}
+            "irDependentTypingGuards", "irConstructorWitness", *FOCUSED_FEATURES)
 TPTP_UNIT = re.compile(r"^(?:thf|tff|fof|cnf)\([^,]+,\s*([^,]+),", re.MULTILINE)
 
 LEAN_NAME = re.compile(r"[^\W\d][\w'!?′]*(?:\.[^\W\d][\w'!?′]*)*\Z")

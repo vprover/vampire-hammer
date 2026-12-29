@@ -139,11 +139,12 @@ def resolution (input : RuleInput) (info : ResolutionInfo) : MetaM (Option Expr)
   unless (input.parents.zip info.resolvedLiterals).all fun (parent, literal) =>
     parent.parent.name == literal.parent do
     return none
-  let substitutions := info.substitutions.map fun substitution =>
-    let bindings := substitution.bindings.map fun (var, term) =>
-      s!"{var} ↦ {MetadataTerm.toTptp term}"
-    s!"{substitution.parent}[{String.intercalate ", " bindings.toList}]"
-  trace[vampire.replay] "resolution {input.step.name}: {String.intercalate "; " substitutions.toList}"
+  if ← isTracingEnabledFor `vampire.replay then
+    let substitutions := info.substitutions.map fun substitution =>
+      let bindings := substitution.bindings.map fun (var, term) =>
+        s!"{var} ↦ {MetadataTerm.toTptp term}"
+      s!"{substitution.parent}[{String.intercalate ", " bindings.toList}]"
+    trace[vampire.replay] "resolution {input.step.name}: {String.intercalate "; " substitutions.toList}"
   listResolution input info
 
 /-- Reconstruct `forward_literal_rewriting`. Vampire matches the complement

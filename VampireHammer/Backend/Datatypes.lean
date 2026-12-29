@@ -150,17 +150,15 @@ def newCnfSkolemized (input : RuleInput) (inference : Inference) (info : NewCnfS
   if parent.clauseForm then return none
   let residual? ← if info.bindings.isEmpty then pure (some (parent.proof, ← inferType parent.proof))
     else withConfig (fun config => { config with zetaDelta := true }) do
-    let some prenexed ← BackendSkolemization.existsPrenex parent.proof parent.existentialVariables
+    let some result ← BackendSkolemization.skolemize parent.proof parent.existentialVariables
       | return none
-    let mut residual := prenexed.proof
+    let residual := result.proof
     let mut witnesses := #[]
-    for variableName in prenexed.variables do
+    for variableName in result.variables, witness in result.values do
       let some binding := info.bindings.find? (·.existentialVariable == variableName) | return none
       let some symbol := input.symbols.get? binding.symbol | return none
-      let some (witness, next) ← BackendSkolemization.chooseWitness residual | return none
       unless ← isDefEq witness symbol do return none
       witnesses := witnesses.push (witness, symbol)
-      residual := next
     -- State the instance over the Skolem symbols, which stay folded below.
     let mut type ← instantiateMVars (← inferType residual)
     for (witness, symbol) in witnesses.reverse do

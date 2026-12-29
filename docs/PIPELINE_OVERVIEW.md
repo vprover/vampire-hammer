@@ -18,12 +18,17 @@ flowchart LR
     Replay --> Kernel
 ```
 
-The renderings of a problem (the native one, a ground variant, and the
-first-order encoding of a higher-order problem) are searched concurrently; the
-first proof that replays is used and the other searches are cancelled. If the
-search fails, the goal may be split (`GoalDecomposition`) or proved under the
-assumption that a type is nonempty, with the empty case proved separately
-(`EmptyDomains`).
+A short focused search can precede the wide export. On the wide route,
+[iterative discovery](EXPORT.md#5-facts-over-the-ground-problem) uses operations
+exposed by definition alignment to specialize selected premises. Each new
+fact carries a Lean proof.
+
+With parallel search enabled and enough workers, the tactic races available
+renderings and can also try splitting the goal (`GoalDecomposition`).
+The first proof that replays wins. Sequential search shares a solver budget
+across attempts and can reserve time for splitting after the main attempt
+fails. For sorts whose inhabitation is unknown, the tactic can retry under a
+nonemptiness assumption and prove the empty case separately (`EmptyDomains`).
 
 Replay checks source facts and reconstructs derived nodes from their parents
 with the inference handlers of `Backend`. A successful external search closes

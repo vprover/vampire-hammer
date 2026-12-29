@@ -537,10 +537,18 @@ private def isAvatarLiteral (avatar : Std.HashSet String) : Raw → Bool
   | .sym n | .not (.sym n) => avatar.contains n
   | _ => false
 
-private def disjunctsOf : Raw → List Raw
-  | .chain .or members => members
-  | .conn .or a b => [a, b]
-  | raw => [raw]
+/-- Vampire groups the AVATAR tail, e.g. `(∀ X, C) | (¬spl1 | spl2)`.
+Expose every outer disjunct before separating the split atoms. Otherwise
+resolution and superposition see the quantified clause as one ground literal
+and lose the variables named by their substitutions. -/
+private partial def disjunctsOf (raw : Raw) : List Raw :=
+  go raw []
+where
+  go (node : Raw) (tail : List Raw) : List Raw :=
+    match node with
+    | .chain .or members => members.foldr go tail
+    | .conn .or a b => go a (go b tail)
+    | _ => node :: tail
 
 /-- Vampire prints a quantified A-clause as `(! [X̄] : C) | avatarLiterals`.
 Rewrite it to `! [X̄] : (C | avatarLiterals)`, right-associated, as the

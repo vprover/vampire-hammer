@@ -26,6 +26,8 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual({p.name for p in real}, runner.REAL_PROVER_FILES)
         self.assertIn(runner.PROJECT / "Tests/Backend/ClauseTests.lean", certificates)
         self.assertIn(runner.PROJECT / "Examples/CentralSquaresExample.lean", real)
+        self.assertIn(runner.PROJECT / "Tests/IR/PolymorphicDefinitionTests.lean", real)
+        self.assertIn(runner.PROJECT / "Tests/IR/UniverseErasureTests.lean", real)
         self.assertFalse(any("Exploratory" in p.parts for p in all_files))
         tests = set((runner.PROJECT / "Tests").rglob("*.lean"))
         fixtures = set((runner.PROJECT / "Tests/testdata/fixed-premises").rglob("*.lean"))
@@ -77,6 +79,7 @@ class RunnerTests(unittest.TestCase):
         modules = {test_id.split('.')[0] for test_id in runner.test_ids(runner.python_tests())}
         self.assertEqual(modules, {
             "test_run_tests", "test_benchmark_mathlib", "test_evaluate_premises", "test_clause_feedback",
+            "test_analyze_saturations",
         })
 
     def test_invalid_paths_and_ambiguous_basenames_are_rejected(self):

@@ -1,7 +1,7 @@
 import VampireHammer
 
 /-!
-The `grind` unfolding mode (`vampire.unfoldMode "grind"`, the default): only `[reducible]`
+The `grind` unfolding mode (`vampire.unfoldMode "grind"`): only `[reducible]`
 definitions are unfolded, in every fact; every other definition stays folded,
 and Lean's equation lemmas of the definitions the problem applies connect
 the folded and unfolded forms.

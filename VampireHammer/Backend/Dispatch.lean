@@ -287,7 +287,7 @@ def dispatch (input : RuleInput) (inference : Inference) :
     | "skolemize" | "skolemisation" =>
       let some info := inference.skolemization? | return none
       let some proof ← skolemize input info | return none
-      -- The witnesses are `Classical.choose` terms here and Skolem lets in the
+      -- The witnesses are choice terms here and Skolem lets in the
       -- target. Check their agreement with let unfolding enabled, then state
       -- the proof at the displayed target; other rules keep those lets folded.
       let some proof ← withConfig (fun config => { config with zetaDelta := true }) <|

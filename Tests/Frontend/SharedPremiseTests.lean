@@ -36,6 +36,8 @@ private def checkSource (fact : Lemma) : MetaM Unit := do
 
 -- None of the local proof hypotheses, including proposition-valued
 -- instances, was selected. Each statement must keep all of its guards.
+-- Test exact preservation before problem-wide rewriting of the statements.
+set_option vampire.unfoldMode "grind" in
 run_meta do
   forallTelescope (← getConstInfo ``mul_self_inj).type fun xs goal => do
     let plan : UnfoldingPlan.Plan := {}

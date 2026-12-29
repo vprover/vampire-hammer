@@ -79,9 +79,9 @@ private partial def projection? (domain type : Expr) (depth : Nat := 3) : MetaM 
         return some (← mkLambdaFVars #[x] (mkApp down value).headBeta)
     return none
 
-/-- Types bound in `e` by `∀`, `fun` or `∃`, or claimed inhabited
-(`Nonempty T`), that do not depend on bound variables. -/
-private def binderTypes (e : Expr) : Array Expr := Id.run do
+/-- Types bound in `e` by `∀`, `fun` or `∃`, or mentioned in
+`Nonempty T` or `IsEmpty T`, that do not depend on bound variables. -/
+def binderTypes (e : Expr) : Array Expr := Id.run do
   let mut found := #[]
   let mut pending := [e]
   while !pending.isEmpty do
@@ -90,7 +90,8 @@ private def binderTypes (e : Expr) : Array Expr := Id.run do
     let type? : Option Expr := match sub with
       | .forallE _ type _ _ | .lam _ type _ _ => some type
       | _ => if sub.isAppOfArity ``Exists 2 then some sub.appFn!.appArg!
-          else if sub.isAppOfArity ``Nonempty 1 then some sub.appArg! else none
+          else if sub.isAppOfArity ``Nonempty 1 || sub.isAppOfArity `IsEmpty 1 then
+            some sub.appArg! else none
     if let some type := type? then
       unless type.hasLooseBVars || found.contains type do found := found.push type
     pending := match sub with
@@ -104,7 +105,7 @@ private def binderTypes (e : Expr) : Array Expr := Id.run do
 
 /-- `∀ P, (∀ x, P x) = True` and `∀ P, (∃ x, P x) = False` for an empty
 `domain`, from `empty : domain → False`. -/
-private def emptinessEquations (domain empty : Expr) : MetaM (Array Expr) := do
+def emptinessEquations (domain empty : Expr) : MetaM (Array Expr) := do
   let .sort level ← whnf (← inferType domain) | return #[]
   let predicate ← mkArrow domain (mkSort .zero)
   withLocalDeclD `P predicate fun p => do
@@ -357,8 +358,17 @@ def closeEmpty (goal : MVarId) (type : Expr) (h : FVarId)
     -- `f : V ↪ W` and an inhabited `V`) refutes the assumption directly.
     let saved ← saveState
     let budget ← IO.mkRef 64
-    if let some value ← Export.Internal.localDomainWitness type
-        (← Export.Internal.localWitnessCandidates) budget 3 then
+    let mut candidates ← Export.Internal.localWitnessCandidates
+    -- Earlier nonempty assumptions may now supply the arguments of a
+    -- constructor of this indexed family. localDomainWitness checks the
+    -- result index and constructs every argument within the same budget.
+    if let .const name levels := type.getAppFn then
+      if let some (.inductInfo info) := (← getEnv).find? name then
+        if info.numIndices > 0 then
+          let params := type.getAppArgs.extract 0 info.numParams
+          for ctor in info.ctors.take 8 do
+            candidates := candidates.push (mkAppN (mkConst ctor levels) params)
+    if let some value ← Export.Internal.localDomainWitness type candidates budget 3 then
       let contradiction := mkApp (mkFVar h) (← mkAppM ``Nonempty.intro #[value])
       if ← isDefEq (← inferType contradiction) (mkConst ``False) then
         goal.assign (← mkFalseElim (← goal.getType) contradiction)
@@ -370,29 +380,55 @@ def closeEmpty (goal : MVarId) (type : Expr) (h : FVarId)
     -- Likewise the assumption `¬ Nonempty type`, once used.
     return some (← remaining.tryClear h)
 
+/-- Construct a proof of emptiness when there is positive evidence.
+Failure leaves the domain's inhabitation unknown. -/
+def emptyProof? (type : Expr) : MetaM (Option Expr) :=
+  withLocalDeclD `x type fun x => do
+    -- IsEmpty is supplied by mathlib; keep the core-only library usable.
+    if (← getEnv).contains `IsEmpty then
+      if let .some inst ← trySynthInstance (← mkAppM `IsEmpty #[type]) then
+        let proof ← mkAppOptM `IsEmpty.false #[some type, some inst, some x]
+        return some (← mkLambdaFVars #[x] proof)
+    -- Core-only environments lack IsEmpty. Eliminate any inductive
+    -- with no constructors, including types behind reducible aliases.
+    if let .const name _ := (← whnf type).getAppFn then
+      if let some (.inductInfo info) := (← getEnv).find? name then
+        if info.ctors.isEmpty then
+          let goal ← mkFreshExprMVar (mkConst ``False)
+          if (← goal.mvarId!.cases x.fvarId!).isEmpty then
+            return some (← mkLambdaFVars #[x] (← instantiateMVars goal))
+    let nonempty ← mkAppM ``Nonempty #[type]
+    let negative ← mkAppM ``Not #[nonempty]
+    let eliminate ← mkArrow type (mkConst ``False)
+    for decl in (← getLCtx) do
+      if decl.isImplementationDetail then continue
+      let saved ← saveState
+      if ← isDefEq decl.type eliminate then return some decl.toExpr
+      saved.restore
+      if ← isDefEq decl.type negative then
+        let proof := mkApp decl.toExpr (← mkAppM ``Nonempty.intro #[x])
+        return some (← mkLambdaFVars #[x] proof)
+      saved.restore
+    return none
+
+/-- A bounded contradiction attempt can also eliminate impossible indices.
+Keep only a closed derivation relative to the context that uses the new value.
+The caller supplies the heartbeat budget. -/
+def searchEmpty? (type : Expr) : MetaM (Option Expr) := do
+  if let some proof ← emptyProof? type then return some proof
+  withLocalDeclD `x type fun x => do
+    let goal ← mkFreshExprMVar (mkConst ``False)
+    unless ← goal.mvarId!.contradictionCore { searchFuel := 4 } do return none
+    let body ← instantiateMVars goal
+    if body.hasMVar || !body.containsFVar x.fvarId! then return none
+    return some (← mkLambdaFVars #[x] body)
+
 /-- A known-empty type is simplified directly, without asking the external
 prover for a contradiction under an inconsistent nonempty assumption. -/
 def simplifyKnownEmpty? (goal : MVarId) (type : Expr)
     (budget? : Option Export.SearchAllowance := none) : MetaM (Option (Option MVarId)) :=
   goal.withContext do
-    let empty? ← withLocalDeclD `x type fun x => do
-      -- IsEmpty is supplied by mathlib; keep the core-only library usable.
-      if (← getEnv).contains `IsEmpty then
-        if let .some inst ← trySynthInstance (← mkAppM `IsEmpty #[type]) then
-          let proof ← mkAppOptM `IsEmpty.false #[some type, some inst, some x]
-          return some (← mkLambdaFVars #[x] proof)
-      if type.isConstOf ``Empty then
-        return some (← mkLambdaFVars #[x] (← mkAppM ``Empty.elim #[x]))
-      let nonempty ← mkAppM ``Nonempty #[type]
-      let negative ← mkAppM ``Not #[nonempty]
-      for decl in (← getLCtx) do
-        if decl.isImplementationDetail then continue
-        let saved ← saveState
-        if ← isDefEq decl.type negative then
-          let proof := mkApp decl.toExpr (← mkAppM ``Nonempty.intro #[x])
-          return some (← mkLambdaFVars #[x] proof)
-        saved.restore
-      return none
+    let empty? ← emptyProof? type
     let some empty := empty? | return none
     return some (← simplifyEmpty goal type empty budget?)
 
@@ -453,10 +489,13 @@ def discharge (goal : MVarId) (type : Expr) (assumed : Expr)
     (budget? : Option Export.SearchAllowance := none) (inputs : Array Expr := #[])
     (preserve : Array Expr := #[]) :
     MetaM (Option MVarId) := goal.withContext do
-  -- The instance is a `let`-like application of the assumption; reduce it so
-  -- that an unused instance does not count as a use.
-  let proof ← Core.betaReduce (← instantiateMVars assumed)
+  -- Reduce the application introduced by `assume` for the Inhabited
+  -- instance. Normalizing the entire refutation here can duplicate shared
+  -- subproofs exponentially. A remaining occurrence conservatively triggers
+  -- the empty case.
+  let proof ← instantiateMVars assumed
   if let .lam _ _ body _ := proof then
+    let body := body.headBeta
     unless body.hasLooseBVars do
       trace[vampire] "The proof does not use the inhabitant of {type}"
       goal.assign body

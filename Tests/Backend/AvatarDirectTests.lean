@@ -102,3 +102,36 @@ example {α : Type} (P Q : α → Prop) (h : ∀ x y, P x ∨ Q y) :
   fail_if_success avatar_direct "wrong-assignment" using h
   fail_if_success avatar_direct "missing" using h
   avatar_direct "valid" using h
+
+elab "avatar_component " h:term " with_atom " atom:term : tactic => withMainContext do
+  let source ← Term.elabTerm h none
+  let split ← Term.elabTerm atom none
+  let target ← inferType source
+  let some proof ← Internal.toClauseForm source target 0 (some #[target])
+    | throwError "could not encode AVATAR definition"
+  let parent := { component "definition" #["X", "Y"] with
+    target, proof, clauseForm := true, clauseLiterals? := some #[target] }
+  let goal ← getMainGoal
+  let some result ← avatarComponentClause {
+    step := {
+      name := "child", binders := #[{ name := "Y" }, { name := "X" }],
+      parents := #[parent.parent], sourceFact? := none, inference? := none, clausePhase := true }
+    target := ← goal.getType, clauseLiterals? := none, parents := #[parent]
+    sourceProof? := none, sourceFVars := #[], symbols := {}, avatarAtoms? := some #[split] }
+    | throwError "direct AVATAR component rejected"
+  goal.assign result
+  replaceMainGoal []
+
+example {α β : Type} (P : α → β → Prop) (s : Prop) (h : s ↔ ∀ x y, P x y) :
+    ∀ y x, P x y ∨ ¬s := by
+  avatar_component h with_atom s
+
+example {α : Type} (P : α → α → Prop) (s : Prop) (h : s ↔ ∀ x y, P x y) :
+    ∀ y x, P x y ∨ ¬s := by
+  avatar_component h with_atom s
+
+example {α : Type} (P : α → α → Prop) (s : Prop) (h : s ↔ ∀ x y, P x y) :
+    ∀ _y x : α, P x x ∨ ¬s := by
+  fail_if_success avatar_component h with_atom s
+  intro _ x
+  exact (Classical.em s).imp_left fun hs => h.mp hs x x

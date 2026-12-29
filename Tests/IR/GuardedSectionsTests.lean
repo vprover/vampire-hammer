@@ -19,7 +19,7 @@ private def checkSectionExport (fact connective : String) (exportProblem : Tacti
     (← Core.getMessageLog).toList.mapM (·.data.toString)
   finally
     Core.setMessageLog previous
-  let some rendered := output.find? (·.startsWith "th0:\n")
+  let some rendered := output.find? (fun msg => msg.startsWith "th0:\n" || msg.startsWith "th1:\n")
     | throwError "expected native higher-order export"
   let some line := (rendered.splitOn "\n").find? fun line =>
       let head := (line.splitOn ",").head!
@@ -95,9 +95,19 @@ theorem guardedSectionNamedFamily {A : Type u} (f : (i : Bool) → guardedBitFib
 -- an inhabitant of its total space.
 example (B : Bool → Type) (b : B false) (empty : B true → False) : Nonempty (PSigma B) := by
   have noSection : ∀ f : (i : Bool) → B i, False := fun f => empty (f true)
-  run_tac checkSectionExport "noSection" "=>" do
-    let noSection ← `(irFact| $(mkIdent `noSection):ident)
-    evalTactic (← `(tactic| vampire_export only [$noSection]))
+  -- noSection itself certifies emptiness. Export must omit the vacuous
+  -- axiom even though it can express this binder using a guarded section.
+  run_tac
+    let previous ← Core.getMessageLog
+    Core.setMessageLog {}
+    try
+      let noSection ← `(irFact| $(mkIdent `noSection):ident)
+      withoutRecover <| evalTactic (← `(tactic| vampire_export only [$noSection]))
+      let output ← (← Core.getMessageLog).toList.mapM (·.data.toString)
+      unless output.any (fun msg => msg.contains "negated_conjecture" && !msg.contains "_noSection") do
+        throwError "expected the vacuous section premise to be omitted"
+    finally
+      Core.setMessageLog previous
   fail_if_success have : False := by vampire only [noSection]
   exact ⟨⟨false, b⟩⟩
 

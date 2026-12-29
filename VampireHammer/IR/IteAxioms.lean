@@ -99,11 +99,14 @@ def Problem.withIteAxioms (p : Problem) : MetaM Problem := do
   let facts := p.facts.map fun fact => { fact with body := fact.body.replaceIte c }
   -- One schematic pair for polymorphic problems, otherwise one pair per
   -- ground type at which a conditional occurs.
-  let instances : Array (Array (Name × Expr) × Ty) :=
-    if p.facts.any (·.tyParams.size > 0) then #[(#[(`α, mkSort Level.one)], .var 0)]
+  let instances : Array (Array (Name × Expr) × Ty) ←
+    if p.facts.any (·.tyParams.size > 0) then do
+      -- if_pos and if_neg apply at the universe of the conditional's result.
+      let level := Level.param (← mkFreshId)
+      pure #[(#[(`α, mkSort level)], .var 0)]
     else
       let types := p.facts.foldl (fun acc fact => acc ++ fact.body.iteTypes) #[]
-      types.foldl (fun acc τ => if acc.any (·.2 == τ) then acc else acc.push (#[], τ)) #[]
+      pure <| types.foldl (fun acc τ => if acc.any (·.2 == τ) then acc else acc.push (#[], τ)) #[]
   let mut axioms := #[]
   for (tyParams, τ) in instances do
     axioms := axioms.push (← iteAxiom sig c tyParams τ true)

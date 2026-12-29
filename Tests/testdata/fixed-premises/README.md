@@ -31,8 +31,8 @@ outer `--deadline`. By default the runner uses 75% of the wall deadline,
 rounded down to at least one second.
 
 Use `--focused-search` to include the normal focused route. The runner
-then compares staging and proof-selector projection individually, keeping
-focused search enabled for both comparisons. Use
+then compares staging, proof-selector projection and saturation refinement
+individually, keeping focused search enabled for each comparison. Use
 `--disable irConstructorWitness` to test the effect of rewriting the goal
 with a selected constructor witness. Give the search more than one
 second so the tactic can enter the focused route. For example, the following
@@ -67,6 +67,128 @@ python3 Tests/evaluate-premises.py Tests/testdata/fixed-premises/Worklist.lean \
   --no-ablations --reference --deadline 5
 ```
 
+## Polymorphic export
+
+The [five declarations](polymorphic-declarations.json) exercise the
+focused TH1 retry, native search and mixed-universe replay. Compare the
+two configurations with the same search budget and premise lists.
+
+```sh
+python3 Tests/evaluate-premises.py --mathlib --focused-search --mode worklist \
+  --declarations Tests/testdata/fixed-premises/polymorphic-declarations.json \
+  --search-seconds 2 --deadline 25 --no-ablations
+python3 Tests/evaluate-premises.py --mathlib --focused-search --mode worklist \
+  --declarations Tests/testdata/fixed-premises/polymorphic-declarations.json \
+  --search-seconds 2 --deadline 25 --no-ablations --disable irFocusedSpecialization
+```
+
+Check `kernel_success` and the search routes in `phases`. A successful
+TF1 refutation can still need a separate TF0 proof. These are development
+examples selected for coverage. Timing and the winning route can vary.
+
+### How the retry was selected
+
+In a historical panel of 1,737 fixed-premise declarations, 425 of 499
+search-only misses began with a TH1 timeout. Of 882 proof timeouts,
+605 had a Vampire process open at the deadline. The panel was selected
+from earlier regressions and includes successful controls.
+
+A separate rendering experiment sampled 400 distinct modules from
+that panel, split equally into development and comparison sets. Each
+half targeted 154 historical TH1 and 46 TF1 inputs, including 68 previous
+successes. It used the theorem type, local hypotheses and at most ten
+named premises. All three primary exports were available on 197 and 195
+goals respectively. The table counts standalone Vampire refutations on
+the subset where native focused TH1 timed out, using one 100 ms strategy
+per input. Each alternative used its first-order encoding when available
+and its native rendering otherwise.
+
+| Export before fixing lambda lifting | Development (122 timeouts) | Separate modules (137 timeouts) |
+| --- | ---: | ---: |
+| Original premises in first-order form | 12 | 12 |
+| Plan-based unfolding | 15 | 14 |
+| Instance specialization | 33 | 24 |
+
+Fixing lambda lifting made first-order export available on 30 of 30
+previously unencodable specialized problems in development and 28 of 32
+in the separate modules. Counting **only** specialized first-order
+refutations after the fixes gives 37 of 122 and 31 of 137, across 13
+and 12 top-level Mathlib areas respectively. Some uses of `Prop` as a
+type argument still prevent TF1 encoding. These short solver probes
+measure representation coverage. Only the source replay and fixed-premise
+tests check proofs in Lean.
+
+## Unfolding after a timeout
+
+The [plan examples](plan-declarations.json) use list operations, ordinals,
+multisets and geometry. Inspect `phases` for `unfolding plan route` as
+well as `kernel_success`. These cases were selected for diagnosis from
+the comparison panel. Other routes may also solve them.
+
+```sh
+python3 Tests/evaluate-premises.py --mathlib --focused-search --mode worklist \
+  --declarations Tests/testdata/fixed-premises/plan-declarations.json \
+  --search-seconds 5 --deadline 35 --no-ablations
+python3 Tests/evaluate-premises.py --mathlib --focused-search --mode worklist \
+  --declarations Tests/testdata/fixed-premises/plan-declarations.json \
+  --search-seconds 5 --deadline 35 --no-ablations --disable irPlanRetry
+```
+
+## Saturation refinement
+
+The two development regressions in `saturation-declarations.json` cover
+a folded existential in measure theory and a guard in graph theory.
+Compare with the same premises and focused search enabled in both runs.
+
+```sh
+python3 Tests/evaluate-premises.py --mathlib --focused-search --mode worklist \
+  --declarations Tests/testdata/fixed-premises/saturation-declarations.json \
+  --search-seconds 2 --deadline 30 --no-ablations
+python3 Tests/evaluate-premises.py --mathlib --focused-search --mode worklist \
+  --declarations Tests/testdata/fixed-premises/saturation-declarations.json \
+  --search-seconds 2 --deadline 30 --no-ablations --disable irSaturationRefinement
+```
+
+To measure how often the structural clue occurs in prior runs, pass one
+or more archived solver logs in a consistent order. Omit `--comparison`
+to run without outcome labels.
+
+```sh
+python3 Tests/analyze-saturations.py path/to/*solver-stdout.tgz \
+  --comparison path/to/comparison-search10.tsv
+```
+
+The analyzer counts each theorem once. `short_clause` means that at least
+one complete saturation block has a short goal clause containing a
+symbol of the form `c23_name`. `first_short_clause` checks only the first
+complete block seen per theorem, so repeated queries cannot increase
+that count. `alias_new_token` counts theorems where a short goal clause
+reaches additional symbols through ground naming axioms in the same block.
+`short_with_aliases` is combined coverage and `alias_only` counts theorems
+with no direct short-clause tokens across the saved runs.
+The comparison labels are joined after extracting the features. The
+leave-one-domain-out range recomputes coverage with each top-level Mathlib
+area omitted in turn.
+
+Across eight archived sequential and CNF/Skolem runs, 60,121 complete
+blocks covered 2,558 theorems from 1,531 modules. The first complete block
+had this clue for 1,549 theorems (60.6%). Considering any complete block
+gave 2,037 (79.6%), with 79.0–80.2% coverage when omitting one area at a
+time. These are upper bounds on available hints in the saved output.
+A usable equation also needs a match in the current rendering, a suitable
+Lean reduction and a checked proof. Solve rates require separate replays.
+
+In a local replay with a ten-second limit and fixed premises, checked
+proofs rose from 9 to 11 across 18 goals in 15 modules. Both new proofs
+cited a generated equivalence. Disabling only `irSaturationRefinement`
+reproduced both failures. These examples
+informed the design. In a separate sample of 37 modules chosen for a
+short negative goal clause, four outcomes changed on the first pass.
+On paired repeats, both builds solved three of those goals. Only the
+revised build consistently proved the fourth, `isAlgebraic_zero`, by
+leaving time for ground replay of an existing refinement. No new
+equation was involved in that proof.
+
 ## Definitional inverse follow-up
 
 The archived Mathlib comparison checked 49 of 176 goals on the original
@@ -97,10 +219,23 @@ ablation. Under that broader switch, `List.Vector.tail_ofFn`,
 `DFinsupp.comapDomain_zero` and `DFinsupp.erase_same` did not. Both DFinsupp
 proofs replayed with only inverses disabled.
 
-The current pass tests ordered pairs of up to 32 observed unary functions.
-A proposed first pass would prioritize compositions `g (f x)` already
-present in the facts. The broader fallback would share one heartbeat budget
-across the remaining pairs.
+The current pass prioritizes compositions `g (f x)` already present in
+the facts. It shares a single budget across discovery, observed pairs,
+projection checks and the remaining pairs of up to 32 unary functions.
+[Regression tests](../../IR/DefinitionalInverseTests.lean) exercise a
+composition after 32 unrelated functions, separate applications, polymorphic
+functions and a composition that fails the cancellation check.
+
+In a new comparison on 176 declarations across nine modules, the revised
+exporter and `02b98f9` proved the same 84 goals.
+The two-second searches had focused search disabled. Neither build hit
+the 24-second wall deadline. In 164 cases all attempted prover inputs
+were byte-identical. With varying concurrent load the median paired ratio
+of total export times was 1.36. A separate check timed both inverse passes
+in alternating order on the same 65 inputs from 18 declarations. The
+revised pass took 15% longer at the median in that interpreted Lean run.
+In a stress case with 38 unrelated unary functions before a cancellation,
+only the revised pass supplied the needed inverse and replayed the proof.
 
 The following fixture exercises a checked inverse fact. Save it as
 `InverseProbe.lean` and run both commands from a built checkout.

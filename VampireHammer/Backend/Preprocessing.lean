@@ -33,10 +33,8 @@ private def matchesSkolemWitness (witness symbol : Expr) : MetaM Bool := do
     unless xs.all (args.contains ·) do return false
     isDefEq witness (body.getBoundedAppFn xs.size)
 
-/-- Adapt the parser/replay structures to the independent Skolemization
-backend.  The actual `Classical.choose_spec` proof lives in
-`Backend_Skolemization.lean`; this wrapper only enforces the common replay
-phase conditions and supplies the decoded metadata. -/
+/-- Check each certified symbol against its witness and check the whole
+displayed formula after unfolding the local definitions. -/
 def skolemize (input : RuleInput) (info : SkolemizationInfo) :
     MetaM (Option Expr) := withConfig (fun config => { config with zetaDelta := true }) do
   unless input.sourceProof?.isNone && input.parents.size == 1 &&
@@ -45,22 +43,18 @@ def skolemize (input : RuleInput) (info : SkolemizationInfo) :
   let some parent := input.parents[0]? | return none
   unless !parent.clauseForm && parent.existentialVariables.size == info.bindings.size do
     return none
-  let some prenexed ← BackendSkolemization.existsPrenex parent.proof parent.existentialVariables
+  let checkResult (result : BackendSkolemization.SkolemResult) : MetaM (Option Expr) := do
+    for name in result.variables, witness in result.values do
+      let some binding := info.bindings.find? (·.existentialVariable == name) | return none
+      let some symbol := input.symbols.get? binding.symbol | return none
+      unless ← matchesSkolemWitness witness symbol do return none
+    BackendSkolemization.finish input.target result.proof
+  if let some result ← BackendSkolemization.epsilonSkolemize parent.proof parent.existentialVariables then
+    if let some proof ← checkResult result then return some proof
+  -- Older certificates can already have symbols bound by prenex choice.
+  let some result ← BackendSkolemization.prenexSkolemize parent.proof parent.existentialVariables
     | return none
-  let bindings? := prenexed.variables.mapM fun variableName =>
-    info.bindings.find? (·.existentialVariable == variableName)
-  let some bindings := bindings? | return none
-  let mut residual := prenexed.proof
-  for binding in bindings do
-    let some symbol := input.symbols.get? binding.symbol | return none
-    let some (witness, nextResidual) ← BackendSkolemization.chooseWitness residual
-      | return none
-    -- `Replay` has introduced the local `let` named by `binding.symbol`.
-    -- Checking definitional equality here verifies that this particular
-    -- prenex witness, rather than an annotation position, supplies it.
-    unless ← matchesSkolemWitness witness symbol do return none
-    residual := nextResidual
-  BackendSkolemization.finish input.target residual
+  checkResult result
 
 /-- Reuse a preprocessing parent when the displayed conclusion is unchanged.
 

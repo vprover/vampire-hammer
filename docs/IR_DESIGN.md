@@ -106,22 +106,17 @@ replayed polymorphically. For a problem whose sorts span several universes
 (nearly every Mathlib theorem: `G : Type u`, with `ℕ` and `ℤ` brought in by
 `nsmul`/`zsmul`), universes are *left out* of the export:
 
-* **Export.** A universe-polymorphic fact (each type parameter ranges over
-  `Sort (… u)` for its own level parameter `u`, `Fact.universeFree`) stays
-  polymorphic: Vampire may use it at types of any universes, and so may Lean.
-  A fact whose type parameters cannot be instantiated independently (a fixed
-  universe, as in a hypothesis `∀ β : Type, …`, or a level shared by two
-  parameters, `{α β : Type u}`) is made ground first, at the types it meets.
-* **Search.** Vampire searches the universe-free TF1 problem and chooses the
-  instances itself.
-* **Ground proof.** A TF1 proof step used at types of different universes has
-  no Lean counterpart (a local cannot be universe-polymorphic). The ground
-  occurrences of the proof are exactly the instances it uses. The problem is
-  made ground at those (`Problem.monomorphize` with `extraGround`), proved
-  again in TF0/TH0, and that ground proof is replayed. The second search
-  only has to find the same proof at known instances. Transforming the TF1
-  proof itself into a ground one would avoid it, but would have to rewrite
-  every certificate term (symbol names, type arguments, substitutions).
+* **Export.** By default even facts with fixed or shared levels keep their
+  type parameters. With `vampire.irEraseUniverses false`, only facts whose
+  type parameters have independent, freely instantiable levels
+  (`Fact.universeFree`) remain polymorphic in mixed-universe search.
+* **Search.** Vampire can choose type arguments that violate the original
+  universe constraints. Its refutation guides the next search.
+* **Ground proof.** Grounding matches type expressions against occurrences
+  in the problem and proof. Lean infers levels jointly for all the type
+  arguments of each candidate application and skips incompatible candidates.
+  The resulting TF0/TH0 problem must yield a proof that replays in Lean.
+  Direct polymorphic replay also checks each argument against its binder.
 
 The ground problem (instances guessed by matching before the search) races
 against the universe-free TF1 problem as a second variant, with the
@@ -445,6 +440,26 @@ negations. They are proved by `of_decide_eq_true rfl` (or `…_false`), and a
 comparison whose decision does not evaluate to a Boolean constant (on `ℝ`,
 say) is left out. The evaluation runs under a small heartbeat budget.
 
+### Definition discovery
+
+`IR/Instances.lean` remains the import for the `Instances` API.
+`IR/InstanceBinders.lean` defines the source representation and shared
+binder analysis. `IR/InstanceUnfolding.lean` handles class operations and
+set membership. `IR/DefinitionDiscovery.lean` builds checked equations,
+including those under polymorphic premise binders.
+
+`IR/Alignment.lean` defines the alignment context shared across variants. It
+discovers equations separately for each variant so that each equation
+uses that variant's signature. The wide pass considers polymorphic
+premises in addition to the ground observations. Both routes preserve
+the order in which equations are discovered.
+
+On the wide route in equations mode, `AlignmentContext.iterate` follows
+alignment with [iterative discovery](EXPORT.md#5-facts-over-the-ground-problem).
+The worklist in [Discovery.lean](../VampireHammer/IR/Discovery.lean)
+uses newly exposed operations to specialize selected premises. Checked
+instances, equations and unfolded copies can trigger further matches.
+
 ### Definitional facts over the ground problem
 
 The prover does not see definitional unfoldings either. Over the ground facts
@@ -594,12 +609,20 @@ An encoded fact interprets to a term definitionally equal (by β) to its
 source, and the new axioms are proved by `rfl` and `funext`, so replay is
 unchanged. The native rendering and the encoding race (see Search);
 `vampire.irEncodingFirst` puts the encoding first when they run in order.
-A problem whose types use `$o` elsewhere as a type argument (`List Prop`)
-has no TF1 encoding.
+
+TF1 cannot use `$o` as a type argument. If ordinary encoding or rendering
+fails and the problem uses propositions as data, a bounded fallback
+(`Encoding.encodeWithPropSort`) introduces the sort `Truth` for data
+positions. The bridges `pack` and `holds` both interpret as the identity
+on `Prop`. Lean proves both round trips by reflexivity and checks the
+interpretation of every converted input against the original.
+See the [proposition encoding tests](../Tests/IR/PropSortEncodingTests.lean).
 
 ## Goal handling
 
-`IR/Frontend` drives a call in this order (`proveMainGoal`):
+`IR/Frontend` can prove a goal directly from the selected premises,
+including before introduction when an explicit rule matches the whole
+target. The remaining search in `proveMainGoal` has four parts.
 
 1. **Goal preparation.** `GoalPreparation.introduceFirstOrderGoal` introduces
    the goal's binders and applies function extensionality. It consults the
@@ -611,16 +634,21 @@ has no TF1 encoding.
 2. **Refutation.** The prepared goal is negated and refuted
    (`refuteMainGoal`).
 3. **Deferred inhabitants.** If the refutation fails and some ground sort of
-   any of the attempted renderings has no inhabitant evidence
-   (`Replay.missingSorts`), and `vampire.deferInhabitants`
-   is set, an element of each such type is assumed (`EmptyDomains.assume`) and
+   an attempted rendering has no inhabitant evidence, a bounded search
+   checks for a proof of emptiness. Before export, `simplifyEmptySources`
+   rewrites quantifiers over proven empty domains. Rendering also drops
+   vacuous universal axioms exposed by specialization. Failure to find a
+   witness alone never establishes emptiness. If `vampire.deferInhabitants`
+   is set, `Replay.assumptionCandidates` excludes known empty sorts and
+   `EmptyDomains.assume` introduces inhabitants for up to four others, and
    the refutation is retried. The empty case is then discharged
    (`EmptyDomains.discharge`), and each remaining branch is proved
    recursively. Up to depth 4.
-4. **Decomposition.** If that still fails and `vampire.decomposeGoals` is set,
-   the goal is split into its constructor fields (`GoalDecomposition.split?`)
-   or by an `@[ext]` lemma (`extensionality?`), and each branch is proved
-   recursively. Up to depth 2.
+4. **Decomposition.** With `vampire.decomposeGoals` enabled, the tactic can
+   split the goal into constructor fields (`GoalDecomposition.split?`) or
+   apply an `@[ext]` lemma (`extensionality?`) and prove each branch
+   recursively, up to depth 2. This can race the main attempt when parallel
+   workers are available. Sequential search tries it after refutation fails.
 
 When the domain is empty, `EmptyDomains` can prove equality between any
 two ordinary functions on it by function extensionality. For a
@@ -755,8 +783,13 @@ options forced in every worker.
   is rendered only if it occurs on its own. Replay's resolver therefore does
   not interpret type arguments (`Resolver.typeArgs`), which would need `α`.
 * **Skolem functions.** A Skolem function is bound by `let` at its `skolemize`
-  step, to `Classical.choose` of the prenexed parent. Its type is inferred
-  from the parent: the enclosing universal variables (type parameters first)
+  step. Replay first tries `Classical.epsilon` on the existential
+  predicate in its original scope. The local function abstracts the
+  surrounding variables and requires a nonempty result sort. Replay
+  checks the instantiated conclusion and can fall back to
+  `Classical.choose` on a prenexed parent. See the
+  [epsilon tests](../Tests/Backend/SkolemEpsilonTests.lean).
+  Its type is inferred from the parent: the enclosing universal variables (type parameters first)
   are its arguments, and the existential variable's type is its codomain.
   Vampire's declaration only serves as a cross-check. In a higher-order
   proof the formula can apply `sK` to `X1` then `X0` even when the

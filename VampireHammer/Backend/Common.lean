@@ -282,7 +282,8 @@ partial def toClauseForm (proof rawType : Expr) (binderCount : Nat)
     let literals ← match decodedLiterals? with
       | some literals => pure literals
       | none => flattenClause rawType
-    let proofType ← whnf (← inferType proof)
+    -- Keep Clause.Holds visible to clauseView for equality reorientation.
+    let proofType ← inferType proof
     let (firstOrder, avatar) := if asAClause then splitAClauseLiterals atoms literals
       else (literals, #[])
     let expected ← if asAClause then aClauseType firstOrder avatar else holdsType literals

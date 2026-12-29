@@ -6,11 +6,7 @@ namespace SkolemPermutationTests
 
 -- The certificate lists X0, X1. The higher-order step applies sK to X1, X0.
 -- Go through the replay handler so that no fallback can hide a failure.
-private def replayPermutation (p h : Expr) : MetaM (Expr × Expr) := do
-  let some prenex ← BackendSkolemization.existsPrenex h #["X2"]
-    | throwError "expected a prenex witness"
-  let some (witness, _) ← BackendSkolemization.chooseWitness prenex.proof
-    | throwError "expected a Skolem function"
+private def replayPermutation (p h witness : Expr) : MetaM (Expr × Expr) := do
   forallBoundedTelescope (← inferType witness) (some 2) fun xs _ => do
     let x := xs[0]!
     let y := xs[1]!
@@ -38,7 +34,15 @@ private def replayPermutation (p h : Expr) : MetaM (Expr × Expr) := do
       return (witness, ← mkLetFVars #[sk] result)
 
 private def useReplayedProof : TacticM Unit := withMainContext do
-  let (fn, proof) ← replayPermutation (← getFVarFromUserName `p) (← getFVarFromUserName `_h)
+  let p ← getFVarFromUserName `p
+  let h ← getFVarFromUserName `_h
+  -- Check both the old bindings and the epsilon functions used by IR replay.
+  let some prenex ← BackendSkolemization.prenexSkolemize h #["X2"]
+    | throwError "expected a prenex witness"
+  discard <| replayPermutation p h prenex.values[0]!
+  let some result ← BackendSkolemization.epsilonSkolemize h #["X2"]
+    | throwError "expected an epsilon function"
+  let (fn, proof) ← replayPermutation p h result.values[0]!
   let .app _ pred ← getMainTarget | throwError "expected existential goal"
   closeMainGoal `useReplayedProof (← mkAppOptM ``Exists.intro #[none, pred, fn, proof])
 
@@ -51,3 +55,26 @@ example (p : Nat → Nat → Nat → Prop) (_h : ∀ x y, ∃ z, p x y z) :
   run_tac useReplayedProof
 
 end SkolemPermutationTests
+
+-- NewCNF clauses must use the same local choice as ordinary Skolem steps.
+example (p : Nat → Prop) (_h : ∃ n, p n) : p (Classical.epsilon p) := by
+  run_tac
+    let h ← getFVarFromUserName `_h
+    let p ← getFVarFromUserName `p
+    let value ← mkAppM ``Classical.epsilon #[p]
+    let proof ← withLetDecl `sK (mkConst ``Nat) value fun sk => do
+      let parent : ParentProof := {
+        parent := ⟨"f0"⟩, binders := #[], existentialVariables := #["X"], componentBinders := #[]
+        target := ← inferType h, clauseForm := false, clauseLiterals? := none
+        cnfCandidates := pure none, proof := h }
+      let inference : Inference := { rule := "cnf_transformation", info := #[], parents := #[parent.parent] }
+      let input : RuleInput := {
+        step := { name := "f1", binders := #[], parents := #[parent.parent]
+                  sourceFact? := none, inference? := some inference }
+        target := mkApp p sk, parents := #[parent], sourceProof? := none, clauseLiterals? := none
+        sourceFVars := #[], symbols := ({} : Std.HashMap String Expr).insert "sK" sk }
+      let some result ← newCnfSkolemized input inference {
+        bindings := #[⟨"X", "sK", #[]⟩], introduced := #["sK"] }
+        | throwError "NewCNF epsilon witness rejected"
+      mkLetFVars #[sk] result
+    closeMainGoal `newCnfEpsilon proof

@@ -52,6 +52,11 @@ renderings concurrently and uses the first proof that replays. Sequential
 searches share the default 10-second solver allowance. Concurrent searches
 can each use the remaining allowance. Translation and reconstruction use
 Lean's heartbeat budget.
+By default, the exporter plans unfolding across the goal and premises.
+On the wide route, iterative discovery uses newly exposed operations to
+specialize selected premises and revisit the unfolding plan. To restore
+the previous settings, use `set_option vampire.unfoldMode "grind"` and
+`set_option vampire.irIterativeDiscovery false`.
 See [tactic options](docs/TACTIC_OPTIONS.md) for configuration.
 
 When a focused export is expensive, the tactic can send Vampire a smaller

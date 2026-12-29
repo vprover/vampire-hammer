@@ -1,11 +1,11 @@
 # Higher-order support
 
 A problem with functions as values, lambdas or quantifiers over functions is
-exported as THF (TH0, or TH1 when it is polymorphic). Its first-order encoding
-(applications through `app`, lifted lambdas, extensionality axioms) is
-searched concurrently as TF0/TF1; see the first-order encoding section of the
-[IR design](IR_DESIGN.md). `vampire.irEncoding` and `vampire.irEncodingFirst`
-control the encoding, and `vampire_export` logs every rendering.
+typically exported as THF (TH0, or TH1 when it is polymorphic).
+With `vampire.irEncoding` enabled, the tactic also tries to produce a
+[first-order encoding](IR_DESIGN.md#first-order-encoding) in TF0 or TF1.
+It can race the two renderings when parallel workers are available.
+Use `vampire_export` to inspect the available renderings.
 
 Replay supports certified substitutions, constrained equality inferences,
 extensionality, Boolean rules, quantified proxies and selected choice axioms.

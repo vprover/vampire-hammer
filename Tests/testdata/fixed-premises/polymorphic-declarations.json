@@ -1,0 +1,62 @@
+[
+  {
+    "module": "Mathlib.SetTheory.Ordinal.Family",
+    "target": "Ordinal.lift_card_sInf_compl_le",
+    "premises": [
+      "Cardinal.mk_Iio_ordinal",
+      "Cardinal.mk_le_mk_of_subset",
+      "Set.not_notMem",
+      "notMem_of_lt_csInf'"
+    ]
+  },
+  {
+    "module": "Mathlib.Order.LiminfLimsup",
+    "target": "Filter.limsup_nat_add",
+    "premises": [
+      "Filter.limsup.eq_1",
+      "Filter.map_add_atTop_eq_nat",
+      "Filter.map_map",
+      "Function.comp_def"
+    ]
+  },
+  {
+    "module": "Mathlib.Logic.Equiv.PartialEquiv",
+    "target": "PartialEquiv.IsImage.symm_eq_on_of_inter_eq_of_eqOn",
+    "premises": [
+      "PartialEquiv.IsImage.image_eq",
+      "PartialEquiv.left_inv"
+    ],
+    "locals": [
+      "h",
+      "hs",
+      "heq"
+    ]
+  },
+  {
+    "module": "Mathlib.Algebra.Order.Sub.Basic",
+    "target": "AddLECancellable.tsub_le_tsub_iff_left",
+    "premises": [
+      "AddLECancellable.add_tsub_assoc_of_le",
+      "AddLECancellable.le_tsub_iff_right",
+      "CanonicallyOrderedAdd.toAddLeftMono",
+      "CanonicallyOrderedAdd.toExistsAddOfLE",
+      "LE.le.trans",
+      "add_comm",
+      "le_add_self",
+      "tsub_le_iff_left",
+      "tsub_le_tsub_left"
+    ],
+    "locals": [
+      "ha",
+      "hc",
+      "h"
+    ]
+  },
+  {
+    "module": "Mathlib.Order.CompleteLattice.Lemmas",
+    "target": "ULift.up_iSup",
+    "premises": [
+      "ULift.down_iSup"
+    ]
+  }
+]

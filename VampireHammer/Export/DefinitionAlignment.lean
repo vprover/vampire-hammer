@@ -84,86 +84,121 @@ def alignDefinitions (facts : Array Lemma) (p : Plan := {}) : MetaM (Array Lemma
       return .continue e)
   return (← equations.get) ++ (← p.instantiatedCopies facts).extract 0 maxCopies
 
-/-- Closed unary functions `f : α → β` applied in the facts. -/
-private def unaryFunctions (facts : Array Lemma) : MetaM (Array Expr) := do
-  let original ← getLCtx
-  let found ← IO.mkRef (#[] : Array Expr)
+private structure Unary where
+  fn : Expr
+  domain : Expr
+  codomain : Expr
+
+/-- The function itself must be closed over any surrounding quantifiers.
+Its argument may be a bound variable. -/
+private def unary? (fn : Expr) : MetaM (Option Unary) := do
+  let .forallE _ domain codomain _ ← whnfR (← inferType fn) | return none
+  if codomain.hasLooseBVars || (← isProp domain) then return none
+  if let .sort level ← whnfD codomain then
+    if (← instantiateLevelMVars level).isAlwaysZero then return none
+  return some { fn, domain, codomain }
+
+/-- Check each signature once. Give the functions in written compositions
+first claim on the finite candidate list, even after many unrelated facts.
+Syntactic type equality here is only a priority hint. The general pass
+below still checks definitionally equal types. -/
+private def unaryFunctions (facts : Array Lemma) :
+    MetaM (Array Unary × Std.HashSet (Expr × Expr)) := do
+  let cache ← IO.mkRef ({} : Std.HashMap Expr (Option Unary))
+  let lookup (fn : Expr) : MetaM (Option Unary) := do
+    if fn.hasLooseBVars then return none
+    if let some hit := (← cache.get)[fn]? then return hit
+    let result ← try unary? fn catch _ => pure none
+    cache.modify (·.insert fn result)
+    return result
+  let ordinary ← IO.mkRef (#[] : Array Unary)
+  let priority ← IO.mkRef (#[] : Array Unary)
+  let observed ← IO.mkRef ({} : Std.HashSet (Expr × Expr))
+  let remember (ref : IO.Ref (Array Unary)) (f : Unary) : MetaM Unit := do
+    if (← ref.get).size < maxFunctions && !(← ref.get).any (·.fn == f.fn) then
+      ref.modify (·.push f)
   for fact in facts do
-    let _ ← Meta.transform fact.type (pre := fun e => do
-      if (← found.get).size >= maxFunctions then return .done e
-      let .app function _ := e | return .continue e
-      if function.hasAnyFVar (fun id => !original.contains id) || (← found.get).contains function then
-        return .continue e
-      let type ← try whnfR (← inferType function) catch _ => return .continue e
-      if let .forallE _ domain codomain _ := type then
-        if !codomain.hasLooseBVars && !(← isProp domain) && !(← isProp e) then
-          found.modify (·.push function)
-      return .continue e)
-  found.get
+    if (← priority.get).size >= maxFunctions then break
+    -- Visit applications with their full argument lists. Visiting the
+    -- curried prefixes as well would fill the slots with partial uses of
+    -- ordinary binary operators and logical constants.
+    let _ ← Core.transform fact.type (pre := fun e => do
+      let .app fn arg := e | return .continue
+      let arg := arg.consumeMData
+      if !arg.isApp && (← ordinary.get).size >= maxFunctions then return .continue
+      let some g ← lookup fn | return .continue
+      remember ordinary g
+      let .app inner _ := arg | return .continue
+      let some f ← lookup inner | return .continue
+      unless f.domain == g.codomain do return .continue
+      observed.modify (·.insert (f.fn, g.fn))
+      remember priority f
+      remember priority g
+      return .continue)
+  for f in ← ordinary.get do remember priority f
+  return (← priority.get, ← observed.get)
 
 /-- `∀ x y, f x = f y → x = y` when `f` is, up to unfolding, the projection of
 a structure with a single field: `x` is `⟨f x⟩` by structure eta, so the
 constructor is a left inverse even when it does not occur in the problem
 (`Quiver.Hom.unmop`, `Opposite.unop`, `Multiplicative.toAdd`). -/
-private def projectionInjectivity? (f : Expr) : MetaM (Option Lemma) := do
-  let saved ← saveState
-  -- `try` does not catch the heartbeat limit.
-  tryCatchRuntimeEx (withMaxHeartbeats 2000 <| withNewMCtxDepth do
-      let .forallE _ domain _ _ ← whnfR (← inferType f) | return none
-      let structureType ← whnf domain
-      let .const structureName levels := structureType.getAppFn | return none
-      let env ← getEnv
-      let some info := getStructureInfo? env structureName | return none
-      unless info.fieldNames.size == 1 && !(← isClass? structureType).isSome do return none
-      let some (.inductInfo inductiveInfo) := env.find? structureName | return none
-      let [constructor] := inductiveInfo.ctors | return none
-      let parameters := structureType.getAppArgs.extract 0 inductiveInfo.numParams
-      let mk := mkAppN (mkConst constructor levels) parameters
-      withLocalDeclD `x domain fun x => withLocalDeclD `y domain fun y => do
-        unless ← withTransparency .default <|
-            isDefEq (mkApp f x) (.proj structureName 0 x) do return none
-        let premise ← mkEq (mkApp f x) (mkApp f y)
-        withLocalDeclD `h premise fun h => do
-          let statement ← mkEq x y
-          let lifted ← mkCongrArg mk h
-          let proof ← mkLambdaFVars #[x, y, h] (← mkExpectedTypeHint lifted statement)
-          let type ← mkForallFVars #[x, y] (← mkArrow premise statement)
-          return some ⟨⟨proof, type, .leaf s!"{inverseLabelPrefix}injective {f}"⟩, #[]⟩)
-    fun error => do
-      if error.isInterrupt then throw error
-      saved.restore
-      return none
+private def projectionInjectivity? (f domain : Expr) : MetaM (Option Lemma) := do
+  let structureType ← whnf domain
+  let .const structureName levels := structureType.getAppFn | return none
+  let env ← getEnv
+  let some info := getStructureInfo? env structureName | return none
+  unless info.fieldNames.size == 1 && !(← isClass? structureType).isSome do return none
+  let some (.inductInfo inductiveInfo) := env.find? structureName | return none
+  let [constructor] := inductiveInfo.ctors | return none
+  let parameters := structureType.getAppArgs.extract 0 inductiveInfo.numParams
+  let mk := mkAppN (mkConst constructor levels) parameters
+  withLocalDeclD `x domain fun x => withLocalDeclD `y domain fun y => do
+    unless ← withTransparency .default <|
+        isDefEq (mkApp f x) (.proj structureName 0 x) do return none
+    let premise ← mkEq (mkApp f x) (mkApp f y)
+    withLocalDeclD `h premise fun h => do
+      let statement ← mkEq x y
+      let lifted ← mkCongrArg mk h
+      let proof ← mkLambdaFVars #[x, y, h] (← mkExpectedTypeHint lifted statement)
+      let type ← mkForallFVars #[x, y] (← mkArrow premise statement)
+      return some ⟨⟨proof, type, .leaf s!"{inverseLabelPrefix}injective {f}"⟩, #[]⟩
 
-/-- `∀ x, g (f x) = x` for functions of the facts that are inverse by unfolding. -/
+private def inverse? (f g : Unary) : MetaM (Option Lemma) := withTransparency .default do
+  -- The types must agree without unfolding: `Set.ofPred ∘ Set.ofPred`
+  -- typechecks only because `Set α` unfolds to `α → Prop`.
+  unless ← withTransparency .instances
+      (isDefEq f.codomain g.domain <&&> isDefEq g.codomain f.domain) do return none
+  withLocalDeclD `x f.domain fun x => do
+    let composite := mkApp g.fn (mkApp f.fn x)
+    unless ← isDefEq composite x do return none
+    let statement ← mkEq composite x
+    let type ← mkForallFVars #[x] statement
+    let proof ← mkLambdaFVars #[x] (← mkExpectedTypeHint (← mkEqRefl x) statement)
+    return some ⟨⟨proof, type, .leaf s!"{inverseLabelPrefix}{g.fn} ∘ {f.fn}"⟩, #[]⟩
+
+/-- First try compositions written in the facts, then projections and
+finally functions observed separately. All attempts draw from one deadline.
+Keep earlier checked laws if the optional fallback runs out of time. -/
 def definitionalInverses (facts : Array Lemma) : MetaM (Array Lemma) := do
-  let functions ← unaryFunctions facts
-  let mut added := #[]
+  let budget ← SearchBudget.create 2000
+  let some (functions, observed) ← budget.run (unaryFunctions facts) | return #[]
+  let pairs (direct : Bool) (laws : Array Lemma) : MetaM (Array Lemma) := do
+    let mut laws := laws
+    for f in functions do
+      for g in functions do
+        if observed.contains (f.fn, g.fn) != direct then continue
+        if ← budget.exhausted then return laws
+        if let some (some law) ← budget.run (withNewMCtxDepth (inverse? f g)) then
+          trace[vampire.unfold] "Definitional inverse: {law.type}"
+          laws := laws.push law
+    return laws
+  let mut laws ← if observed.isEmpty then pure #[] else pairs true #[]
   for f in functions do
-    let .forallE _ domain codomain _ ← whnfR (← inferType f) | continue
-    for g in functions do
-      let .forallE _ domain' codomain' _ ← whnfR (← inferType g) | continue
-      let saved ← saveState
-      let inverse ← tryCatchRuntimeEx
-        (withMaxHeartbeats 2000 <| withNewMCtxDepth <| withTransparency .default do
-          -- The types must agree without unfolding: `Set.ofPred ∘ Set.ofPred`
-          -- typechecks only because `Set α` unfolds to `α → Prop`.
-          unless ← withTransparency .instances (isDefEq codomain domain' <&&> isDefEq codomain' domain) do
-            return none
-          withLocalDeclD `x domain fun x => do
-            let composite := mkApp g (mkApp f x)
-            unless ← isDefEq composite x do return none
-            let statement ← mkEq composite x
-            return some (← mkForallFVars #[x] statement,
-              ← mkLambdaFVars #[x] (← mkExpectedTypeHint (← mkEqRefl x) statement)))
-        fun error => do if error.isInterrupt then throw error else pure none
-      saved.restore
-      if let some (type, proof) := inverse then
-        trace[vampire.unfold] "Definitional inverse: {type}"
-        added := added.push ⟨⟨proof, type, .leaf s!"{inverseLabelPrefix}{g} ∘ {f}"⟩, #[]⟩
-    if let some injective ← projectionInjectivity? f then
-      trace[vampire.unfold] "Definitional injectivity: {injective.type}"
-      added := added.push injective
-  return added
+    if ← budget.exhausted then return laws
+    if let some (some law) ← budget.run (withNewMCtxDepth (projectionInjectivity? f.fn f.domain)) then
+      trace[vampire.unfold] "Definitional injectivity: {law.type}"
+      laws := laws.push law
+  pairs false laws
 
 /-- New ground applications can expose definitions absent from the source
 statements. Extend the source plan for this ground variant alone. -/

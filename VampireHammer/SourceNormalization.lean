@@ -24,7 +24,7 @@ register_option vampire.unfoldingPlan : Bool := {
     each fact separately. In `grind` mode allow small plans as additional alignment facts"
 }
 register_option vampire.unfoldMode : String := {
-  defValue := "grind"
+  defValue := "plan"
   descr := "How definitions reach the prover. `plan`: decide once per problem which definitions \
     to unfold and unfold them in every fact (`VampireHammer.UnfoldingPlan`; with \
     `vampire.unfoldingPlan false`, within each fact separately). `grind`: as `grind` does, unfold \

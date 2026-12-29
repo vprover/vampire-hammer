@@ -187,9 +187,12 @@ private partial def localTptpInhabitant? (candidates : Array Expr) (domain : Exp
   if domain == mkConst ``Int then return some (mkApp (mkConst ``Int.ofNat) (mkNatLit 0))
   if let .forallE name argument body _ := domain then
     unless body.hasLooseBVars do
-      return ← withLocalDeclD name argument fun boundValue => do
-        let some value ← localTptpInhabitant? candidates body | return none
+      -- The argument can itself witness the codomain (e.g. id on an
+      -- empty sort). Otherwise still try a whole function below.
+      let function? ← withLocalDeclD name argument fun boundValue => do
+        let some value ← localTptpInhabitant? (candidates.push boundValue) body | return none
         some <$> mkLambdaFVars #[boundValue] value
+      if function?.isSome then return function?
   for candidate in candidates do
     if ← isDefEq (← inferType candidate) domain then
       return some candidate
@@ -253,13 +256,16 @@ private def completeInstantiation (parent : ParentProof) (domains : Array Expr)
     else if let some (_, targetValue) := targetBindings.find?
         (fun target => target.1 == binder.name) then
       bindings := bindings.push (binder.name, targetValue)
-    else if let some value := shared.get? binder.name then
-      unless ← isDefEq (← inferType value) domain do return none
-      bindings := bindings.push (binder.name, value)
     else
+      -- Omitted parent binders with the same spelling can have different
+      -- sorts. Only reuse a shared representative of the expected sort.
+      if let some value := shared.get? binder.name then
+        if ← isDefEq (← inferType value) domain then
+          bindings := bindings.push (binder.name, value)
+          continue
       let some inhabitant ← localTptpInhabitant? inhabitants domain | return none
       trace[vampire.replay] "parent instantiation: assigned erased variable `{binder.name}` Replay's sort inhabitant"
-      shared := shared.insert binder.name inhabitant
+      unless shared.contains binder.name do shared := shared.insert binder.name inhabitant
       bindings := bindings.push (binder.name, inhabitant)
   pure (some ({ bindings }, shared))
 
@@ -327,9 +333,7 @@ private def seedErasedInstantiationVariables (parents : Array ParentProof)
       if own.bindings.any (fun binding => binding.1 == binder.name) ||
           targetBindings.any (fun binding => binding.1 == binder.name) then
         continue
-      if let some existing := shared.get? binder.name then
-        unless ← isDefEq (← inferType existing) domain do return none
-        continue
+      if shared.contains binder.name then continue
       let mut hinted : Option Expr := none
       for other in substitutions do
         if other.parent != own.parent && hinted.isNone then

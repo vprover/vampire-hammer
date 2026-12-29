@@ -56,11 +56,15 @@ rejection. -/
 def split? (goal : MVarId) (limit : Nat) : MetaM (Option (Array MVarId)) := do
   let saved ← saveState
   let rec expand (goal : MVarId) (depth : Nat) : MetaM (Option (Array MVarId)) := do
+    let before ← saveState
     let some goals ← construct? goal | return none
     let mut result := #[]
     for g in goals do
       let isPropField ← g.withContext do isProp (← g.getType)
-      unless isPropField do return none
+      unless isPropField do
+        -- A nested rejection leaves this field as an unsolved goal.
+        before.restore
+        return none
       if depth > 0 then
         if let some inner ← expand g (depth - 1) then
           result := result ++ inner

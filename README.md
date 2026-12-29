@@ -46,6 +46,19 @@ Per-call settings include
 `(unfold := [f])`, `(defeq := [f])` and any option as `(name := value)`, for
 example `(timeLimit := 20)` for `vampire.timeLimit`.
 
+To finish a proof by hand, use `(leaveGoals := true)`. Here VampireHammer
+proves the first conjunct from `hp` and leaves `Q` for the next tactic.
+
+```lean
+example (P Q : Prop) (hp : P) (hq : Q) : P ∧ Q := by
+  vampire only [hp] (leaveGoals := true)
+  exact hq
+```
+
+This mode can also leave the empty case open when a proof needs an
+inhabited type. By default, `vampire` fails if it cannot close the entire goal.
+See [leaving goals open](docs/TACTIC_OPTIONS.md#leaving-goals-open) for details.
+
 The tactic translates the problem into a rank-1 polymorphic IR and exports it
 to TPTP (TF0, TF1, TH0 or TH1). By default the tactic searches available
 renderings concurrently and uses the first proof that replays. Sequential

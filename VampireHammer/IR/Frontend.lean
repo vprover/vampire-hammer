@@ -62,6 +62,11 @@ the source statement also proves the interpreted IR statement, which is the
 property replay will rely on.
 -/
 
+register_option vampire.leaveGoals : Bool := {
+  defValue := false
+  descr := "Keep solved branches and leave unresolved Lean goals for subsequent tactics"
+}
+
 register_option vampire.irEraseUniverses : Bool := {
   defValue := true
   descr := "Keep shared and fixed universe parameters polymorphic during mixed-universe search. Lean checks the levels when grounding the proof. irGroundUniverses takes precedence."
@@ -2587,7 +2592,8 @@ inhabitation evidence, assume `Nonempty τ` for them (up to four), refute
 again, and prove the cases where a used assumption fails separately
 (`EmptyDomains`). -/
 private partial def refuteWithAssumptions (request : Premise.Request) (plan : UnfoldingPlan.Plan)
-    (depth : Nat) (clock : SearchClock) (report : FailureReport.Recorder) : TacticM Unit := do
+    (depth : Nat) (clock : SearchClock) (report : FailureReport.Recorder)
+    (leaveGoals := false) : TacticM Unit := do
   let missing ← IO.mkRef #[]
   let lostOn ← IO.mkRef none
   let saved ← saveState
@@ -2612,12 +2618,32 @@ private partial def refuteWithAssumptions (request : Premise.Request) (plan : Un
       setGoals [current]
       refuteMainGoal request plan (← IO.mkRef #[]) clock report
         (retryAlternative? := ← lostOn.get)
+      let mut remaining := #[]
       for (outer, type, assumed) in chain.reverse do
+        let before? ← if leaveGoals then some <$> saveState else pure none
         if let some empty ← EmptyDomains.discharge outer type assumed (preserve := preserve) then
           trace[vampire] "vampire: proving the case where {type} is empty"
           setGoals [empty]
-          proveMainGoal { request with lenient := true } plan.opened (depth + 1) clock report
-      setGoals []
+          let prove (child : FailureReport.Recorder) :=
+            proveMainGoal { request with lenient := true } plan.opened (depth + 1) clock child
+          if let some before := before? then
+            -- Automatic discharge clears unselected hypotheses and may
+            -- simplify away the emptiness hypothesis. If it fails, expose
+            -- the actual case split with the user's full local context.
+            let openCase? ← FailureReport.withScope report fun child => do
+              try
+                prove child
+                return none
+              catch failure =>
+                if failure.isInterrupt || failure.isRuntime then throw failure
+                unless ← FailureReport.canLeaveOpen child do throw failure
+                before.restore
+                let branch ← EmptyDomains.splitWithProof outer type (← instantiateMVars assumed) `hEmpty
+                return some branch.mvarId
+            if let some branch := openCase? then remaining := remaining.push branch
+          else
+            prove report
+      setGoals remaining.reverse.toList
     catch fallback =>
       if fallback.isInterrupt || fallback.isRuntime then throw fallback
       trace[vampire] "vampire: the refutation with assumed inhabitants failed: {fallback.toMessageData}"
@@ -2626,21 +2652,24 @@ private partial def refuteWithAssumptions (request : Premise.Request) (plan : Un
 /-- Split the main goal with its constructors or an `@[ext]` lemma
 (`GoalDecomposition`), at most `limit` branches, and prove each branch with
 `proveMainGoal`. The branches share `clock` equally among those still to
-prove. False if the goal does not split; a failed branch throws. -/
+prove. In partial mode, keep unsolved branches in constructor order. -/
 private partial def proveDecomposed (request : Premise.Request) (plan : UnfoldingPlan.Plan)
-    (depth limit : Nat) (clock : SearchClock) (report : FailureReport.Recorder) : TacticM Bool := do
+    (depth limit : Nat) (clock : SearchClock) (report : FailureReport.Recorder)
+    (leaveGoals := false) : TacticM Bool := do
   let some branches ← decompositionBranches? (← getMainGoal) limit | return false
   trace[vampire] "vampire: decomposed the goal into {branches.size} branch(es)"
   if let some left ← clock.available then
     trace[vampire.routes] "goal decomposition: {branches.size} branch(es) share {left} ms"
+  let mut remaining := #[]
   for h : i in [:branches.size] do
     setGoals [branches[i]]
     let prove (clock : SearchClock) :=
-      proveMainGoal { request with lenient := true } plan.opened (depth + 1) clock report
+      proveMainGoal { request with lenient := true } plan.opened (depth + 1) clock report leaveGoals
     match ← clock.available with
     | none => prove clock
     | some left => clock.slice (left / (branches.size - i)) prove
-  setGoals []
+    if leaveGoals then remaining := remaining ++ (← getUnsolvedGoals).toArray
+  setGoals remaining.toList
   return true
 
 /-- Race the main attempt (`refuteWithAssumptions`) against the decomposition
@@ -2693,8 +2722,11 @@ A goal the decomposition can split does not wait for the main attempt to fail:
   proves such a goal. The decomposition gets the reserve and whatever the main
   attempt left unspent. -/
 private partial def proveMainGoal (request : Premise.Request) (inherited : Array Name)
-    (depth : Nat) (clock : SearchClock) (parent : FailureReport.Recorder) : TacticM Unit :=
+    (depth : Nat) (clock : SearchClock) (parent : FailureReport.Recorder)
+    (leaveGoals := false) : TacticM Unit :=
   FailureReport.withScope parent fun report => do
+    -- Restore the original statement when no user-facing split succeeds.
+    let original? ← if leaveGoals then some <$> saveState else pure none
     let options ← getOptions
     -- Preserve the conclusion a supplied rule can match. For example,
     -- turning a function equality into a pointwise equality first hides
@@ -2740,7 +2772,8 @@ private partial def proveMainGoal (request : Premise.Request) (inherited : Array
         pure ((← observing? (GoalDecomposition.isCandidate (← getMainGoal))).getD false)
       else pure false
     let processors := Export.Internal.Processors.budget options
-    let race := candidate && vampire.parallel.get options && processors > 1
+    -- A partial result cannot win a race against a complete proof.
+    let race := !leaveGoals && candidate && vampire.parallel.get options && processors > 1
     -- For property classes an explicit lemma may already prove the field
     -- under its binders, even when the carrier need not be inhabited.
     -- Keep ordinary conjunctions on the focused route before indexing.
@@ -2766,13 +2799,20 @@ private partial def proveMainGoal (request : Premise.Request) (inherited : Array
     let saved ← saveState
     try
       if reserve == 0 then
-        refuteWithAssumptions request plan depth clock report
+        refuteWithAssumptions request plan depth clock report leaveGoals
       else
         let main := (← clock.available).getD 0 - reserve
         trace[vampire.routes] "holding back {reserve} ms of {main + reserve} ms for goal decomposition"
-        clock.slice main (fun slice => refuteWithAssumptions request plan depth slice report)
+        clock.slice main (fun slice => refuteWithAssumptions request plan depth slice report leaveGoals)
     catch error =>
       if error.isInterrupt || error.isRuntime then throw error
+      if let some original := original? then
+        unless ← FailureReport.canLeaveOpen report do throw error
+        saved.restore
+        if decomposes && (← proveDecomposed request plan depth limit clock report true) then return
+        -- Discard preparation, introduced binders and speculative assignments.
+        original.restore
+        return
       unless decomposes do throw error
       saved.restore
       try
@@ -2853,6 +2893,6 @@ elab_rules : tactic
     Cache.withCache text <| FailureReport.withReport fun report => do
       -- One search clock for the whole call, after the call's own settings.
       let clock ← SearchClock.create (← getOptions)
-      proveMainGoal request #[] 0 clock report
+      proveMainGoal request #[] 0 clock report (vampire.leaveGoals.get (← getOptions))
 
 end VampireHammer.IR

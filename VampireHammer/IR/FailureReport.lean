@@ -63,6 +63,23 @@ def noteSearchVerdict (report? : Option Recorder) (verdict : String) : BaseIO Un
       if results == .none then .allModels else results
     else .other
 
+/-- Recover only after an unsuccessful search or reconstruction. In
+particular, a bad premise or failed prover launch must remain visible. -/
+def canLeaveOpen (report : Recorder) : BaseIO Bool := do
+  let entries ← report.entries.atomically get
+  let mut attempted := false
+  for entry in entries do
+    if entry.heartbeat then return false
+    match entry.stage with
+    | .process | .solverOutput | .preparation | .premiseSelection | .proofCheck
+    | .decode _ | .validation _ => return false
+    | .budget _ | .replay _ => attempted := true
+    | .status verdict _ =>
+      if isModelVerdict verdict || ["Timeout", "GaveUp", "ResourceOut", "Unknown"].contains verdict then
+        attempted := true
+    | _ => pure ()
+  return attempted
+
 private def compact (s : String) : String :=
   let s := s.trimAscii.toString
   if s.length > 750 then s.take 750 |>.toString |>.append " …" else s

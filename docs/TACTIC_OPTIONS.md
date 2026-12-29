@@ -55,6 +55,47 @@ statements of specialized lemmas, and the stage where a route failed.
 Set `trace.vampire.replay` to inspect individual proof steps during Lean replay.
 Set `vampire.outputPath` to keep the TPTP input and Vampire's output.
 
+## Leaving goals open
+
+Use `vampire (leaveGoals := true)` for one call or `set_option vampire.leaveGoals true`
+for a section. The tactic tries to finish the goal first. If search runs out
+of time, finds a model, gives up, or cannot replay a proof, the tactic can
+return ordinary Lean goals for subsequent tactics.
+
+```lean
+example (P Q R : Prop) (hp : P) (hq : Q) (hr : R) : P ∧ Q ∧ R := by
+  vampire only [hq] (leaveGoals := true)
+  · exact hp
+  · exact hr
+```
+
+The tactic tries every branch of a supported constructor or extensionality
+split, including branches after an unsuccessful one. Remaining goals keep
+their original order. Partial mode tries
+decomposition after the whole goal so a partial result cannot preempt a
+complete proof. Parallel searches within each attempt remain available.
+
+A proof can also depend on a sort being inhabited. When VampireHammer
+proves the goal assuming `Nonempty α` and cannot finish the empty case,
+it leaves that case open with `hEmpty : ¬ Nonempty α`. The user can still
+use hypotheses excluded from automatic search by `only`.
+
+```lean
+example (α : Type) (P : Prop) (h : α → P) (hα : Nonempty α) : P := by
+  vampire only [h] (leaveGoals := true)
+  exact False.elim (hEmpty hα)
+```
+
+`decomposeGoals` controls structural splits and `deferInhabitants` controls
+inhabitation splits independently. If neither split produces a partial
+proof, the original goal stays open.
+
+Lean still requires a proof of every open goal. Partial proofs are never
+cached. Invalid hints, failed prover launches and malformed certificates
+still raise errors. Use the default mode inside `first` or `repeat` when you
+need an unsuccessful attempt to fail, since partial mode can succeed without
+changing the goal.
+
 ## Options
 
 | Option | Default | Description |
@@ -74,6 +115,7 @@ Set `vampire.outputPath` to keep the TPTP input and Vampire's output.
 | `vampire.datatypes` | `true` | Declare recursive inductives as Vampire datatypes and enable structural induction. Run that rendering first in sequential wide search or race it with the other renderings in parallel. Requires support for TPTP `datatype` units. |
 | `vampire.dataWitnessHeartbeats` | `4000` | Shared heartbeat allowance for optional data-witness instantiation (0 disables it) |
 | `vampire.dataWitnesses` | `true` | Instantiate data arguments of explicit premises using hints, local bundled values and applications of their coercions or function-valued data fields |
+| `vampire.leaveGoals` | `false` | [Leave unresolved goals open](#leaving-goals-open) for subsequent tactics. |
 | `vampire.decomposeGoals` | `true` | Try bounded constructor or extensionality decomposition alongside the main attempt when parallel workers are available, or after it fails in sequential search. |
 | `vampire.decompositionGoalLimit` | `8` | Maximum branches per decomposition, capped at 8. Zero disables decomposition. |
 | `vampire.decompositionProcessors` | `50` | With `parallel`, a goal the decomposition can split races it against the main attempt from the start. The decomposition gets this percentage of the processors first (rounded up), and the main attempt the rest (at least one). Both may use the whole `timeLimit`. |

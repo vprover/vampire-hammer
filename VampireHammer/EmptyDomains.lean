@@ -482,6 +482,15 @@ private def closeWithInputs (goal : MVarId) (type : Expr) (h : FVarId) (inputs :
   saved.restore
   return false
 
+/-- Use a proof conditional on inhabitation and keep the complementary
+case in the original context, before any premise filtering or simplification. -/
+def splitWithProof (goal : MVarId) (type proof : Expr) (name : Name := `nonempty) :
+    MetaM ByCasesSubgoal := goal.withContext do
+  let .sort level ← whnf (← inferType type) | throwError "{type} is not a type"
+  let (nonempty, empty) ← goal.byCases (mkApp (.const ``Nonempty [level]) type) name
+  nonempty.mvarId.assign (mkApp proof (mkFVar nonempty.fvarId))
+  return empty
+
 /-- Close `goal` with the proof `assumed : Nonempty type → goal` found under the
 assumption. Unused, the assumption is dropped; otherwise the goal is split on
 `Nonempty type`, and the empty case is returned if `closeEmpty` leaves anything. -/
@@ -500,9 +509,7 @@ def discharge (goal : MVarId) (type : Expr) (assumed : Expr)
       trace[vampire] "The proof does not use the inhabitant of {type}"
       goal.assign body
       return none
-  let .sort level ← whnf (← inferType type) | throwError "{type} is not a type"
-  let (nonempty, empty) ← goal.byCases (mkApp (.const ``Nonempty [level]) type) `nonempty
-  nonempty.mvarId.assign (mkApp proof (mkFVar nonempty.fvarId))
+  let empty ← splitWithProof goal type proof
   let excluded ← empty.mvarId.withContext do
     Export.Internal.onlyExcludedProofs
       (inputs ++ preserve ++ #[mkFVar empty.fvarId, ← empty.mvarId.getType])

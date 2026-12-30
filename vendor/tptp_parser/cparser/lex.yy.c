@@ -1293,7 +1293,7 @@ YY_RULE_SETUP
 case 70:
 YY_RULE_SETUP
 #line 147 "lexer.l"
-{ yylval->raw = strndup(yytext + 1, strlen(yytext) - 2); return TOK_SINGLE_QUOTED; }
+{ yytext[yyleng - 1] = '\0'; yylval->raw = strdup(yytext + 1); return TOK_SINGLE_QUOTED; }
 	YY_BREAK
 case 71:
 YY_RULE_SETUP
@@ -1303,7 +1303,7 @@ YY_RULE_SETUP
 case 72:
 YY_RULE_SETUP
 #line 149 "lexer.l"
-{ yylval->raw = strndup(yytext + 1, strlen(yytext) - 2); return TOK_DISTINCT_OBJECT; }
+{ yytext[yyleng - 1] = '\0'; yylval->raw = strdup(yytext + 1); return TOK_DISTINCT_OBJECT; }
 	YY_BREAK
 case 73:
 YY_RULE_SETUP

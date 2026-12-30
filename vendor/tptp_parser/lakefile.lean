@@ -75,6 +75,12 @@ target libtptp_cparser pkg : Dynlib := do
   let linkLibs := #[
     ← (← tptp_data.get).shared.fetch
   ]
+  -- MinGW finds Lean's DLLs in bin and does not support Unix rpaths.
+  if System.Platform.isWindows then
+    let lean ← getLeanInstall
+    return ← buildSharedLib libName libFile linkObjs linkLibs
+      #[s!"-L{lean.binDir}"] #["-pthread", "-lleanshared", "-lleanshared_2", "-lleanshared_1", "-lInit_shared"]
+      (linker := "cc") (linkDeps := true)
   let weakArgs := #[
     "-pthread",
     "-L", (← getLeanLibDir).toString,

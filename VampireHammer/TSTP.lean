@@ -58,7 +58,7 @@ otherwise `vampire` from `PATH`. -/
 def defaultVampireExecutable : IO String := do
   try
     let some lakeDir := (← packageBuildDir `VampireHammer).parent | return "vampire"
-    let executable := lakeDir / "vampire" / "build" / "vampire"
+    let executable := lakeDir / "vampire" / "build" / "vampire" |>.addExtension System.FilePath.exeExtension
     if ← executable.pathExists then return executable.toString
   catch _ => pure ()
   return "vampire"
@@ -66,7 +66,7 @@ def defaultVampireExecutable : IO String := do
 /-- The optional instrumented build kept beside the regular Vampire binary. -/
 def defaultFeedbackExecutable? : IO (Option String) := do
   let some lakeDir := (← packageBuildDir `VampireHammer).parent | return none
-  let executable := lakeDir / "vampire" / "feedback-build" / "vampire"
+  let executable := lakeDir / "vampire" / "feedback-build" / "vampire" |>.addExtension System.FilePath.exeExtension
   return if ← executable.pathExists then some executable.toString else none
 
 /-- Parse a raw Vampire TSTP output file. Vampire's `%` status and statistics

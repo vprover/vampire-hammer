@@ -107,7 +107,7 @@ target vampire pkg : FilePath := Job.async do
   let root := pkg.lakeDir / "vampire"
   let source := root / "source"
   let build := root / "build"
-  let executable := build / "vampire"
+  let executable := build / "vampire" |>.addExtension System.FilePath.exeExtension
   unless buildVampire do return executable
   if vampireStatic && Platform.isOSX then
     error "macOS does not support a fully static Vampire executable. Set -KvampireStatic=false."
@@ -151,7 +151,7 @@ target vampireFeedback pkg : FilePath := do
     let stock := root / "source"
     let source := root / "feedback-source"
     let build := root / "feedback-build"
-    let executable := build / "vampire"
+    let executable := build / "vampire" |>.addExtension System.FilePath.exeExtension
     unless buildVampire do return executable
     let files ← IO.FS.realPath (pkg.dir / "vendor" / "vampire-feedback")
     localCheckout stock source vampireRevision

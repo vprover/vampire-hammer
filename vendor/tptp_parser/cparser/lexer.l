@@ -144,9 +144,9 @@ comment {comment_line}|{comment_block}
 "+" { return TOK_PLUS; }
 "#" { return TOK_HASH; }
 
-{single_quoted} { yylval->raw = strndup(yytext + 1, strlen(yytext) - 2); return TOK_SINGLE_QUOTED; }
+{single_quoted} { yytext[yyleng - 1] = '\0'; yylval->raw = strdup(yytext + 1); return TOK_SINGLE_QUOTED; }
 {back_quoted} { yylval->raw = strdup(yytext + 1); return TOK_BACK_QUOTED; }
-{distinct_object} { yylval->raw = strndup(yytext + 1, strlen(yytext) - 2); return TOK_DISTINCT_OBJECT; }
+{distinct_object} { yytext[yyleng - 1] = '\0'; yylval->raw = strdup(yytext + 1); return TOK_DISTINCT_OBJECT; }
 {dollar_word} { yylval->raw = strdup(yytext + 1); return TOK_DOLLAR_WORD; }
 {dollar_dollar_word} { yylval->raw = strdup(yytext + 2); return TOK_DOLLAR_DOLLAR_WORD; }
 {upper_word} { yylval->raw = strdup(yytext); return TOK_UPPER_WORD; }

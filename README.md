@@ -21,10 +21,24 @@ git = "https://github.com/vprover/vampire-hammer"
 rev = "main"
 ```
 
-Run `lake update` and `lake build`. Lake builds Vampire and the bundled TPTP
-parser automatically using Git, CMake, and a C/C++ toolchain with C++20 support.
+Run `lake update` and `lake build`. For prebuilt binaries, replace `main`
+with a [release tag](https://github.com/vprover/vampire-hammer/releases)
+that provides archives for your platform and use the matching Lean toolchain.
+Lake uses `curl` and `tar` to install the hammer, Vampire and the TPTP parser
+when first building the dependency. If the archives are unavailable it
+falls back to a source build. Use `lake --no-cache build` on a fresh checkout
+to opt out of downloads.
+
+Source builds require Git, CMake and a C/C++ toolchain with C++20 support.
 On macOS, install the Xcode Command Line Tools (`xcode-select --install`) and
 use a Lean toolchain that matches your Mac's architecture.
+
+On Windows, use native Lean with a MinGW-w64 C compiler (`cc`) on
+`PATH` for the parser. For the bundled prover, install Cygwin with
+`cmake`, `make` and `gcc-g++`. Lake looks in `C:\cygwin64` by default.
+For another location, set `VAMPIRE_CYGWIN_ROOT` to the installation
+directory. Lake adds the Cygwin tools to the prover build's path only.
+
 The core library does not require mathlib or Duper. Pin a commit instead of
 `main` for reproducible builds.
 

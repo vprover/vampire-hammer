@@ -2,6 +2,8 @@ import Lake
 open Lake DSL
 
 package tptp_parser where
+  preferReleaseBuild := true
+  releaseRepo := "https://github.com/vprover/vampire-hammer"
   precompileModules := true
 
 lean_lib tptp_data where

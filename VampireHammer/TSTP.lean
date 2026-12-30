@@ -60,6 +60,8 @@ def defaultVampireExecutable : IO String := do
     let some lakeDir := (← packageBuildDir `VampireHammer).parent | return "vampire"
     let executable := lakeDir / "vampire" / "build" / "vampire" |>.addExtension System.FilePath.exeExtension
     if ← executable.pathExists then return executable.toString
+    let bundled := lakeDir / "build" / "bin" / "vampire" |>.addExtension System.FilePath.exeExtension
+    if ← bundled.pathExists then return bundled.toString
   catch _ => pure ()
   return "vampire"
 

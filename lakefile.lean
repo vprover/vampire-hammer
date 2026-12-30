@@ -8,6 +8,8 @@ Optional tests and benchmarks use `mathlib=true`.
 -/
 
 package vampire_hammer where
+  preferReleaseBuild := true
+  releaseRepo := "https://github.com/vprover/vampire-hammer"
   version := v!"0.1.0"
   extraDepTargets := #[`vampire]
 
@@ -124,13 +126,31 @@ private def compileVampire (source build : FilePath) : LogIO Unit := do
     "-DTHREADS_PREFER_PTHREAD_FLAG=ON"] }
   proc { cmd := cmake.toString, env, args := #["--build", buildDir, "--config", "Release", "--target", "vampire",
     "--parallel", toString jobs] }
-  if cygwin?.isSome then
-    proc { cmd := cmake.toString, env, args := #["-E", "copy_if_different", "/usr/bin/cygwin1.dll", buildDir] }
+  if let some bin := cygwin? then
+    -- Follow the executable's actual DLL imports, including dependencies
+    -- of the Cygwin runtime. Never copy Windows system DLLs.
+    let mut pending := #["vampire.exe"]
+    let mut seen := #[]
+    while !pending.isEmpty do
+      let file := pending.back!
+      pending := pending.pop
+      let imports ← captureProc { cmd := (bin / "objdump.exe").toString, env, args := #["-p", s!"{buildDir}/{file}"] }
+      for line in imports.splitOn "
+" do
+        let line := line.trimAscii.toString
+        unless line.startsWith "DLL Name: " do continue
+        let name := (line.dropPrefix "DLL Name: ").toString.toLower
+        unless name.startsWith "cyg" && name.endsWith ".dll" &&
+            (FilePath.mk name).fileName == some name && !seen.contains name do continue
+        logInfo s!"bundling Vampire dependency {name}"
+        IO.FS.writeBinFile (build / name) (← IO.FS.readBinFile (bin / name))
+        pending := pending.push name
+        seen := seen.push name
 
 /-- Fetch the pinned Vampire commit (shallow), initialize its required
 submodules, and build a Release binary. The build is
 redone when the pinned commit or linking mode changes. -/
-target vampire pkg : FilePath := Job.async do
+private def buildFromSource (pkg : Package) : JobM FilePath := do
   let root := pkg.lakeDir / "vampire"
   let source := root / "source"
   let build := root / "build"
@@ -161,6 +181,20 @@ target vampire pkg : FilePath := Job.async do
   IO.FS.writeFile stamp (wanted ++ "\n")
   return executable
 
+/-- The extra dependency runs concurrently with Lake's download. Wait for
+the same job before deciding whether to build the pinned prover. -/
+target vampire pkg : FilePath := do
+  let cache ← if !pkg.isRoot && (← getTryCache) && !(← pkg.buildDir.pathExists) then
+      pkg.optGitHubRelease.fetch
+    else pure (Job.pure true)
+  cache.mapM fun _ => do
+    let exe := pkg.binDir / "vampire" |>.addExtension FilePath.exeExtension
+    let stamp := pkg.binDir / "built-from"
+    if buildVampire && !vampireStatic && (← exe.pathExists) && (← stamp.pathExists) then
+      if (← IO.FS.readFile stamp).trimAscii.toString == s!"{vampireRevision} dynamic" then
+        return exe
+    buildFromSource pkg
+
 /-- Clone only the pinned objects, so the experimental hooks never touch the
 ordinary Vampire checkout, its submodules or its binary. -/
 private def localCheckout (base dest : FilePath) (rev : String) : LogIO Unit := do
@@ -172,7 +206,7 @@ private def localCheckout (base dest : FilePath) (rev : String) : LogIO Unit := 
 /-- Optional failed-search experiment. Reuse the stock build's local source
 and dependency cache. CMake tracks changes to the feedback implementation. -/
 target vampireFeedback pkg : FilePath := do
-  let base ← vampire.fetch
+  let base ← Job.async (buildFromSource pkg)
   base.mapM fun _ => do
     let root := pkg.lakeDir / "vampire"
     let stock := root / "source"

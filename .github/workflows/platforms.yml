@@ -1,7 +1,8 @@
-name: Platform builds
+name: Build and package
 on:
   push:
     branches: [main, ci/platforms]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -54,25 +55,75 @@ jobs:
           VAMPIRE_CYGWIN_ROOT: ${{ steps.cygwin.outputs.root }}
         shell: bash
         run: |
-          if ! lake build 2>&1 | tee build.log; then
+          if ! lake build VampireHammer:shared 2>&1 | tee build.log; then
             grep -Ei 'error:|undefined reference|unrecognized|cannot|no such file|no rule to make|\*\*\*' build.log |
               cut -c1-400 | head -10 | sed 's/^/::error::/' || true
             exit 1
           fi
-      - name: Check external proof replay
+      - name: Check proof replay and downstream installation
         shell: bash
+        env:
+          PYTHONUTF8: '1'
         run: |
-          cat > Smoke.lean <<'LEAN'
-          import VampireHammer
-          set_option vampire.directProof false
-          set_option vampire.cache false
-          set_option vampire.diskCache false
-          set_option vampire.use_portfolio false
-          set_option trace.vampire.routes true
-          theorem smoke (P Q : Prop) (h : P) (f : P → Q) : Q := by
-            vampire only [h, f]
-          #print axioms smoke
-          LEAN
-          lake lean Smoke.lean 2>&1 | tee smoke.log
-          grep -F 'replayed successfully' smoke.log
-          ! grep -E 'PANIC at |sorryAx' smoke.log
+          set -o pipefail
+          if ! (lake lean .github/scripts/Smoke.lean && python3 .github/scripts/release.py) 2>&1 | tee test.log; then
+            grep -Ei 'error:|failed|undefined reference|exited with code|PANIC at|RuntimeError|could not|file not found|Exception' test.log |
+              cut -c1-400 | tail -10 | sed 's/^/::error::/' || true
+            exit 1
+          fi
+          grep -F 'replayed successfully' test.log
+          ! grep -E 'PANIC at |sorryAx' test.log
+      - uses: actions/upload-artifact@v7
+        with:
+          name: lake-${{ matrix.os }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  assemble:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: lake-*
+          merge-multiple: true
+          path: dist
+      - name: Verify the four archive pairs and generate checksums
+        working-directory: dist
+        run: |
+          shopt -s nullglob
+          packages=(vampire_hammer-*.tar.gz)
+          parsers=(tptp_parser-*.tar.gz)
+          test "${#packages[@]}" = 4
+          test "${#parsers[@]}" = 4
+          for package in "${packages[@]}"; do
+            test -s "tptp_parser-${package#vampire_hammer-}"
+          done
+          sha256sum *.tar.gz > SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: checksums
+          path: dist/SHA256SUMS
+          retention-days: 7
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: assemble
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+          path: dist
+      - name: Create a draft release from the tested binaries
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum --check SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --draft --verify-tag --generate-notes SHA256SUMS *.tar.gz

@@ -1,0 +1,65 @@
+name: Build and replay
+on:
+  push:
+    branches: [main, ci/platforms]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: platform-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install elan on Unix
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Install elan on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://github.com/leanprover/elan/releases/latest/download/elan-x86_64-pc-windows-msvc.zip -OutFile elan.zip
+          Expand-Archive elan.zip -DestinationPath .
+          .\elan-init.exe -y --default-toolchain none
+          "$HOME\.elan\bin" >> $env:GITHUB_PATH
+      - name: Check Lean toolchain
+        run: lake --version
+      - name: Build Lean library and native parser
+        run: lake -R -KbuildVampire=false build
+      - name: Build bundled Vampire
+        if: success() || failure()
+        run: lake -R build vampire
+      - name: Build with defaults
+        run: lake -R build
+      - name: Check external proof replay
+        shell: bash
+        run: |
+          cat > Smoke.lean <<'LEAN'
+          import VampireHammer
+          set_option vampire.directProof false
+          set_option vampire.cache false
+          set_option vampire.diskCache false
+          set_option vampire.use_portfolio false
+          set_option trace.vampire.routes true
+          theorem smoke (P Q : Prop) (h : P) (f : P → Q) : Q := by
+            vampire only [h, f]
+          #print axioms smoke
+          LEAN
+          lake lean Smoke.lean 2>&1 | tee smoke.log
+          grep -F 'replayed successfully' smoke.log
+          ! grep -E 'PANIC at |sorryAx' smoke.log

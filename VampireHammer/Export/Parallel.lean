@@ -56,7 +56,7 @@ def raceMeta (actions : Array (MetaM α)) (joinMs : Nat := 2000) : MetaM α := d
   unless vampire.raceWorker.get (← getOptions) do
     discard <| IO.wait (← getEnv).checked
   let synchronous (core : Core.Context) : Core.Context :=
-    { core with options := (Elab.async.set core.options false).setBool `vampire.raceWorker true }
+    core.setOptions ((Elab.async.set core.options false).setBool `vampire.raceWorker true)
   try
     for action in actions do
       let token ← IO.CancelToken.new

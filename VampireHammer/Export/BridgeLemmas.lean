@@ -214,15 +214,15 @@ private def reversedCarriers : MetaM (Array Name) := do
   let env ← getEnv
   let index ← getGlobalInstancesIndex
   let erased ← getErasedInstances
-  let some (.node _ children) := index.root.find? (.const ``LE 1) | return #[]
+  let some root := index.root.find? (.const ``LE 1) | return #[]
+  let children := root.nodeChildren
   let mut out := #[]
   for (key,trie) in children[:min 384 children.size] do
     let .const name 1 := key | continue
     let some (.defnInfo d) := env.find? name | continue
     let .lam _ (.sort _) (.bvar 0) _ := d.value | continue
-    let .node _ args := trie
-    let some (_, .node entries _) := args.find? (·.1 == .star) | continue
-    if entries.any (fun e => !(e.globalName?.any erased.contains) && reversesComparison env e) then
+    let some child := trie.starChild? | continue
+    if child.nodeValues.any (fun e => !(e.globalName?.any erased.contains) && reversesComparison env e) then
       out := out.push name
     if out.size >= 2 then break
   return out

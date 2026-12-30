@@ -74,7 +74,7 @@ private def keyOf (request : String) : TacticM (Option (Key × Array Expr)) := d
 private def diskKey (key : Key) : TacticM (Option String) := do
   let some goal := DiskCache.exprKey? key.goal.val | return none
   let env ← getEnv
-  let defaults := (← getOptionDeclsArray).filterMap fun (name, declaration) =>
+  let defaults := (← getOptionDecls).toArray.filterMap fun (name, declaration) =>
     if (`vampire).isPrefixOf name && !isCacheOption name then
       some (name, declaration.defValue)
     else none

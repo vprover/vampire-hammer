@@ -77,11 +77,14 @@ target libtptp_cparser pkg : Dynlib := do
   let linkLibs := #[
     ← (← tptp_data.get).shared.fetch
   ]
+  -- Lean may split its runtime into a different number of libraries
+  -- between releases. Use the names and link order of this toolchain.
+  let lean ← getLeanInstall
+  let runtime := lean.sharedDynlibs.map fun lib => s!"-l{lib.name}"
   -- MinGW finds Lean's DLLs in bin and does not support Unix rpaths.
   if System.Platform.isWindows then
-    let lean ← getLeanInstall
     return ← buildSharedLib libName libFile linkObjs linkLibs
-      #[s!"-L{lean.binDir}"] #["-pthread", "-lleanshared", "-lleanshared_2", "-lleanshared_1", "-lInit_shared"]
+      #[s!"-L{lean.binDir}"] (#["-pthread"] ++ runtime)
       (linker := "cc") (linkDeps := true)
   let weakArgs := #[
     "-pthread",
@@ -89,13 +92,7 @@ target libtptp_cparser pkg : Dynlib := do
     s!"-Wl,-rpath,{← getLeanLibDir}",
   ]
   let siblingRpath := if System.Platform.isOSX then "@loader_path" else "$ORIGIN"
-  let traceArgs := #[
-    "-lInit_shared",
-    "-lleanshared_2",
-    "-lleanshared_1",
-    "-lleanshared",
-    s!"-Wl,-rpath,{siblingRpath}",
-  ]
+  let traceArgs := runtime.push s!"-Wl,-rpath,{siblingRpath}"
   -- Link the C bridge against Lean's shared libraries explicitly above.
   -- Lean's bundled compiler flags select its own sysroot, libc++ and lld;
   -- they are incompatible with the external C++ driver used here.

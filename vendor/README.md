@@ -11,6 +11,27 @@ The parser retains its upstream license. VampLean's preprocessing tactics are
 part of the package ([VampLean.lean](../VampireHammer/VampLean.lean), from
 `https://github.com/vprover/vamplean` under the Apache License 2.0).
 
+## Prebuilt releases
+
+Both Lake packages enable `preferReleaseBuild`. For a fresh dependency
+checkout, Lake looks up the release tag at the resolved commit. It uses
+the running Lean toolchain's `System.Platform.target` to select
+`vampire_hammer-<target>.tar.gz` and `tptp_parser-<target>.tar.gz`.
+For example, the Linux x64 hammer archive is
+`vampire_hammer-x86_64-unknown-linux-gnu.tar.gz`. The hammer archive
+contains the prover and a record of its pinned commit and linking mode.
+Use the release's `lean-toolchain`. The target name identifies the
+operating system and architecture and does not encode the Lean version.
+
+The [platform workflow](../.github/workflows/platforms.yml) builds both
+archives, tests a fresh downstream installation against a local release
+mirror and replays a proof. A successful push of a `v*` tag also creates
+a draft GitHub release. Review its eight archives, checksums and runtime
+dependencies before publishing. Lake can fetch the assets once the release
+is public. Untagged commits and missing archives fall back to a source build.
+
+## Source builds
+
 Lake builds Vampire automatically. For an existing prover, use
 `lake -R -KbuildVampire=false build` and set `vampire.executable` if the
 binary is not on `PATH`. Build settings include `vampireJobs`,

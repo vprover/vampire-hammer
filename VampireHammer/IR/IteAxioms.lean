@@ -14,7 +14,7 @@ defining axioms:
 ```
 
 The constant means `fun α c a b => @ite α c (Classical.propDecidable c) a b`,
-and the axioms are proved by `if_pos`/`if_neg`. Monomorphic problems (TH0) get
+and the axioms are proved by `ite_eq_left`/`ite_eq_right`. Monomorphic problems (TH0) get
 one ground pair of axioms per type at which a conditional is used.
 
 Since the constant and the axioms are ordinary IR declarations and facts,
@@ -69,7 +69,7 @@ private def iteAxiomBody (c : Nat) (τ : Ty) (positive : Bool) : Tm :=
   let all (ty : Ty) (body : Tm) := Tm.app (.builtin .all [ty]) (.lam ty body)
   all .prop (all τ (all τ (Tm.mkAppN (.builtin .imp []) #[condition, equation])))
 
-/-- One axiom as a fact with its proof by `if_pos` (or `if_neg`). -/
+/-- One axiom as a fact with its proof by `ite_eq_left` (or `ite_eq_right`). -/
 private def iteAxiom (sig : Signature) (c : Nat) (tyParams : Array (Name × Expr)) (τ : Ty)
     (positive : Bool) : MetaM Fact := do
   let name := if positive then `ite_true else `ite_false
@@ -79,7 +79,7 @@ private def iteAxiom (sig : Signature) (c : Nat) (tyParams : Array (Name × Expr
   let proof ← forallTelescope statement fun xs _ => do
     let n := xs.size
     let (P, x, y, h) := (xs[n - 4]!, xs[n - 3]!, xs[n - 2]!, xs[n - 1]!)
-    let lemma := if positive then ``if_pos else ``if_neg
+    let lemma := if positive then ``ite_eq_left else ``ite_eq_right
     let body ← mkAppOptM lemma #[some P, some (mkApp (mkConst ``Classical.propDecidable) P),
       some h, some (← inferType x), some x, some y]
     mkLambdaFVars xs body
@@ -101,7 +101,7 @@ def Problem.withIteAxioms (p : Problem) : MetaM Problem := do
   -- ground type at which a conditional occurs.
   let instances : Array (Array (Name × Expr) × Ty) ←
     if p.facts.any (·.tyParams.size > 0) then do
-      -- if_pos and if_neg apply at the universe of the conditional's result.
+      -- ite_eq_left and ite_eq_right apply at the universe of the conditional's result.
       let level := Level.param (← mkFreshId)
       pure #[(#[(`α, mkSort level)], .var 0)]
     else

@@ -144,7 +144,7 @@ def run_test(path, output, timeout, vampire):
     if any("Mathlib" in line for line in imports):
         command.append("-Kmathlib=true")
     relative = path.relative_to(PROJECT)
-    # `lake lean` loads the precompiled hammer and lean-auto libraries, as the
+    # `lake lean` loads the precompiled hammer and parser libraries, as the
     # editor does; `lake env lean` would interpret their code, much slower.
     # Each invocation exercises the prover or its checked fixture. Keep
     # memory reuse available for the test that counts within one process.

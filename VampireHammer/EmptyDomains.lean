@@ -259,8 +259,21 @@ private def simplifyEmptyCore (goal : MVarId) (type empty : Expr) : MetaM (Optio
             let unique ← goal.withContext <| withNewLocalInstances instances 0 <|
               synthInstance? (← mkAppM `Unique #[declared])
             if let some unique := unique then
-              let equation ← mkAppOptM `Unique.eq_default #[declared, unique, term]
-              theorems ← theorems.add (.other `emptyDomainUnique) #[] equation
+              let equation ← goal.withContext <| mkAppOptM `Unique.eq_default #[declared, unique, term]
+              -- A collection such as Set α may be a structure. Rewrite it
+              -- before its arguments, so lemmas about ∅ can still fire.
+              let collection ← goal.withContext <| withNewLocalInstances instances 0 <|
+                collectionBudget.run do
+                  let some inst ← synthInstance? (← mkAppM ``EmptyCollection #[declared])
+                    | return none
+                  let value ← mkAppOptM ``EmptyCollection.emptyCollection #[declared, inst]
+                  let other ← mkAppOptM `Unique.eq_default #[declared, unique, value]
+                  return some (← mkEqTrans equation (← mkEqSymm other))
+              if let some proof := collection.join then
+                unless term.isAppOf ``EmptyCollection.emptyCollection do
+                  canonicalEquations := canonicalEquations.push (term, proof, true)
+                continue
+              theorems ← goal.withContext <| theorems.add (.other `emptyDomainUnique) #[] equation
               continue
           let .forallE _ argument result _ ← whnf declared | continue
           if result.hasLooseBVars || (← isProp declared) then continue
@@ -309,7 +322,7 @@ private def simplifyEmptyCore (goal : MVarId) (type empty : Expr) : MetaM (Optio
     if !firstEquations.isEmpty then
       let mut firstPass : SimpTheorems := {}
       for equation in firstEquations do
-        firstPass ← firstPass.add (.other `emptyDomainCanonical) #[] equation
+        firstPass ← goal.withContext <| firstPass.add (.other `emptyDomainCanonical) #[] equation
       let context ← Simp.mkContext { maxSteps := 2048 } #[firstPass] (← getSimpCongrTheorems)
       let saved ← saveState
       try

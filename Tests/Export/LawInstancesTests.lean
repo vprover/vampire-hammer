@@ -43,9 +43,9 @@ example {G : Type} [CommMagma G] (a b : G) : True := by
   check_law_instances (a * b = b * a) expect 1
   trivial
 
--- Registered set algebra contributes its laws through the typeclass system.
+-- Set union supplies commutativity, associativity and idempotence.
 example (s t : Set Int) : True := by
-  check_law_instances (s ∪ t = t ∪ s) expect 2
+  check_law_instances (s ∪ t = t ∪ s) expect 3
   trivial
 
 -- A binder opened inside the formula must not escape into an exported law.

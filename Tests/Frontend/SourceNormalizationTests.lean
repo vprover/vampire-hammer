@@ -27,18 +27,18 @@ elab "check_set_expansion " source:term " against " expected:term : tactic =>
 
 -- Expansions work under binders, for nested set constructors, and across sorts.
 example {α β : Type} (s t : Set α) (f : α → β) (x : α) (y : β) : True := by
-  check_set_expansion (s ⊆ t) against (∀ x, s x → t x)
+  check_set_expansion (s ⊆ t) against (∀ x, s.Mem x → t.Mem x)
   check_set_expansion (x ∈ (s ∪ t) \ (s ∩ t)) against
-    ((s x ∨ t x) ∧ ¬(s x ∧ t x))
-  check_set_expansion (∀ x, x ∈ sᶜ → x ∉ t) against (∀ x, ¬s x → ¬t x)
-  check_set_expansion (y ∈ f '' s) against (∃ x, s x ∧ f x = y)
-  check_set_expansion (x ∈ f ⁻¹' (f '' s)) against (∃ z, s z ∧ f z = f x)
+    ((s.Mem x ∨ t.Mem x) ∧ ¬(s.Mem x ∧ t.Mem x))
+  check_set_expansion (∀ x, x ∈ sᶜ → x ∉ t) against (∀ x, ¬s.Mem x → ¬t.Mem x)
+  check_set_expansion (y ∈ f '' s) against (∃ x, s.Mem x ∧ f x = y)
+  check_set_expansion (x ∈ f ⁻¹' (f '' s)) against (∃ z, s.Mem z ∧ f z = f x)
   check_set_expansion (x ∈ ({x} : Set α)) against (x = x)
-  check_set_expansion (s.Nonempty) against (∃ x, s x)
+  check_set_expansion (s.Nonempty) against (∃ x, s.Mem x)
   trivial
 
 -- A named user predicate retains its symbol rather than expanding its body.
-private def userSet {α : Type} (p : α → Prop) : Set α := fun x => p x ∨ ¬p x
+private def userSet {α : Type} (p : α → Prop) : Set α := {x | p x ∨ ¬p x}
 
 elab "check_user_set " source:term : tactic => withMainContext do
   let expression ← Term.elabTerm source none
@@ -67,7 +67,7 @@ example {α : Type} [LE α] (a b : α) : True := by
 
 -- Set-valued notation must follow the actual instance, not assume subset.
 example {α : Type} (s t : Set α) : True := by
-  letI : LE (Set α) := ⟨fun a b => ∀ x, a x ↔ b x⟩
-  check_set_expansion (s ≤ t) against (∀ x, s x ↔ t x)
+  letI : LE (Set α) := ⟨fun a b => ∀ x, a.Mem x ↔ b.Mem x⟩
+  check_set_expansion (s ≤ t) against (∀ x, s.Mem x ↔ t.Mem x)
   trivial
 

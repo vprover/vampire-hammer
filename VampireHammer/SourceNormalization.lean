@@ -207,11 +207,14 @@ def hasHigherOrderArgument (expression : Expr) : MetaM Bool := do
     functionType := body.instantiate1 argument
     if binder == .instImplicit then continue
     let declared ← instantiateMVars (← inferType argument)
-    if vampire.opaqueSets.get (← getOptions) && declared.isAppOf `Set then continue
+    -- Mathlib sets wrap a predicate in a structure. Treat them as
+    -- predicate carriers only when the caller requests transparent sets.
+    if declared.isAppOf `Set then
+      if vampire.opaqueSets.get (← getOptions) then continue
+      return true
     if classOperation && !(← whnfR declared).isForall then
       if let .const name _ := declared.getAppFn then
-        -- Not a predicate carrier (`Set α := α → Prop`), whose operations
-        -- unfold to propositions about elements.
+        -- Keep operations on function-valued carriers aligned with their laws.
         if (← getEnv).find? name |>.any (·.isDefinition) then
           let predicate ← forallTelescopeReducing declared fun _ body => return (← whnf body).isProp
           unless predicate do continue
@@ -219,7 +222,7 @@ def hasHigherOrderArgument (expression : Expr) : MetaM Bool := do
     if type == mkSort .zero then return true
     unless ← isProp type do
       if type.isForall then
-        -- A predicate such as `Set α = α → Prop` is a value; a family into
+        -- A predicate of type `α → Prop` is a value; a family into
         -- `Sort v` is not.
         let family ← forallTelescopeReducing type fun _ result => do
           let result ← whnf result

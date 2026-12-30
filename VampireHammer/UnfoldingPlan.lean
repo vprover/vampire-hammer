@@ -396,16 +396,23 @@ def apply (planned : Array Name) (type : Expr) (constructors : Bool := true) : M
       -- A projection may expose a predicate wrapper after its arguments
       -- have reduced. Compute the whole redex without opening membership
       -- on arbitrary sets, whose IR sort is opaque.
-      if e.isAppOf ``Membership.mem then
-        if let some step ← (try expansion? e catch _ => pure none) then
-          if let some reduced ← computePredicateWrapper? step.body then
-            -- Expose logical structure and direct predicate variables.
-            -- Leave named relations to the problem-wide plan so they
-            -- remain aligned with membership facts in other premises.
-            let head := reduced.getAppFn
-            if reduced.isForall || head.isFVar ||
-                head.constName?.any SourceNormalization.logicalHeads.contains then
-              return .visit reduced
+      if e.isAppOfArity ``Membership.mem 5 then
+        let set := e.appFn!.appArg!
+        let reduced? ← if set.isAppOfArity `Set.ofPred 2 then do
+            -- Mathlib stores the predicate in a structure field. Check
+            -- the membership instance before projecting that field.
+            let body := (mkApp set.appArg! e.appArg!).headBeta
+            if ← withNewMCtxDepth (isDefEq e body) then pure (some body) else pure none
+          else do
+            let some step ← (try expansion? e catch _ => pure none) | pure none
+            computePredicateWrapper? step.body
+        if let some reduced := reduced? then
+          -- Expose logical structure and direct predicate variables.
+          -- Leave named relations aligned with other membership facts.
+          let head := reduced.getAppFn
+          if reduced.isForall || head.isFVar ||
+              head.constName?.any SourceNormalization.logicalHeads.contains then
+            return .visit reduced
     if (← steps.get) == 0 then return .done e
     if planned.isEmpty then return .done e
     unless ← candidateHead e do return .done e
@@ -577,10 +584,8 @@ private def appliesFunction (e : Expr) (opaqueSets : Bool) : MetaM Bool := do
   return true
 
 /-- Whether the expansion `body` of `e` keeps the types the prover sees.
-Lean identifies `Set α` with `α → Prop`; with opaque sets the translation does
-not, so `setOf p ↦ p` (a predicate where a set was) or `Set.Mem s x ↦ s x` (a
-set applied to an element) would make every fact it opens ill-typed. The
-expansion must have the type of `e` as the translation reads types
+With opaque sets the translation keeps a set distinct from its predicate.
+The expansion must have the type of `e` as the translation reads types
 (`irTypeEq`; type synonyms are read through), and apply only terms of
 function type. -/
 private def preservesTypes (e body : Expr) : MetaM Bool := do

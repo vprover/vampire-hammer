@@ -284,6 +284,15 @@ example (rule : ∀ {α : Type} [Inhabited α] (a : α), tag a = a)
       #["focused route/tf1 failed during search", "focused model specialization/tf0 replayed successfully"]
       #["wide route"]
 
+-- Force the initial checkpoint to expire before the rich TF1 query.
+set_option vampire.irStagedExportHeartbeats 1 in
+example (rule : ∀ {α : Type} [Inhabited α] (a : α), tag a = a)
+    {α : Type} [Inhabited α] (n : α) : tag n = n := by
+  run_tac do
+    expectRoutes (← `(tactic| vampire only [*]))
+      #["focused route/tf1 failed during search", "focused compact route/tf0 replayed successfully"]
+      #["wide route"]
+
 set_option vampire.irFocusedSpecialization false in
 example (rule : ∀ {α : Type} [Inhabited α] (a : α), tag a = a)
     {α : Type} [Inhabited α] (n : α) : tag n = n := by

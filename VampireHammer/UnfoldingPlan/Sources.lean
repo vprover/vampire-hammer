@@ -12,6 +12,63 @@ open Lean Meta Export
 
 private def maxApplications := 8
 
+/-- Unfold a small wrapper when the operation it hides is named by a
+selected rule. Inspect definition bodies, never open terms extracted
+from under the selected theorem's binders. -/
+def linkedWrapper? (target : Expr) (hints : Array Lemma) : MetaM (Option Name) := do
+  let available (name : Name) (except? : Option Expr := none) :=
+    hints.any fun h => except? != some h.type && (h.type.find? (·.isConstOf name)).isSome
+  let body? (name : Name) : MetaM (Option Expr) := do
+    let some (.defnInfo info) := (← getEnv).find? name | return none
+    if (← getReducibilityStatus name) == .irreducible || !(← eligible name) then return none
+    let body := info.value.getLambdaBody.consumeMData
+    if body.sizeWithoutSharing > maxGrowth then return none
+    return some body
+  -- In x ∈ S ↔ y ∈ S a preimage exposes the map whose action the
+  -- selected rules describe. Preserve S when a rule uses S directly.
+  if target.isAppOfArity ``Iff 2 then
+    let lhs := target.appFn!.appArg!
+    let rhs := target.appArg!
+    if lhs.isAppOfArity ``Membership.mem 5 && rhs.isAppOfArity ``Membership.mem 5 then
+      let set := lhs.appFn!.appArg!
+      if set == rhs.appFn!.appArg! then
+        if let some name := set.getAppFn.constName? then
+          unless available name do
+            if let some body ← body? name then
+              if body.isAppOfArity `Set.preimage 4 then
+                let map := body.appFn!.appArg!
+                if map.getAppFn.constName?.any (fun n => available n) then return some name
+  -- A disjunction can leave one alternative opaque, even though a
+  -- selected rule handles the common operation of both conditional arms.
+  for hint in hints do
+    let result := hint.type.getForallBody
+    unless result.isAppOfArity ``Or 2 do continue
+    for branch in result.getAppArgs do
+      let some (_, lhs, rhs) := branch.eq? | continue
+      for term in #[lhs, rhs] do
+        let some name := term.getAppFn.constName? | continue
+        if available name (some hint.type) || (target.find? (·.isConstOf name)).isSome then continue
+        let some body ← body? name | continue
+        unless body.isAppOfArity ``ite 5 do continue
+        let some op := body.appArg!.getAppFn.constName? | continue
+        if body.appFn!.appArg!.isAppOf op && available op (some hint.type) then return some name
+  return none
+
+/-- Realize equations before launching search workers. Restrict this to
+recursive definitions from the current module at the head of an equality
+operand. Never expand the recursor itself. -/
+def recursiveGoalHead? (target : Expr) : MetaM (Option Name) := do
+  let some (_, lhs, rhs) := target.eq? | return none
+  let env ← getEnv
+  for term in #[lhs, rhs] do
+    unless term.isApp do continue
+    let some name := term.getAppFn.constName? | continue
+    if (env.getModuleIdxFor? name).isSome || !(← isRecursiveDefinition name) then continue
+    if (← getReducibilityStatus name) == .irreducible then continue
+    let some equations ← getEqnsFor? name | continue
+    if !equations.isEmpty && equations.size ≤ 8 then return some name
+  return none
+
 /-- A curried relation lift can expose the same lift at the next argument.
 Stop at a different predicate so that, for example, the final comparison
 keeps the problem's order symbol. -/
@@ -33,6 +90,13 @@ def applicationCandidate (type : Expr) : Bool := Id.run do
   if SourceNormalization.logicalHeads.contains head then return false
   let args := conclusion.getAppArgs
   return !args.all (·.isBVar) && (type.isForall || args.any (·.isAppOf head))
+
+/-- A selected local hypothesis may itself be a named universal property,
+including a nullary proposition. Do not unfold arbitrary global theorems. -/
+private def applicationSource (lemma : Lemma) : Bool :=
+  applicationCandidate lemma.type ||
+    (lemma.proof.isFVar && !lemma.type.isForall &&
+      lemma.type.getAppFn.constName?.any (!SourceNormalization.logicalHeads.contains ·))
 
 /-- Compile a quantified property of a fixed operator. Generic laws about
 arbitrary predicates do not supply a first-order application. -/
@@ -72,7 +136,7 @@ def forGoal (hints : Array Lemma) (explicit : Array Name := #[]) : MetaM Plan :=
     -- Local properties can supply witnesses when their binders are exposed.
     if hint.proof.isConst && !explicit.contains head && !folded.contains head then
       folded := folded.push head
-    unless align && applications.size < maxApplications && applicationCandidate hint.type &&
+    unless align && applications.size < maxApplications && applicationSource hint &&
         !hint.type.hasMVar && !(← budget.exhausted) do continue
     if let some (some rule) ← budget.run (application? hint) then
       applications := applications.push rule
@@ -151,7 +215,7 @@ private def Plan.collectApplications (p : Plan) (lemmas : Array Lemma) (limit : 
   let budget ← SearchBudget.create 4000
   for lemma in lemmas do
     if rules.size >= limit || (← budget.exhausted) then break
-    unless applicationCandidate lemma.type do continue
+    unless applicationSource lemma do continue
     let template? := p.applications.find? fun a =>
       a.params == lemma.params && (a.source == lemma.type ||
         (p.explicit.contains a.head && a.expanded == lemma.type))

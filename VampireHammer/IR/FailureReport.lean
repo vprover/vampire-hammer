@@ -1,4 +1,5 @@
 import VampireHammer.IR.SearchClock
+import VampireHammer.IR.Certificates
 import Std.Sync.Mutex
 
 /-! Diagnostics for one tactic call, independent of Lean's rollback and search scheduling. -/
@@ -10,7 +11,7 @@ open Lean
 inductive Stage where
   | preparation | premiseSelection | premiseNormalization | grounding
   | definitionAlignment | inverseDiscovery | translation | rendering | export
-  | search | process | solverOutput
+  | search | process | solverOutput | unavailableCertificate
   | status (verdict : String) (limitMs : Option Nat)
   | budget (remainingMs : Nat)
   | decode (verdict : String) | validation (verdict : String) | replay (verdict : String)
@@ -28,6 +29,7 @@ def Stage.label : Stage → String
   | .rendering => "TPTP rendering"
   | .export => "export"
   | .search | .status .. | .budget _ | .solverOutput => "search"
+  | .unavailableCertificate => "certificate lookup"
   | .process => "Vampire process"
   | .decode _ => "proof decoding"
   | .validation _ => "proof validation"
@@ -55,6 +57,7 @@ structure Recorder where
   /-- Shared even across successful scopes. A refutation on a completed
   decomposition branch still rules out an all-model result for the call. -/
   private searchResults : Std.Mutex SearchResults
+  certificates : Certificates.Session := .normal
 
 def noteSearchVerdict (report? : Option Recorder) (verdict : String) : BaseIO Unit := do
   let some report := report? | return
@@ -73,7 +76,7 @@ def canLeaveOpen (report : Recorder) : BaseIO Bool := do
     match entry.stage with
     | .process | .solverOutput | .preparation | .premiseSelection | .proofCheck
     | .decode _ | .validation _ => return false
-    | .budget _ | .replay _ => attempted := true
+    | .budget _ | .replay _ | .unavailableCertificate => attempted := true
     | .status verdict _ =>
       if isModelVerdict verdict || ["Timeout", "GaveUp", "ResourceOut", "Unknown"].contains verdict then
         attempted := true
@@ -140,6 +143,7 @@ def withScope [Monad m] [MonadLiftT BaseIO m] [MonadFinally m]
 
 private def Stage.summary (stage : Stage) : String :=
   match stage with
+  | .unavailableCertificate => "no saved certificate matches this export"
   | .process => "Vampire process failed. Check vampire.executable and the prover options."
   | .solverOutput => "Vampire's portfolio worker lost its output before returning a verdict"
   | .status verdict limit? =>
@@ -188,8 +192,9 @@ private def Entry.priority (entry : Entry) : Nat :=
   | _ => 3
 
 def withReport (action : Recorder → Elab.Tactic.TacticM α)
-    (heading : String := "vampire: failed to close the goal") : Elab.Tactic.TacticM α := do
-  let report : Recorder := ⟨← Std.Mutex.new #[], ← Std.Mutex.new .none⟩
+    (heading : String := "vampire: failed to close the goal")
+    (certificates : Certificates.Session := .normal) : Elab.Tactic.TacticM α := do
+  let report : Recorder := ⟨← Std.Mutex.new #[], ← Std.Mutex.new .none, certificates⟩
   tryCatchRuntimeEx (action report) fun error => do
     let .error ref _ := error | throw error
     let entries ← report.entries.atomically (m := BaseIO) get

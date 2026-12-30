@@ -61,8 +61,11 @@ partial def literalPermutation (source target : List Expr) : MetaM (Option Expr)
 private def negatedEquality? (literal : Expr) : MetaM (Option (Expr × Expr)) := do
   let literal ← whnf literal
   unless literal.isForall do return none
-  unless ← isDefEq literal.bindingBody! (mkConst ``False) do return none
   let some (_, left, right) := literal.bindingDomain!.eq? | return none
+  -- Only a nondependent arrow can represent negation. The body of a
+  -- dependent forall would have a loose variable outside its binder.
+  if literal.bindingBody!.hasLooseBVars then return none
+  unless ← isDefEq literal.bindingBody! (mkConst ``False) do return none
   pure (some (left, right))
 
 /-- Produce the propositional equivalence accepted for one literal bridge.

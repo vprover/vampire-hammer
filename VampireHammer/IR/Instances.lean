@@ -348,7 +348,7 @@ stays polymorphic, with its instances as variables of class sorts, and the
 prover gets the definitional equalities it needs to use it.
 
 Each polymorphic source is matched against the ground instance prefixes as in
-`monomorphize`. For a match, the source is instantiated in Lean only to read
+`monomorphize`. For a match, the source is instantiated in Lean to read
 off its ground instance prefixes. Each of them that is definitionally equal (at
 instance transparency) to a ground prefix of the problem with the same head
 but differs syntactically can also give, for each pair of definitionally
@@ -356,10 +356,12 @@ equal instance arguments of the same type, an equation proved by
 `rfl`. For `add_comm` and a goal on `ℕ`:
 `instHAdd(toAdd(I)) = instHAdd(instAddNat)`, with `I` the synthesized
 `AddCommMagma ℕ` instance. Superposition into the lemma unifies its instance
-variable with `I` and rewrites its operation to the goal's. Returns only the
-equations (at most `limit` matches per source). -/
-def instanceEquations (sources : Array Source) (fixedLevels : List Name) (limit : Nat := 8) :
-    MetaM (Array Source) := do
+variable with `I` and rewrites its operation to the goal's. Also retain a bounded set
+of matched proofs for selected premises, without feeding them back into
+the matching pass or removing the polymorphic premises. -/
+private def matchInstances (sources : Array Source) (fixedLevels : List Name) (limit : Nat)
+    (selected : Name → Bool) : MetaM (Array Source × Array Source) := do
+  let mut copies := #[]
   let canEquate (l r : Expr) : MetaM Bool :=
     withNewMCtxDepth <| withTransparency .instances do
       return (← isDefEq l r) && (← isDefEq (← inferType l) (← inferType r))
@@ -382,10 +384,15 @@ def instanceEquations (sources : Array Source) (fixedLevels : List Name) (limit 
     let saved ← saveState
     let insts ← try instantiations source levelParams kinds ground limit catch _ => pure #[]
     saved.restore
+    let mut retained := 0
     for inst in insts do
       let saved ← saveState
       let some instance_ ← (try instantiate source levelParams kinds inst catch _ => pure none)
         | saved.restore; continue
+      if copies.size < 12 && retained < 2 && source.role == .axiom && selected source.name &&
+          kinds.contains false && instance_.proof?.any (!·.hasMVar) then
+        copies := copies.push {instance_ with name := source.name ++ Name.mkSimple s!"instance_{retained}"}
+        retained := retained + 1
       for lemmaPrefix in ← prefixes instance_.statement do
         if lemmaPrefix.hasMVar then continue
         for g in ground do
@@ -435,7 +442,12 @@ def instanceEquations (sources : Array Source) (fixedLevels : List Name) (limit 
             { name := Name.mkSimple s!"instance_eq_{equations.size}", statement, proof? := some proof }
       saved.restore
     trace[vampire] "IR instance equations after {source.name}: {equations.size}"
-  return equations
+  return (equations, copies)
+
+/-- Only the instance equations, without additional lemma instances. -/
+def instanceEquations (sources : Array Source) (fixedLevels : List Name) (limit : Nat := 8) :
+    MetaM (Array Source) := do
+  return (← matchInstances sources fixedLevels limit (fun _ => false)).1
 
 /-- Whether two instances of the same class at differently spelled types are
 equal at default transparency, within a small budget: an instance
@@ -453,26 +465,29 @@ private def transported (r e : Expr) : MetaM Bool := do
 (at instance transparency, or along a type synonym: `transported`), in
 statement order. -/
 def canonicalize (sources : Array Source) : MetaM (Array Source) := do
-  let representatives ← IO.mkRef (#[] : Array Expr)
-  let isInstance ← IO.mkRef (Std.HashMap.emptyWithCapacity : Std.HashMap Expr Bool)
+  -- Keep first-occurrence order within each class. Repeated occurrences
+  -- of a large instance can otherwise redo the same transport checks.
+  let representatives ← IO.mkRef (Std.HashMap.emptyWithCapacity : Std.HashMap Name (Array Expr))
+  let cache ← IO.mkRef (Std.HashMap.emptyWithCapacity : Std.HashMap Expr (Option Expr))
   let rec visit (e : Expr) : MetaM Expr := do
     -- Local instances (free variables of class type) take part as well:
     -- `Colex.instAdd α inst` and `inst` are one instance.
     if !e.hasLooseBVars && !e.hasMVar && (e.isApp || e.isConst || e.isFVar) then
-      let known? := (← isInstance.get)[e]?
-      let instance_ ← match known? with
-        | some b => pure b
-        | none =>
-          let b ← try pure (← isClass? (← inferType e)).isSome catch _ => pure false
-          isInstance.modify (·.insert e b)
-          pure b
-      if instance_ then
-        for r in ← representatives.get do
-          if r == e then return e
-          if ← withNewMCtxDepth <| withTransparency .instances (isDefEq r e) then return r
-          if ← transported r e then return r
-        representatives.modify (·.push e)
-        return e
+      if let some known := (← cache.get)[e]? then
+        if let some r := known then return r
+      else
+        let cls? ← try isClass? (← inferType e) catch _ => pure none
+        if let some cls := cls? then
+          let candidates := (← representatives.get).getD cls #[]
+          for r in candidates do
+            if (← withNewMCtxDepth <| withTransparency .instances (isDefEq r e)) ||
+                (← transported r e) then
+              cache.modify (·.insert e (some r))
+              return r
+          representatives.modify (·.insert cls (candidates.push e))
+          cache.modify (·.insert e (some e))
+          return e
+        cache.modify (·.insert e none)
     match e with
     | .app f a => return mkApp (← visit f) (← visit a)
     | .lam n d b bi => return .lam n (← visit d) (← visit b) bi
@@ -484,6 +499,30 @@ def canonicalize (sources : Array Source) : MetaM (Array Source) := do
   sources.mapM fun source => do
     let statement ← visit source.statement
     return { source with statement }
+
+/-- Reuse the matches made by the equations pass. Align each copy to the
+original problem's dictionaries before comparing statements. Only the
+original sources participate in matching, including on the wide route. -/
+def specializedEquations (sources : Array Source) (fixedLevels : List Name)
+    (selected : Name → Bool) : MetaM (Array Source) := do
+  let (equations, copies) ← matchInstances sources fixedLevels 8 selected
+  if copies.isEmpty then return equations
+  let budget ← Export.SearchBudget.create 1500
+  let some extras ← budget.run (do
+      let aligned ← canonicalize (sources ++ copies)
+      let mut seen := sources.foldl (fun s src => s.insert src.statement) ({} : Std.HashSet Expr)
+      let mut extras := #[]
+      for copy in aligned.extract sources.size aligned.size do
+        if seen.contains copy.statement then continue
+        let some proof := copy.proof? | continue
+        check proof
+        unless ← isDefEq (← inferType proof) copy.statement do continue
+        seen := seen.insert copy.statement
+        extras := extras.push copy
+      return extras) | return equations
+  trace[vampire.routes] "instance specialization added {extras.size} checked copies"
+  return equations ++ extras
+
 
 /-! ## Binders the IR cannot quantify over -/
 
@@ -510,7 +549,7 @@ def unrepresentableBinders (statement : Expr) : MetaM (Array Nat) :=
     -- `[Group G]` is the sort `MulAction(G, α)`.
     let options ← getOptions
     let erase := vampire.irEraseInstanceSorts.get options &&
-      vampire.irInstanceMode.get options == "equations"
+      vampire.irInstanceMode.get options != "monomorphize"
     let mut others : Array FVarId := #[]
     let mut instanceBinders : Array FVarId := #[]
     let mut result := #[]
@@ -959,6 +998,34 @@ def specializePrefixes (source : Source) (observations : MetaM (Array Expr))
     if types.isEmpty then return #[]
     instantiations source levelParams kinds (ground ++ types) limit true
   attempts.filterMapM (instantiate source levelParams kinds)
+
+/-- A small first attempt using only observed instance prefixes. Never
+specialize generated laws or use a new instance to trigger another match.
+The wide export retains the general premises as well. -/
+def focusedInstances (sources : Array Source) (fixedLevels : List Name)
+    (selected : Name → Bool) : MetaM (Array Source) := do
+  let budget ← Export.SearchBudget.create 2200
+  let some ground ← budget.run (groundPrefixes sources) | return sources
+  if ground.isEmpty then return sources
+  let mut result := #[]
+  let mut count := 0
+  for source in sources do
+    if count >= 12 || source.role != .axiom || !selected source.name || source.proof?.isNone then
+      result := result.push source
+      continue
+    let copies ← budget.run do
+      let kinds ← leadingBinders source.statement
+      unless kinds.contains false && kinds.contains true do return #[]
+      specializePrefixes source (pure ground) fixedLevels (min 2 (12 - count))
+    let some copies := copies | result := result.push source; continue
+    if copies.isEmpty then
+      result := result.push source
+    else
+      for (copy, i) in copies.zipIdx do
+        result := result.push { copy with name := source.name ++ Name.mkSimple s!"instance_{i}" }
+        count := count + 1
+  trace[vampire.routes] "focused instance specialization produced {count} copies"
+  return result
 
 /-- Specialize selected binders against applications observed in the checked export. -/
 def specializeAgainst (source : Source) (observations : Array Source) (fixedLevels : List Name)

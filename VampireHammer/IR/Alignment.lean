@@ -30,8 +30,13 @@ Use one representative even on the reduced export. For polymorphic facts,
 the paths can agree only after instantiation, so include checked equations
 between the instance terms. Both steps share a budget on the base route. -/
 def ExportProfile.normalizeInstances (profile : ExportProfile) (sources : Array Source)
-    (fixedLevels : List Name) (monomorphize : Bool) : MetaM (Array Source) := do
-  unless vampire.irInstances.get (← getOptions) do return sources
+    (fixedLevels : List Name) (selected : Name → Bool := fun _ => false) : MetaM (Array Source) := do
+  let options ← getOptions
+  unless vampire.irInstances.get options do return sources
+  let mode := vampire.irInstanceMode.get options
+  let monomorphize := mode == "monomorphize"
+  if profile == .focused && mode == "specialize" then
+    return ← Instances.canonicalize (← Instances.focusedInstances sources fixedLevels selected)
   if profile == .base then
     let budget ← Export.SearchBudget.create 1000
     let some sources ← budget.run (Instances.canonicalize sources) | return sources
@@ -40,6 +45,10 @@ def ExportProfile.normalizeInstances (profile : ExportProfile) (sources : Array 
     return sources ++ (equations.getD #[]).extract 0 8
   let sources ← Instances.canonicalize sources
   if monomorphize then return sources
+  if mode == "specialize" then
+    let budget ← Export.SearchBudget.create 8000
+    let extra ← budget.run (Instances.specializedEquations sources fixedLevels selected)
+    return sources ++ extra.getD #[]
   return sources ++ (← Instances.instanceEquations sources fixedLevels)
 
 /-- Shared decisions for the primary and ground exports. Discovery itself

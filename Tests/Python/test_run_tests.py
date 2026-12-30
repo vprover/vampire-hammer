@@ -17,6 +17,16 @@ spec.loader.exec_module(runner)
 
 
 class RunnerTests(unittest.TestCase):
+    def test_panic_fails_even_with_zero_exit(self):
+        def fake_lean(*args, stdout, **kwargs):
+            stdout.write("PANIC at Lean.Meta.whnfEasyCases: loose bvar in expression\n")
+            return unittest.mock.Mock(wait=lambda **kwargs: 0)
+
+        with tempfile.TemporaryDirectory() as folder, patch.object(runner.subprocess, "Popen", fake_lean):
+            result = runner.run_test(runner.PROJECT / "Tests/Backend/ClauseTests.lean", Path(folder), 10, None)
+        self.assertTrue(result["panicked"])
+        self.assertFalse(result["passed"])
+
     def test_suites_partition_all_regressions(self):
         all_files = set(runner.regression_files("all"))
         certificates = set(runner.regression_files("certificates"))
@@ -79,7 +89,7 @@ class RunnerTests(unittest.TestCase):
         modules = {test_id.split('.')[0] for test_id in runner.test_ids(runner.python_tests())}
         self.assertEqual(modules, {
             "test_run_tests", "test_benchmark_mathlib", "test_evaluate_premises", "test_clause_feedback",
-            "test_analyze_saturations",
+            "test_analyze_saturations", "test_replay_certificates",
         })
 
     def test_invalid_paths_and_ambiguous_basenames_are_rejected(self):

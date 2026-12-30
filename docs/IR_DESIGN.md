@@ -260,12 +260,12 @@ The prover does not see Lean's definitional equalities. A lemma such as
 its `+` as `hAdd(instHAdd(toAdd(inst)), a, b)`, while a goal on `ℕ` writes
 `hAdd(instHAdd(instAddNat), x, y)`. The two instance terms are equal by
 unfolding, but for Vampire they are unrelated, so the lemma never applies.
-`vampire.irInstances` bridges this in one of two modes
-(`vampire.irInstanceMode`, `IR/Instances.lean`). Both first match each
+`vampire.irInstances` bridges this in one of three modes
+(`vampire.irInstanceMode`, `IR/Instances.lean`). All three match each
 polymorphic fact's *instance prefixes* (`@HAdd.hAdd α α α inst`, up to the
 last instance argument) against the ground prefixes of the problem. Type
 parameters and universe levels are pattern variables, instance binders are
-synthesized, and Lean's unifier works at instance transparency. Both also
+synthesized, and Lean's unifier works at instance transparency. All three also
 replace closed instance terms that are definitionally equal by the first one
 met. Local instances (free variables of class type) take part, and two
 instances of one class at differently spelled types are also compared at
@@ -291,13 +291,21 @@ type synonym (`Colex.instAdd α inst` and `inst`).
   ground atom that instantiates an existing parametric atom (the lemma's
   numeral family at `ℤ`) is reified as that atom applied
   (`Reify.atomFamilyInstance?`) rather than merged with a defeq ground atom.
+* **`"specialize"`** tries a focused export that specializes closed operations
+  and replaces only directly matched selected premises. Its wide export
+  keeps the general facts and operation symbols and retains checked
+  instances of selected premises from the equations pass,
+  up to two per premise and twelve in total. The copies use the problem's
+  canonical dictionaries. They do not seed another round of this pass.
+  The optional alternative uses plain equations. Neither route requests
+  full instance monomorphization.
 * **`"monomorphize"` (the alternative attempt).** The fact is instantiated at each match (its proof
   applied accordingly; at most 8 per fact) and a ground instance prefix
   becomes one symbol (`c0_hAdd : ℕ × ℕ > ℕ`), so no class types become sorts.
   Prefixes that mention type variables are not specialized, since a key on
   `List.{u}` could not be shared with one on `List.{0}`.
 
-Both are definitional, so source proofs and replay are unchanged. In the
+All three are definitional, so source proofs and replay are unchanged. In the
 equations mode, a type argument of a polymorphic symbol must be nonempty in
 replay. A local type without an element (`α` in `xs ++ ys` with no `a : α`)
 therefore makes the first attempt decline, and deferred inhabitants prove it

@@ -22,6 +22,24 @@ private def hint (name : Name) : MetaM Premise.Premise := do
   return { proof := mkConst name (info.levelParams.map Level.param), statement := info.type
            levelParams := info.levelParams.toArray, origin := .hint name.toString }
 
+private def nextIndex (x : Nat) := x + 1
+private def pullback (s : Set Nat) := nextIndex ⁻¹' s
+private theorem nextIndex_eq (x : Nat) : nextIndex x = x + 1 := rfl
+private theorem pullback_rule (s : Set Nat) (x : Nat) : x ∈ pullback s ↔ nextIndex x ∈ s := Iff.rfl
+private theorem testGoal (s : Set Nat) (x : Nat) : x ∈ pullback s ↔ x ∈ pullback s := Iff.rfl
+
+run_meta do
+  let asLemma (n : Name) : MetaM Lemma := do
+    let h ← hint n
+    return ⟨⟨h.proof, h.statement, .leaf "selected"⟩, h.levelParams⟩
+  let rule ← asLemma ``nextIndex_eq
+  let keep ← asLemma ``pullback_rule
+  forallTelescope (← getConstInfo ``testGoal).type fun _ goal => do
+    unless (← UnfoldingPlan.linkedWrapper? goal #[rule]) == some ``pullback do
+      throwError "failed to expose the selected map"
+    if (← UnfoldingPlan.linkedWrapper? goal #[rule, keep]).isSome then
+      throwError "unfolded a set with its own membership rule"
+
 -- The guard is in the local context but absent from the selected facts.
 -- It must remain an antecedent. Each assertion uses only its own source.
 run_meta do

@@ -27,6 +27,42 @@ private def lemmaOf (name : Name) : MetaM Lemma := do
   let proof := mkConst name (info.levelParams.map Level.param)
   return ⟨⟨proof, info.type, .leaf s!"❰{name}❱"⟩, info.levelParams.toArray⟩
 
+private def iterateStep : Nat → Nat
+  | 0 => 0
+  | n + 1 => iterateStep n + 1
+
+private def branchValue (n : Nat) := n + 1
+private def wrapped (n : Nat) := if n = 0 then branchValue n else branchValue (n + 1)
+private theorem choiceRule (n : Nat) : wrapped n = 0 ∨ True := Or.inr trivial
+private theorem branchRule (n : Nat) : branchValue n ≠ 0 := Nat.succ_ne_zero _
+private theorem keepWrapper (n : Nat) : wrapped n = wrapped n := rfl
+
+run_meta do
+  let recursive := mkApp (mkConst ``iterateStep) (mkNatLit 2)
+  unless (← UnfoldingPlan.recursiveGoalHead? (← mkEq recursive (mkNatLit 2))) == some ``iterateStep do
+    throwError "recursive equations were not realized"
+  let target := mkConst ``False
+  let choice ← lemmaOf ``choiceRule
+  let branch ← lemmaOf ``branchRule
+  unless (← UnfoldingPlan.linkedWrapper? target #[choice, branch]) == some ``wrapped do
+    throwError "missed a conditional linking two selected rules"
+  for hints in #[#[choice], #[choice, branch, ← lemmaOf ``keepWrapper]] do
+    if (← UnfoldingPlan.linkedWrapper? target hints).isSome then
+      throwError "unfolded an unlinked or shared definition"
+
+private def localProperty : Prop := ∀ n : Nat, n = n
+
+run_meta do
+  let type := mkConst ``localProperty
+  withLocalDeclD `h type fun h => do
+    let lemma : Lemma := ⟨⟨h, type, .leaf "lctxLem h"⟩, #[]⟩
+    let rules ← UnfoldingPlan.applicationRules #[lemma]
+    unless rules.size == 1 && rules[0]!.type.isForall do
+      throwError "did not expose the quantified local hypothesis"
+    check rules[0]!.proof
+    unless ← isDefEq (← inferType rules[0]!.proof) rules[0]!.type do
+      throwError "invalid expansion"
+
 run_meta do
   let lemma ← lemmaOf ``preserves_itself
   let entries ← Export.DefinitionAlignment.applicationRules #[lemma, lemma, ← lemmaOf ``folded_disjunction]

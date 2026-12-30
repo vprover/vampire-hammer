@@ -70,7 +70,7 @@ register_option vampire.irEncodingFirst : Bool := {
 
 register_option vampire.irInstanceMode : String := {
   defValue := "equations"
-  descr := "vampire with irInstances: \"monomorphize\" instantiates facts with instance arguments where they meet the problem and specializes constants to their ground instances; \"equations\" keeps facts polymorphic and exports the definitional equalities between instance terms (proved by rfl)"
+  descr := "Instance export: \"equations\" keeps polymorphic premises with instance equalities, \"specialize\" also includes bounded checked copies at observed instances, and \"monomorphize\" replaces matched premises and specializes operation symbols"
 }
 
 register_option vampire.irGroundingMode : String := {
@@ -100,12 +100,12 @@ register_option vampire.irIndexedInversion : Bool := {
 
 register_option vampire.irEraseInstanceSorts : Bool := {
   defValue := false
-  descr := "vampire with irInstanceMode \"equations\": sorts do not depend on instances (`@MulAction G α inst` is the sort `MulAction(G, α)`), so a fact over dependent instance binders (`[Group G] [MulAction G α]`) stays polymorphic; replay recovers each instance from the instance terms recorded with the symbols (`IR.Annotations`) or by unification within its step"
+  descr := "vampire with irInstanceMode \"equations\" or \"specialize\": sorts do not depend on instances (`@MulAction G α inst` is the sort `MulAction(G, α)`), so a fact over dependent instance binders (`[Group G] [MulAction G α]`) stays polymorphic; replay recovers each instance from the instance terms recorded with the symbols (`IR.Annotations`) or by unification within its step"
 }
 
 register_option vampire.irAlternativeAttempt : Bool := {
   defValue := true
-  descr := "vampire with irInstances, when a selected fact is polymorphic over a class instance: also search the goal's export in the other irInstanceMode (\"monomorphize\" behind the default \"equations\", and the reverse), racing the other renderings in parallel mode and after they fail otherwise"
+  descr := "For class-polymorphic premises, also try \"monomorphize\" from \"equations\" and plain \"equations\" from the other modes. Parallel searches can race the alternatives."
 }
 register_option vampire.irAlternativeShare : Nat := {
   defValue := 30

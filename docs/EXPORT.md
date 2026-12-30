@@ -296,11 +296,41 @@ never applies. Before translation:
   [Instance matching tests](../Tests/IR/ChainedInstanceTests.lean)
 * **Canonical instances** (`Instances.canonicalize`): closed instance terms
   that are equal at instance transparency become the first one met.
+  A bounded check also recognizes transport along type synonyms. Candidates
+  are grouped by class and each export caches the representative of each
+  instance term.
 
 The **equations** mode (`irInstanceMode "equations"`, the default) keeps
 facts polymorphic and exports the equations between their instance terms and
-the problem's instead. The other mode is searched as the *alternative route*
-below (`vampire.irAlternativeAttempt`).
+the problem's instead. Its alternative route uses monomorphization.
+
+Use `vampire only (irInstanceMode := "specialize") [add_comm]` to keep
+the general theorem and include a checked copy for an observed addition.
+The focused export tries a small problem first. It replaces directly
+matched premises with their instances and treats closed operations as
+symbols. It skips generated laws and does not revisit matches. The wide
+export keeps the general premises and their operation symbols, reusing
+matches found while generating the instance equations. Each pass takes
+at most two copies per selected premise and twelve in total. The alternative
+uses plain equations, so no route requests full instance monomorphization. Set `irAlternativeAttempt := false` to test the primary
+route alone. Independent grounding for dependent binders and universe
+constraints still applies.
+
+The unfolding plan also examines selected local hypotheses such as
+`h : MyProperty`. If one eligible definition step exposes universal binders,
+the exporter can supply the expanded implication alongside the original.
+The usual rule count and expression growth limits apply.
+
+With the default plan and definition alignment, the root goal also gets
+a shared 1,500-heartbeat check when both `unfold` and `defeq` are empty.
+For an equality headed on either side by a recursive definition from
+the current module, equation closure can supply up to eight defining
+equations. Otherwise the plan can open one small wrapper when a selected
+rule mentions the operation it hides. This covers membership on both
+sides of an equivalence in the same preimage, and an equality in a
+disjunction whose conditional branches use the same operation. A rule
+that already mentions the wrapper separately prevents this expansion.
+The route trace reports the inferred name.
 
 Before search, the equations route can recover a selected lemma that
 failed IR translation. It matches just the rejected premises against the
@@ -566,6 +596,13 @@ law still needs evidence. These attempts have a 256-heartbeat limit and
 Lean checks the completed witness.
 [Class witness tests](../Tests/Replay/ClassInhabitationTests.lean)
 
+Replay can also build a witness for a range whose name has disappeared
+during normalization. For `{x // ∃ y, f y = x}` and the reversed equality,
+it chooses a value from a provably nonempty domain and packages its image
+with the existential proof. Neither the domain nor the image expression
+may depend on `x`.
+[Subtype witness tests](../Tests/Replay/SubtypeInhabitationTests.lean)
+
 With `vampire.irProofDirectedGrounding` enabled, a validated same-universe
 TF1 certificate can also trigger a ground retry when replay reports that
 it has no `Nonempty` instance or local value for a sort. For facts with
@@ -725,14 +762,24 @@ The wide routes then add facts over the ground problem (`alignedFacts`).
   ground pass.
 
 * **Iterative discovery** (enabled by default).
-  On the wide route in equations mode, the exporter indexes selected
-  polymorphic premises by the constants in their statements. It first
-  visits aligned negations, then the negated goal and the remaining facts.
-  A new closed operation prefix, including its instance arguments, triggers
-  matching against premises that mention the operation. For example, after
-  reducing pointwise subtraction at an argument, a subtraction law can
-  match the scalar operation even when the original goal only mentioned
-  subtraction of maps. Each match keeps the original premise and adds a
+  On the wide route in equations and specialize modes, the exporter
+  indexes selected polymorphic premises by the constants in their statements.
+  Matching starts from the negated goal, aligned negations and selected
+  local hypotheses. Each newly reached operation supplies a closed prefix
+  that includes its type and instance arguments. This triggers matching
+  against selected premises that mention the operation.
+
+  Other input facts remain available to Vampire. They can trigger more
+  specializations once they share an exact prefix with a reached operation.
+  For example, a goal using multiplication on matrices can activate an
+  equation about matrix multiplication that also exposes scalar multiplication.
+  An unrelated multiplication on a different type cannot start a chain just
+  because it has the same name. Discovery indexes waiting facts by prefix
+  and schedules each at most once when a later match makes it relevant.
+  The trace under `trace.vampire.routes` counts these later activations
+  as `linked`.
+
+  Each match keeps the original premise and adds a
   proof-checked specialization. The specialization and, when
   `vampire.irEquationClosure` is enabled, its definition equations can
   trigger further matches.
@@ -754,8 +801,10 @@ The wide routes then add facts over the ground problem (`alignedFacts`).
 
   Per variant the worklist allows 256 tasks, four derivation steps,
   four instances per premise, 64 additional statements, 32,000 expression
-  nodes across those statements and 10,000 Lean heartbeats. Final IR
-  translation and prover search have their own costs. Use
+  nodes across those statements and 10,000 Lean heartbeats. Jobs use up
+  to 95% of the available heartbeat allowance so a late timeout can still
+  leave time to return the checked facts. Final IR translation and prover
+  search have their own costs. Use
   `set_option trace.vampire.routes true` to see the source, trigger, depth,
   statement size and task allocations. Disable the worklist with
   `set_option vampire.irIterativeDiscovery false`. To test it
@@ -883,7 +932,13 @@ second for the initial query and can use the rest for ground replay.
 The export checkpoint is the smaller of 3,000 heartbeats and
 `irStagedExportHeartbeats`.
 
-Both retries require staged export, instance processing in `equations` mode,
+If the initial checkpoint expires, the staged route may still reach
+a full focused TF1 query. A model there permits a compact retry using
+`specialize` at directly matched instances. It has a 20,000-heartbeat
+export checkpoint and runs Vampire only if the input shrinks and the
+focused second still has time left.
+
+These retries require staged export, instance processing in `equations` mode,
 `irAlternativeAttempt` and `irEncoding`. They skip clause feedback
 probes and requests containing arbitrary terms, since elaborating a term
 twice can run tactics twice. To compare the original timing on identical

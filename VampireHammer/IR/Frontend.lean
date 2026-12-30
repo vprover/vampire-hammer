@@ -1,3 +1,4 @@
+import Lean.Meta.Tactic.TryThis
 import VampireHammer.Lemma
 import VampireHammer.IR.Check
 import VampireHammer.IR.ConsequenceProjection
@@ -632,6 +633,12 @@ search, decoding, validation and replay. Without a fact list, all
 propositional hypotheses are used (`[*]`). -/
 syntax (name := vampireIR) "vampire" (irOnly)? (irSetting)* (irFacts)? (irSetting)* : tactic
 
+/-- Find a proof and suggest a checked, solver-free replay. -/
+syntax (name := vampireIRSuggest) "vampire?" (irOnly)? (irSetting)* (irFacts)? (irSetting)* : tactic
+/-- Replay saved TSTP certificates relative to this Lean file. With no
+certificates, only the Lean-side proof procedures are available. -/
+syntax (name := vampireIRReplay) "vampire_replay" (ppSpace str)* (irOnly)? (irSetting)* (irFacts)? (irSetting)* : tactic
+
 private def resolveNames (ids : Array Ident) : TacticM (Array Name) :=
   ids.mapM fun id => realizeGlobalConstNoOverloadWithInfo id
 
@@ -741,7 +748,7 @@ private def premisesClosed (collection : Premise.Collection) (specialized : Arra
 /-- Inspect named theorem statements without elaborating arbitrary hints
 twice. The ordinary collection remains responsible for actual proof terms,
 local shadowing, and diagnostics. -/
-private def goalPlan (request : Premise.Request) : TacticM UnfoldingPlan.Plan := do
+private def goalHints (request : Premise.Request) : TacticM (Array Lemma) := do
   let mut hints := #[]
   let lctx ← getLCtx
   let localHint? (decl : LocalDecl) : MetaM (Option Lemma) := do
@@ -763,7 +770,7 @@ private def goalPlan (request : Premise.Request) : TacticM UnfoldingPlan.Plan :=
     for decl in lctx do
       unless decl.isImplementationDetail do
         if let some hint ← localHint? decl then hints := hints.push hint
-  UnfoldingPlan.forGoal hints request.unfold
+  return hints
 
 /-- The premises of a refutation of the main goal, given `negatedGoal : ¬ goal`
 in the local context: the base collection, enriched (`enrichFacts`).
@@ -843,7 +850,7 @@ def goalSources (request : Premise.Request) (negatedGoal : FVarId) (definitions 
     (report? : Option FailureReport.Recorder := none) (route : String := "wide route")
     (selectedOut? : Option (IO.Ref (Array Source)) := none) :
     TacticM (Array Source × Array Expr) := do
-  let plan := { (← goalPlan request) with opened := definitions }
+  let plan := { (← UnfoldingPlan.forGoal (← goalHints request) request.unfold) with opened := definitions }
   let (sources, inhabitants, _) ← plannedSources request negatedGoal plan lemmasOut? focused cache?
     report? route selectedOut?
   return (sources, inhabitants)
@@ -999,6 +1006,7 @@ private def exportCheckpoint (heartbeats : Nat) (action : TacticM α) : TacticM 
 resulting unfolding plan and the request with the introduced
 hypotheses as goal premises. -/
 private def prepareMainGoal (request : Premise.Request)
+    (root := true)
     (report? : Option FailureReport.Recorder := none) : TacticM (UnfoldingPlan.Plan × Premise.Request) :=
   FailureReport.stage report? "goal preparation" .preparation do
     let goal ← getMainGoal
@@ -1036,8 +1044,25 @@ private def prepareMainGoal (request : Premise.Request)
         saved.restore
       let some (exposed, laws) := exposure | return (goal, #[])
       return (← goal.replaceTargetDefEq exposed, laws)
-    let (binders, prepared, plan) ←
-      GoalPreparation.introduceFirstOrderGoal goal (← goal.withContext (goalPlan request))
+    let (request, plan) ← goal.withContext do
+      let hints ← goalHints request
+      let opts ← getOptions
+      let mut request := request
+      if root && request.unfold.isEmpty && request.defeq.isEmpty &&
+          vampire.irAlignDefinitions.get opts && vampire.unfoldingPlan.get opts &&
+          SourceNormalization.unfoldMode opts == .plan then
+        let target := (← instantiateMVars (← goal.getType)).consumeMData
+        let budget ← Export.SearchBudget.create 1500
+        if vampire.irEquationClosure.get opts then
+          if let some (some name) ← budget.run (UnfoldingPlan.recursiveGoalHead? target) then
+            trace[vampire.routes] "inferred equations for {name}"
+            request := {request with defeq := #[name]}
+        if request.defeq.isEmpty && !hints.isEmpty then
+          if let some (some name) ← budget.run (UnfoldingPlan.linkedWrapper? target hints) then
+            trace[vampire.routes] "inferred unfolding of {name}"
+            request := {request with unfold := #[name]}
+      return (request, ← UnfoldingPlan.forGoal hints request.unfold)
+    let (binders, prepared, plan) ← GoalPreparation.introduceFirstOrderGoal goal plan
     let mut prepared := prepared
     let mut binders := binders
     for law in laws do
@@ -1059,8 +1084,9 @@ private def AlignmentContext.iterate (ctx : AlignmentContext) (base : Translatio
     else if i >= originalSize && fact.statement.consumeMData.isAppOf ``Not then
       normalized := normalized.push source
     else rest := rest.push source
-  let found ← Discovery.run selected (normalized ++ goals ++ rest) ctx.fixedLevels
-    (planning? := some {plan := ctx.plan, labels := ctx.labels})
+  let found ← Discovery.run selected (goals ++ normalized ++ rest) ctx.fixedLevels
+    (planning? := some { plan := ctx.plan, labels := ctx.labels
+                         alignedGoals := normalized.foldl (fun names s => names.insert s.name) {} })
   if found.facts.isEmpty then return base
   let extended ← base.enrich found.facts config ctx.fixedLevels
   logTranslation ctx.route "discovery" (base.problem.facts.size + found.facts.size) extended
@@ -1224,6 +1250,7 @@ private def exportGoalOnce (request : Premise.Request) (h : Expr) (plan : Unfold
   let options ← getOptions
   let instances := profile != .base && vampire.irInstances.get options
   let monomorphize := vampire.irInstanceMode.get options == "monomorphize"
+  let compact := profile == .focused && vampire.irInstanceMode.get options == "specialize"
   let fixedLevels ← Term.getLevelNames
   -- Focused facts also use the same constructor reductions before packing
   -- dependent terms or generating equations with a folded left side.
@@ -1297,19 +1324,19 @@ private def exportGoalOnce (request : Premise.Request) (h : Expr) (plan : Unfold
     let sources ← if instances && monomorphize then
         Instances.monomorphize sources fixedLevels (typeFallback := collected.contains)
       else pure sources
-    let sources ← profile.normalizeInstances sources fixedLevels monomorphize
+    let sources ← profile.normalizeInstances sources fixedLevels collected.contains
     let sources ← if !focused && vampire.irGuardedCarriers.get options then
         GuardedCarriers.comparisonBridges sources
       else pure sources
     pure (sources, unguardedGoals)
   -- Specializing constants to their ground instances would hide the
   -- problem's operations from the polymorphic facts in the equations mode.
-  let erasedInstances := instances && !monomorphize && vampire.irEraseInstanceSorts.get options
+  let erasedInstances := instances && !monomorphize && !compact && vampire.irEraseInstanceSorts.get options
   let namedQuantifiers ← if focused && vampire.irAlignDefinitions.get options then do
       let budget ← Export.SearchBudget.create 300
       pure ((← budget.run (sharedQuantifiers sources)).getD #[])
     else pure #[]
-  let config : ReifyConfig := { specializeInstances := instances && monomorphize
+  let config : ReifyConfig := { specializeInstances := instances && (monomorphize || compact)
                                 opaqueSets := !vampire.irSetsAsPredicates.get options
                                 erasedInstances, namedQuantifiers }
   let translation ← FailureReport.stage report? route .translation do
@@ -1424,7 +1451,7 @@ private def observePreparedGoal (command : String) (request : Premise.Request)
   FailureReport.withReport (heading := s!"{command}: failed") fun report => do
     let saved ← saveState
     try
-      let (plan, request) ← prepareMainGoal request (some report)
+      let (plan, request) ← prepareMainGoal request (report? := some report)
       withNegatedGoal (fun _ h => k request h plan report) (report? := some report)
     finally
       let messages := (← getThe Core.State).messages
@@ -1612,6 +1639,14 @@ private partial def refuteRendering (executable : String) (problem : Problem) (o
         (feedback := probe?.isSome)
     let search (clock : SearchClock) (output : Output) (abstraction : Bool)
         (recordTimeout : Bool := true) : MetaM String := do
+      if let .replay entries _ := report.certificates then
+        let some entry := Certificates.find? entries output.text | do
+          FailureReport.record (some report) route .unavailableCertificate
+          throwError "vampire_replay: no saved proof for this export ({hash output.text})"
+        let stdout := if (szsStatus? entry.stdout).isSome then entry.stdout
+          else "% SZS status Unsatisfiable\n" ++ entry.stdout
+        FailureReport.noteSearchVerdict (some report) (searchStatus stdout)
+        return stdout
       let extraArgs := arguments output abstraction
       let query := (output.text, extraArgs)
       if let some verdict := (← models.get)[query]? then
@@ -1652,6 +1687,8 @@ private partial def refuteRendering (executable : String) (problem : Problem) (o
           line.startsWith "% Termination reason:" || line.startsWith "% User error:"
         FailureReport.record (some report) route (.status verdict allowance) detail
           (original := noProofMessage output.dialect verdict)
+      if refutationStatuses.contains verdict then
+        report.certificates.remember output.text stdout
       if FailureReport.isModelVerdict verdict then
         models.modify (·.insert query verdict)
       return stdout
@@ -1684,8 +1721,15 @@ private partial def refuteRendering (executable : String) (problem : Problem) (o
         pure (some (fun output => search clock output false (recordTimeout := false)))
       else pure none
     let verdict := searchStatus stdout
+    let originalInput := output.text
     let (problem, output, decoded) ← FailureReport.stage (some report) route (.decode verdict) <|
       routeStage log? route "proof decoding" <| decodeSearchProof problem output stdout retry?
+    -- A typed retry or a proof-directed grounding depends on the
+    -- original refutation as well as the final checked instance.
+    let accept (proof : Expr) : MetaM Expr := do
+      report.certificates.accept originalInput
+      if originalInput != output.text then report.certificates.accept output.text
+      return proof
     -- A mixed-universe refutation can use incompatible type arguments.
     -- Its occurrences guide matching only. Reprove with Lean-compatible
     -- instances and replay that independent proof.
@@ -1712,7 +1756,7 @@ private partial def refuteRendering (executable : String) (problem : Problem) (o
               match ← observing (clock.slice cap fun slice =>
                 refuteRendering executable ground groundOutput inhabitants fixedLevels
                   s!"{route}/ground/cited" slice models report log?) with
-              | .ok proof => return proof
+              | .ok proof => return ← accept proof
               | .error error =>
                 if error.isInterrupt || error.isRuntime then throw error
                 routeMessage log? m!"{route} retrying ground export with all premises"
@@ -1720,22 +1764,24 @@ private partial def refuteRendering (executable : String) (problem : Problem) (o
         let (ground, groundOutput) ← FailureReport.stage (some report) route (.groundExport verdict) <|
           routeStage log? route "ground export" (groundExport problem)
         trace[vampire] "vampire: {output.dialect} proof found; proving its ground instance in {groundOutput.dialect}"
-        let some groundRetry := groundRetry? |
-          return ← refuteRendering executable ground groundOutput inhabitants fixedLevels s!"{route}/ground"
-            clock models report log?
+        let proveGround (clock : SearchClock) (timeout? : Option (IO.Ref (Option Nat))) := do
+          let proof ← refuteRendering executable ground groundOutput inhabitants fixedLevels s!"{route}/ground"
+            clock models report log? (timeout? := timeout?)
+          accept proof
+        let some groundRetry := groundRetry? | return ← proveGround clock none
         let saved ← saveState
         let timeout ← IO.mkRef none
         try
-          return ← refuteRendering executable ground groundOutput inhabitants fixedLevels s!"{route}/ground"
-            clock models report log? (timeout? := some timeout)
+          return ← proveGround clock (some timeout)
         catch error =>
           if error.isInterrupt || error.isRuntime then throw error
           if let some timedOutMs ← timeout.get then
             groundRetry.set <| some {
               timedOutMs, saved
-              run := fun clock => withOptions (fun _ => options) <|
-                refuteRendering executable ground groundOutput inhabitants fixedLevels
-                  s!"{route}/ground/outer-retry" clock models report log? }
+              run := fun clock => withOptions (fun _ => options) do
+                let proof ← refuteRendering executable ground groundOutput inhabitants fixedLevels
+                  s!"{route}/ground/outer-retry" clock models report log?
+                accept proof }
           throw error
     let replayed ← observing <| routeStage log? route "replay" do
       FailureReport.stage (some report) route (.validation verdict) (decoded.validate problem)
@@ -1758,7 +1804,7 @@ private partial def refuteRendering (executable : String) (problem : Problem) (o
       return proof
 
     match replayed with
-    | .ok proof => return proof
+    | .ok proof => return ← accept proof
     | .error error =>
       if error.isInterrupt || error.isRuntime then throw error
       let message ← error.toMessageData.toString
@@ -1788,7 +1834,7 @@ private partial def refuteRendering (executable : String) (problem : Problem) (o
       match ← observing (clock.slice cap fun slice =>
         refuteRendering executable ground groundOutput inhabitants fixedLevels
           s!"{route}/ground/replay" slice models report log?) with
-      | .ok proof => return proof
+      | .ok proof => return ← accept proof
       | .error failure =>
         if failure.isInterrupt || failure.isRuntime then throw failure
         throw error
@@ -2026,9 +2072,10 @@ private def refuteStagedFocus (request : Premise.Request) (target h : Expr)
   saved.restore (restoreInfo := false)
   return none
 
-private def enrichmentConfig (options : Options) : ReifyConfig :=
+private def enrichmentConfig (options : Options) (focused := false) : ReifyConfig :=
   let instances := vampire.irInstances.get options
-  let specialize := vampire.irInstanceMode.get options == "monomorphize"
+  let specialize := vampire.irInstanceMode.get options == "monomorphize" ||
+    (focused && vampire.irInstanceMode.get options == "specialize")
   { specializeInstances := instances && specialize
     opaqueSets := !vampire.irSetsAsPredicates.get options
     erasedInstances := instances && !specialize && vampire.irEraseInstanceSorts.get options }
@@ -2122,6 +2169,7 @@ private inductive FocusedRetry where
   | specialize (ground : IO.Ref (Option FocusedGroundRetry)) (lastSize : IO.Ref (Option Nat))
   | plan (previousSize : Nat)
   | model (previousSize : Nat)
+  | compact (previousSize : Nat)
 
 /-- A TH1 timeout or a TF1 model can hide a small first-order problem. Specialize at the instances in the focused premises, then encode
 any remaining higher-order applications. Keep the wide export independent. -/
@@ -2129,9 +2177,11 @@ private def refuteSpecializedFocus (request : Premise.Request) (h : Expr)
     (plan : UnfoldingPlan.Plan) (fixedLevels : List Name) (executable : String)
     (clock : SearchClock) (models : ModelVerdicts) (report : FailureReport.Recorder)
     (retry : FocusedRetry) : TacticM Expr := do
-  let options := (← getOptions).set `vampire.irInstanceMode "monomorphize"
+  let mode := if retry matches .compact .. then "specialize" else "monomorphize"
+  let options := (← getOptions).set `vampire.irInstanceMode mode
   let (route, options, allowance) := match retry with
     | .specialize .. => ("focused specialized route", options, 6000)
+    | .compact _ => ("focused compact route", options, 20000)
     | .model _ => ("focused model specialization", options,
         min 3000 (vampire.irStagedExportHeartbeats.get options))
     | .plan _ => ("unfolding plan route", options.set `vampire.unfoldMode "plan",
@@ -2152,7 +2202,7 @@ private def refuteSpecializedFocus (request : Premise.Request) (h : Expr)
       | .specialize ground lastSize => do
         lastSize.set (some output.text.utf8ByteSize)
         pure (some ground)
-      | .plan previousSize | .model previousSize => do
+      | .plan previousSize | .model previousSize | .compact previousSize => do
         unless output.text.utf8ByteSize < previousSize do
           throwError "vampire: retry did not reduce the previous first-order input"
         pure none
@@ -2246,7 +2296,7 @@ private def refuteMainGoal (request : Premise.Request) (plan : UnfoldingPlan.Pla
                   models report (.specialize groundRetry lastSize)
               checkpointState.restore (restoreInfo := false)
               if let some stdout ← model.get then
-                let config := enrichmentConfig options
+                let config := enrichmentConfig options (focused := true)
                 let executable ← FailureReport.stage (some report) "focused targeted route" .process vampireExecutable
                 let selectedSources ← selected.get
                 -- As on the reduced route, cap the initial query, leaving
@@ -2275,7 +2325,22 @@ private def refuteMainGoal (request : Premise.Request) (plan : UnfoldingPlan.Pla
               return proof
           beforeProbe.restore (restoreInfo := false)
         let (translation, output, inhabitants) ← exportFocused report false
-        searchFocused translation output inhabitants false
+        -- A rich export retried after the checkpoint can still leave
+        -- instance paths disconnected. Use the remaining focused time
+        -- only for a smaller rendering of the directly matched instances.
+        unless staged && specialize && output.dialect == .tf1 do
+          return ← searchFocused translation output inhabitants false
+        model.set none
+        match ← observing (searchFocused translation output inhabitants false) with
+        | .ok proof => return proof
+        | .error error =>
+          if error.isInterrupt || error.isRuntime then throw error
+          let offline := report.certificates matches .replay ..
+          unless ((← model.get).isSome || offline) && (← focusedClock.canSearch) do throw error
+          saved.restore (restoreInfo := false)
+          let executable ← FailureReport.stage (some report) "focused compact route" .process vampireExecutable
+          refuteSpecializedFocus request h plan fixedLevels executable focusedClock models report
+            (.compact output.text.utf8ByteSize)
       match focused with
       | .ok proof => return (target, ← mkLambdaFVars #[h] proof)
       | .error error =>
@@ -2336,7 +2401,7 @@ private def refuteMainGoal (request : Premise.Request) (plan : UnfoldingPlan.Pla
     -- reserve computed by `SearchClock.alternativeReserve`.
     let options ← getOptions
     let alternativeMode :=
-      if vampire.irInstanceMode.get options == "monomorphize" then "equations" else "monomorphize"
+      if vampire.irInstanceMode.get options == "equations" then "monomorphize" else "equations"
     -- Only a fact polymorphic over a class instance exports differently.
     -- A selected attribute lemma is a ground instance when monomorphizing,
     -- but in the equations mode it is exported as its polymorphic theorem.
@@ -2736,7 +2801,7 @@ private partial def proveMainGoal (request : Premise.Request) (inherited : Array
     if depth == 0 && vampire.onlyFacts.get options && !request.terms.isEmpty &&
         request.terms.size ≤ 12 && request.unfold.isEmpty && request.defeq.isEmpty then
       if ← tryDirectBeforeIndex request 0 (originalStatements := true) then return
-    let (plan, request) ← prepareMainGoal request (report? := some report)
+    let (plan, request) ← prepareMainGoal request (root := depth == 0) (report? := some report)
     let plan := { plan with opened := inherited ++ plan.opened.filter (!inherited.contains ·) }
     if depth == 0 && (← trySelectedPlan request plan) then return
     -- Newly introduced arguments can make an original rule applicable.
@@ -2824,6 +2889,38 @@ private partial def proveMainGoal (request : Premise.Request) (inherited : Array
 
 end
 
+/-- Certificate production and consumption use the same sequential route
+order. Neither may short-circuit through a cached Lean proof. -/
+private def runCertificate (request : Premise.Request) (session : Certificates.Session) :
+    TacticM Unit := do
+  let options := vampire.parallel.set (Reify.withStableHints (← getOptions)) false
+  let options := vampire.cache.set options false
+  let options := match session with
+    | .replay .. => vampire.executable.set options "<offline replay>"
+    | _ => options
+  withOptions (fun _ => options) do
+    FailureReport.withReport (certificates := session) fun report => do
+      let clock ← SearchClock.create options
+      proveMainGoal request #[] 0 clock report (vampire.leaveGoals.get options)
+
+private def replayCertificates (request : Premise.Request) (entries : Array Certificates.Entry) :
+    TacticM (Array Certificates.Entry) := do
+  let used ← IO.mkRef #[]
+  try
+    runCertificate request (.replay entries used)
+  catch error =>
+    if error.isInterrupt || error.isRuntime then throw error
+    throwError "vampire_replay: could not reconstruct the saved proof. Regenerate with `vampire?`.\n{error.toMessageData}"
+  return ← used.get
+
+/-- Close the remaining goals over their contexts before comparing two
+runs. Goal preparation introduces fresh locals and assigned metavariables. -/
+private def openStatements : TacticM (List Expr) := do
+  (← getUnsolvedGoals).mapM fun goal => goal.withContext do
+    let locals := (← getLCtx).foldl (init := #[]) fun acc decl =>
+      if decl.isImplementationDetail then acc else acc.push decl.toExpr
+    instantiateMVars (← mkForallFVars locals (← instantiateMVars (← goal.getType)) (usedLetOnly := false))
+
 elab_rules : tactic
   | `(tactic| vampire_export $[$only]? $before* $[$facts]? $after*) => withCallOptions only.isSome (before ++ after) do
     let settings := before ++ after
@@ -2878,6 +2975,46 @@ elab_rules : tactic
       FailureReport.stage (some report) route (.validation status) (proof.validate problem)
       logInfo m!"vampire: {output.dialect}, SZS status {status}, \
         {proof.steps.size} steps, {proof.symbols.size} prover symbols"
+  | `(tactic| vampire_replay $[$files:str]* $[$only]? $before* $[$facts]? $after*) =>
+    focus <| withCallOptions only.isSome (before ++ after) do
+      let request ← requestOf facts (before ++ after) only.isSome
+      let entries ← files.mapM fun file => Certificates.load file.getString
+      if entries.size > 1 && entries.any (·.query.isNone) then
+        throwError "vampire_replay: multiple files require the query headers written by `vampire?`"
+      let used ← replayCertificates request entries
+      for (file, entry) in files.zip entries do
+        unless used.contains entry do
+          throwErrorAt file "vampire_replay: certificate did not contribute to this proof"
+  | `(tactic| vampire? $[$only]? $before* $[$facts]? $after*) =>
+    focus <| withCallOptions only.isSome (before ++ after) do
+      let request ← requestOf facts (before ++ after) only.isSome
+      let found ← IO.mkRef #[]
+      let initial ← saveState
+      runCertificate request (.record found)
+      let solved ← saveState
+      let remaining ← openStatements
+      let entries ← found.get
+      initial.restore
+      -- Verify the suggestion from scratch, discarding unsuccessful routes.
+      -- If replay is unavailable the original proof is still useful.
+      try
+        let used ← replayCertificates request entries
+        -- A discarded refutation may have guided a later route. Verify
+        -- the smaller set as well before suggesting only those paths.
+        if used.size < entries.size then
+          initial.restore
+          let checked ← replayCertificates request used
+          unless checked.size == used.size do
+            throwError "the reduced set of certificates changed the proof route"
+        unless remaining == (← openStatements) do
+          throwError "the remaining goals changed during replay"
+        let paths ← used.mapM fun entry => return Syntax.mkStrLit (← Certificates.save entry)
+        let suggestion ← `(tactic| vampire_replay $[$paths:str]* $[$only]? $before* $[$facts]? $after*)
+        Meta.Tactic.TryThis.addSuggestion (← getRef) suggestion
+      catch error =>
+        if error.isInterrupt || error.isRuntime then throw error
+        solved.restore
+        logWarning m!"vampire? could not produce a verified replay suggestion: {error.toMessageData}"
   | `(tactic| vampire $[$only]? $before* $[$facts]? $after*) => focus <| withCallOptions only.isSome (before ++ after) do
     let settings := before ++ after
     let request ← requestOf facts settings only.isSome

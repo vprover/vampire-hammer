@@ -176,9 +176,13 @@ def run_test(path, output, timeout, vampire):
                 raise
             returncode = process.returncode
             timed_out = True
+    # Lean can recover from a panic during elaboration and still exit 0.
+    with log_path.open("rb") as log:
+        panicked = any(b"PANIC at " in line for line in log)
     return {
         "file": relative.as_posix(),
-        "passed": returncode == 0 and not timed_out,
+        "passed": returncode == 0 and not timed_out and not panicked,
+        "panicked": panicked,
         "returncode": returncode,
         "timed_out": timed_out,
         "seconds": round(time.monotonic() - started, 3),

@@ -213,6 +213,11 @@ private def canonicalKey (vars : Array FVarId) (e : Expr) : MetaM (Expr × List 
   let others := (collectLevelParams {} key).params.toList.filter (!canonical.contains ·)
   return (key, canonical.toList ++ others)
 
+private def stableHintsKey : Name := `VampireHammer.IR.stableHints
+
+/-- Keep local symbol names reproducible when recording and replaying certificates. -/
+def withStableHints (opts : Options) : Options := opts.setBool stableHintsKey true
+
 /-- A readable hint for the head symbol of an abstracted atom. -/
 private partial def hint (e : Expr) : MetaM String := do
   match e with
@@ -223,7 +228,12 @@ private partial def hint (e : Expr) : MetaM String := do
     | .const n _ => pure n.toString
     | .fvar x =>
       match (← getLCtx).find? x with
-      | some decl => pure decl.userName.toString
+      -- The symbol ID disambiguates locals. Macro scopes change even
+      -- between two runs of goal preparation in the same declaration.
+      | some decl =>
+        if (← getOptions).getBool stableHintsKey false then
+          pure decl.userName.eraseMacroScopes.toString
+        else pure decl.userName.toString
       | none => pure "local"
     | .lit (.natVal n) => pure s!"lit_{n}"
     | .proj s i _ => pure s!"{s}_{i}"

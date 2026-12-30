@@ -62,6 +62,40 @@ section ReplayChecks
 
 set_option vampire.onlyFacts true
 
+-- Only a selected property can justify constructing the element. In the
+-- first case the proof determines the value, in the second it is existential.
+run_meta do
+  withLocalDeclD `p (← mkArrow (mkConst ``Nat) (mkSort .zero)) fun p => do
+    let type ← mkAppM ``Subtype #[p]
+    let negated ← withLocalDeclD `n (mkConst ``Nat) fun n => mkLambdaFVars #[n] (mkNot (mkApp p n))
+    let other ← mkAppM ``Subtype #[negated]
+    for prop in #[mkApp p (mkNatLit 7), ← mkAppM ``Exists #[p]] do
+      withLocalDeclD `hp prop fun hp => do
+        let evidence : Replay.Inhabitants := { properties := #[hp], budget := ← IO.mkRef 64 }
+        let some proof ← Replay.inhabitant? type evidence | throwError "missing subtype evidence"
+        Meta.check proof
+        unless ← isDefEq (← inferType proof) (← mkAppM ``Nonempty #[type]) do
+          throwError "wrong subtype evidence"
+        if (← Replay.inhabitant? other evidence).isSome then throwError "accepted another predicate"
+        if (← Replay.inhabitant? type (some { evidence with properties := #[] })).isSome then
+          throwError "used an unselected local proof"
+
+-- A range can reach replay as a raw subtype with no instance on that
+-- spelling. The source instance still supplies a genuine value.
+example {α β : Type} [Nonempty α] (f : α → β)
+    (h : {b : β // ∃ a, f a = b} → False) : False := by
+  replay_carrier {b : β // ∃ a, f a = b} using h []
+
+example {α β : Type} [Nonempty α] (f : α → β)
+    (h : {b : β // ∃ a, b = f a} → False) : False := by
+  replay_carrier {b : β // ∃ a, b = f a} using h []
+
+set_option linter.unusedTactic false in
+example {α β : Type} (_f : α → β) (_g : β → β) : True := by
+  expect_missing_carrier {b : β // ∃ a, _f a = b}
+  expect_missing_carrier {b : β // ∃ _ : Nat, _g b = b}
+  trivial
+
 -- Mathlib supplies `One ↥S` without needing a selected `One` dictionary.
 example {G : Type u} [Group G] (S : Subgroup G) (h : ↥S → False) : False := by
   replay_carrier ↥S using h []

@@ -486,7 +486,7 @@ Polymorphic export (`irInstanceMode` "equations") takes a theorem that
 matched as itself, exported once, and the prover instantiates it wherever it
 applies; only monomorphic export needs it specialized at the term it matched. -/
 def collect (lemmas : Array Lemma) (exclude? : Option Name := none) : MetaM (Array Lemma) := do
-  let polymorphic := vampire.irInstanceMode.get (← getOptions) == "equations"
+  let polymorphic := vampire.irInstanceMode.get (← getOptions) != "monomorphize"
   collectInstances lemmas exclude? polymorphic
 
 end VampireHammer.AttributeLemmas

@@ -43,3 +43,18 @@ example (a : Nat) (x : {n : Nat // excludes a n}) : x.val ≠ a := by
       check proof
       unless ← isDefEq (← inferType proof) target do throwError "wrong subtype property"
   exact x.property
+
+-- Both projections occur under a binder. Only the outer value can supply
+-- a standalone property proof in the context consuming these facts.
+run_meta Term.TermElabM.run' do
+  let type ← Term.elabType (← `(∀ x : {n : Nat // n > 0}, ∀ y : {n : Nat // n > 1},
+    x.val > 0 ∧ y.val > 1))
+  Term.synthesizeSyntheticMVarsNoPostponing
+  forallBoundedTelescope (← instantiateMVars type) (some 1) fun _ target => do
+    let goal : Source := { name := `goal, statement := target }
+    let facts ← SubtypeProjection.observedProperties #[goal]
+    if facts.isEmpty then throwError "missing property for outer value"
+    for fact in facts do
+      let some proof := fact.proof? | throwError "missing property proof"
+      check proof
+      unless ← isDefEq (← inferType proof) fact.statement do throwError "invalid property"

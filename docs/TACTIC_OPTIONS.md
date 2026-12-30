@@ -55,6 +55,47 @@ statements of specialized lemmas, and the stage where a route failed.
 Set `trace.vampire.replay` to inspect individual proof steps during Lean replay.
 Set `vampire.outputPath` to keep the TPTP input and Vampire's output.
 
+## Saving and replaying proofs
+
+Use `vampire?` with the same premises and settings as `vampire`. For example,
+turning off direct proofs here makes the example exercise the prover.
+
+```lean
+example (P Q : Prop) (h : P) (f : P → Q) : Q := by
+  vampire? only [h, f] (directProof := false)
+```
+
+Accept the **Try this** suggestion and commit the files it names alongside
+your source. A replacement might look like this, with the actual filename
+determined by the proof.
+
+```lean
+  vampire_replay "vampire-proofs/2405708182477213771.tstp" only [h, f] (directProof := false)
+```
+
+- Paths are relative to the Lean source file. Each generated file contains
+  Vampire's TSTP proof and a comment identifying the exported problem.
+  Keep the comment when moving a proof.
+- A split goal or a grounding retry can use several proofs. The suggestion
+  lists their paths before `only`, the facts and the settings. A purely
+  Lean proof needs no files, for example `vampire_replay only [h]`.
+- To replay one existing Vampire proof, supply its TSTP file directly.
+  A single file may omit the query comment. The selected premises and
+  export must still match the proof's inputs. Replay rejects unused
+  certificates. If Lean closes the goal before replaying the supplied
+  proof, try `(directProof := false)`.
+- Both tactics bypass the proof cache and try export routes sequentially.
+  `vampire?` checks the suggestion with Vampire disabled before offering it.
+  `vampire_replay` runs the Lean preparation, export, decoding, validation
+  and proof reconstruction again. It never falls back to launching Vampire.
+  The bundled TPTP parser is still required.
+- If an edit changes the export or a certificate no longer checks, rerun
+  `vampire?` to regenerate the affected proof. An existing compiled
+  `.olean` can skip elaboration, so recheck the Lean file after editing a
+  certificate alone. If a successful search cannot be reproduced offline,
+  `vampire?` keeps the proof and reports a warning instead of suggesting a
+  replacement.
+
 ## Leaving goals open
 
 Use `vampire (leaveGoals := true)` for one call or `set_option vampire.leaveGoals true`
@@ -135,10 +176,10 @@ changing the goal.
 | `vampire.grindMaxHeartbeats` | `100000` | Heartbeat limit (in thousands) for each `grind` fallback step; 0 uses only the enclosing limit |
 | `vampire.instanceDefinitions` | `true` | Add the defining equivalence of proposition-valued class operations whose instance is declared in the current module and reduces to a logical formula |
 | `vampire.irAlignDefinitions` | `true` | Expose selected implications and align shared function arguments in `grind` and `plan` modes. Enable ground equations, unfoldings, coercions and inverses. |
-| `vampire.irAlternativeAttempt` | `true` | vampire with irInstances, when a selected fact is polymorphic over a class instance: also search the goal's export in the other irInstanceMode ("monomorphize" behind the default "equations", and the reverse), racing the other renderings in parallel mode and after they fail otherwise |
+| `vampire.irAlternativeAttempt` | `true` | For class-polymorphic premises, try "monomorphize" after "equations" and "equations" after either other mode. Parallel searches can race the alternatives. |
 | `vampire.irAlternativeShare` | `30` | Percentage reserved for the alternative instance mode in sequential search. The implicit share is 55 for monomorphic retries in `only` mode with at least four seconds remaining. An explicit value always takes precedence. |
 | `vampire.irConstructorWitness` | `true` | Try a bounded search after a selected existential equality exposes a constructor for a local value. In `only` mode also expose related facts about witnesses of selected existential hypotheses. |
-| `vampire.irEquationClosure` | `true` | Follow definitions into their equations. On the wide route this includes polymorphic premises. In grind mode the ground closure also runs when this option is disabled. |
+| `vampire.irEquationClosure` | `true` | Follow definitions into their equations. The default unfolding plan can infer equations for a recursive head of a goal equality in the current module. On the wide route this includes polymorphic premises. In grind mode the ground closure also runs when this option is disabled. |
 | `vampire.irDefinitionEquations` | `true` | Add checked equations for small definitions in ground facts and allow saturation-guided reductions during refinement. |
 | `vampire.irEncoding` | `true` | Also search higher-order inputs using their first-order encoding in TF0 or TF1. |
 | `vampire.irEncodingFirst` | `false` | vampire: try the first-order encoding of a higher-order problem before the native rendering |
@@ -148,13 +189,13 @@ changing the goal.
 | `vampire.irGroundUniverses` | `false` | vampire: make a problem whose sorts span several universes ground before the search, instead of searching it in universe-free TF1 and making the proof ground afterwards |
 | `vampire.irProofDirectedGrounding` | `true` | Briefly reprove a polymorphic refutation with grounded facts when its universes differ or replay lacks sort inhabitants |
 | `vampire.irProofSelectorProjection` | `true` | On the focused route, export a selected rule about a proof-dependent value as a guarded existence statement when the goal does not mention the selector. |
-| `vampire.irEraseInstanceSorts` | `false` | With irInstanceMode "equations": sorts do not depend on instances (`@MulAction G α inst` is the sort `MulAction(G, α)`), so facts over dependent instance binders stay polymorphic; replay recovers each instance from the symbols' recorded instance terms or by unification within its step |
+| `vampire.irEraseInstanceSorts` | `false` | With irInstanceMode "equations" or "specialize", sorts do not depend on instances (`@MulAction G α inst` is the sort `MulAction(G, α)`), so facts over dependent instance binders stay polymorphic; replay recovers each instance from the symbols' recorded instance terms or by unification within its step |
 | `vampire.irGuardedCarriers` | `true` | Export the checked predicates of observed subtype values. On the wide route, also rewrite supported indexed quantifiers to guarded natural numbers or padded packed carriers |
 | `vampire.irGuardedSections` | `true` | Represent supported dependent functions and predicates on them using guarded sections of packed fibers |
 | `vampire.irDependentTypingGuards` | `true` | Relate paired binders `x : B i` and `y : C (k x)` with a checked joint typing guard. The wide route and targeted refinement can use it when the goal mentions a matching predicate. |
 | `vampire.irIndexedInversion` | `true` | Export checked constructor exhaustiveness at observed indexed types and pass constructor witnesses to replay |
-| `vampire.irInstanceMode` | `"equations"` | vampire with irInstances: "monomorphize" specializes facts and constants at observed instances and revisits unmatched premises when new operations appear. The default "equations" keeps facts polymorphic and exports the definitional equalities between instance terms (proved by rfl) |
-| `vampire.irIterativeDiscovery` | `true` | Specialize selected polymorphic premises using operations exposed by wide alignment, then feed checked instances, equations and selectively unfolded copies back into discovery. The copies use `vampire.unfoldingPlan`. Requires instance handling, definition alignment and equations mode. |
+| `vampire.irInstanceMode` | `"equations"` | "equations" keeps polymorphic facts and adds instance equalities. "specialize" uses directly matched instances in focused search and also keeps general facts in wide search, with up to two copies per selected premise and twelve total. "monomorphize" replaces matched premises and specializes operation symbols. |
+| `vampire.irIterativeDiscovery` | `true` | Follow concrete operations from the goal and selected local hypotheses through linked facts, checked instances and unfolded copies. Requires instance handling, definition alignment and wide search in "equations" or "specialize" mode. |
 | `vampire.irInstances` | `true` | vampire: monomorphize facts with instance arguments where they meet the problem, canonicalize instances, and specialize constants to their ground instance arguments |
 | `vampire.irNaming` | `8` | Vampire's formula-naming threshold for `vampire` (0 disables naming) |
 | `vampire.irOptions` | `""` | Additional Vampire options for `vampire`, separated by spaces |
@@ -189,7 +230,7 @@ changing the goal.
 | `vampire.focusedSearch` | `true` | When more than one second remains, spend up to one second trying local and specialized premises first. If a mixed-universe refutation leads to a timeout on its full grounded query, the tactic can retry that query once before wide search, using the smaller of 500 ms and one quarter of the remaining budget. |
 | `vampire.irStagedExport` | `true` | Try a smaller checked problem when focused preprocessing reaches its heartbeat allowance. A model can trigger an additional search with checked facts derived from unresolved selected premises. |
 | `vampire.irSaturationRefinement` | `true` | On a focused model, use short goal clauses in the saturation set to select checked predicate and equality reductions, following short ground naming equations. Requires staged export, definition alignment and definition equations. |
-| `vampire.irFocusedSpecialization` | `true` | Retry at observed instances after a TH1 timeout or a TF1 model. Only TH1 reserves time in advance. A TF1 retry requires a smaller input and uses the remaining focused time. Requires staged export, instance equations, alternative attempts and first-order encoding. |
+| `vampire.irFocusedSpecialization` | `true` | Retry at observed instances after a TH1 timeout or a TF1 model. Only TH1 reserves time in advance. A TF1 retry requires a smaller input and uses the remaining focused time. After the staged fallback, a model on the full focused query triggers compact specialization. Requires staged export, instance equations, alternative attempts and first-order encoding. |
 | `vampire.irPlanRetry` | `true` | After a focused timeout, try a smaller specialized first-order input with problem-wide unfolding. Requires focused specialization, at least two seconds left and no explicit `unfoldMode`, `unfold` or `defeq` setting. Uses up to 500 ms before wide search. |
 | `vampire.irStagedExportHeartbeats` | `3000` | Lean heartbeat allowance for the initial focused export, in the same units as `maxHeartbeats`. Set to `0` to disable staged export. The focused attempts share one solver budget. |
 | `vampire.unfoldMode` | `"plan"` | In `grind` mode unfold `[reducible]` definitions in source facts and add checked implications, equations and small expanded copies. In `plan` mode unfold selected definitions throughout the problem, including with `vampire only`. |

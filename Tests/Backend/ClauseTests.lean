@@ -1,4 +1,4 @@
-import VampireHammer.Clause
+import VampireHammer.Backend.Common
 
 open VampireHammer.Clause
 
@@ -212,3 +212,23 @@ example {α : Type} (a b : α) (A R : Prop) :
   · exact .cons (by simp) .nil
   · exact main
   · exact alignedSide
+
+open Lean Meta VampireHammer.ClauseMeta in
+run_meta do
+  let a := mkNatLit 0
+  let b := mkNatLit 1
+  let ab ← mkEq a b
+  let ba ← mkEq b a
+  let quantified := mkForall `p .default (mkSort .zero) (mkBVar 0)
+  let dependent := mkForall `h .default ab
+    (mkApp3 (mkConst ``Eq [.zero]) ab (mkBVar 0) (mkBVar 0))
+  for literal in #[quantified, dependent] do
+    unless (← VampireHammer.Backend.Internal.notArgument? literal).isNone do
+      throwError "dependent quantifier matched a negation"
+    unless (← literalEquivalent? literal (mkConst ``True)).isNone do
+      throwError "dependent quantifier matched a negative literal"
+  for (left, right) in #[(ab, ba), (mkNot ab, mkNot ba)] do
+    let some proof ← literalEquivalent? left right | throwError "missing symmetry proof"
+    check proof
+    unless ← isDefEq (← inferType proof) (mkApp2 (mkConst ``Iff) left right) do
+      throwError "incorrect symmetry proof"

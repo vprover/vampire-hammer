@@ -153,6 +153,8 @@ structure Inhabitants where
   hints : Array Expr := #[]
   /-- Candidate values from the local context. -/
   candidates : Array Expr := #[]
+  /-- Proofs from the actual export, including selected membership facts. -/
+  properties : Array Expr := #[]
   budget : IO.Ref Nat
 
 /-- Fixed inputs of one replay. -/
@@ -225,6 +227,54 @@ private def checkedEvidence? (expected : Expr) (find : MetaM (Option Expr)) :
       throw error
   saved.restore
   return none
+
+/-- Unfolding can erase the name of a range and hence its registered
+Nonempty instance. An inhabitant of the source gives a checked element
+of {x // ∃ y, f y = x}, also when the equality is reversed. -/
+private def rangeElement? (base pred : Expr) : MetaM (Option Expr) :=
+  withLocalDeclD `x base fun x => do
+    let property ← whnfD (mkApp pred x)
+    unless property.isAppOfArity ``Exists 2 do return none
+    let domain := property.appFn!.appArg!
+    if domain.containsFVar x.fvarId! then return none
+    let some inst ← synthInstance? (← mkAppM ``Nonempty #[domain]) | return none
+    let y ← mkAppM ``Classical.choice #[inst]
+    let relation := property.appArg!
+    let some (_, lhs, rhs) := (mkApp relation y).headBeta.eq? | return none
+    let value := if lhs == x then rhs else lhs
+    unless (lhs == x || rhs == x) && !value.containsFVar x.fvarId! do return none
+    let proof ← mkAppOptM ``Exists.intro #[domain, relation.replaceFVar x value, y, ← mkEqRefl value]
+    return some (← mkAppOptM ``Subtype.mk #[base, pred, value, proof])
+
+/-- Recover a subtype element from a selected proof of its predicate or
+of the corresponding existential. Inferring the element from the proof
+also works when it was never exported as a separate constant. -/
+private def subtypeEvidence? (type nonempty : Expr) (properties : Array Expr) :
+    MetaM (Option Expr) := do
+  let reduced ← whnfD type
+  unless reduced.isAppOfArity ``Subtype 2 do return none
+  let base := reduced.appFn!.appArg!
+  let pred := reduced.appArg!
+  let budget ← Export.SearchBudget.create 512
+  return (← budget.run do
+    if let some proof ← checkedEvidence? nonempty (do
+        let some value ← rangeElement? base pred | return none
+        return some (← mkAppM ``Nonempty.intro #[value])) then return some proof
+    for proof in properties do
+      let result ← checkedEvidence? nonempty <| withNewMCtxDepth do
+        let statement ← inferType proof
+        let (x, hx) ← if statement.isAppOfArity ``Exists 2 &&
+            (← isDefEq statement (← mkAppM ``Exists #[pred])) then
+            pure (← mkAppM ``Classical.choose #[proof], ← mkAppM ``Classical.choose_spec #[proof])
+          else do
+            let x ← mkFreshExprMVar base
+            unless ← isDefEq (mkApp pred x).headBeta statement do return none
+            pure (← instantiateMVars x, proof)
+        if x.hasMVar then return none
+        let value ← mkAppOptM ``Subtype.mk #[base, pred, x, hx]
+        return some (← mkAppM ``Nonempty.intro #[value])
+      if result.isSome then return result
+    return none).join
 
 private def oneEvidence? (type : Expr) (u level : Level) : MetaM (Option Expr) := do
   let .some inst ← trySynthInstance (mkApp (mkConst ``One [u]) type) | return none
@@ -377,6 +427,7 @@ def inhabitant? (type : Expr) (evidence? : Option Inhabitants := none) :
     if ← isDefEq (← inferType value) type then return some (intro value)
   if let some value ← Export.Internal.localDomainWitness type evidence.candidates evidence.budget 3 then
     return some (intro value)
+  if let some proof ← subtypeEvidence? type nonempty evidence.properties then return some proof
   if type.isForall then
     let budget ← Export.SearchBudget.create 256
     return (← budget.run (checkedEvidence? nonempty do
@@ -1605,7 +1656,9 @@ private def signatureCandidates (problem : Problem) (output : Output) : MetaM (A
 the problem's own constants. -/
 private def problemEvidence (problem : Problem) (output : Output) (inhabitants : Array Expr) :
     MetaM Inhabitants := do
-  return { hints := inhabitants, budget := ← IO.mkRef 64
+  let properties := problem.facts.filterMap fun fact =>
+    if fact.role == .axiom && fact.tyParams.isEmpty then fact.proof? else none
+  return { hints := inhabitants, properties, budget := ← IO.mkRef 64
            candidates := (← Export.Internal.localWitnessCandidates) ++
              (← signatureCandidates problem output) }
 

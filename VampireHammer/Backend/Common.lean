@@ -126,7 +126,7 @@ private def orArguments? (type : Expr) : MetaM (Option (Expr × Expr)) := do
 /-- Recognize a negative literal after Lean has unfolded `Not` to `A → False`. -/
 def notArgument? (type : Expr) : MetaM (Option Expr) := do
   let type ← whnf type
-  unless type.isForall do
+  unless type.isForall && !type.bindingBody!.hasLooseBVars do
     return none
   unless ← isProp type.bindingDomain! do
     return none

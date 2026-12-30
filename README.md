@@ -46,6 +46,12 @@ Per-call settings include
 `(unfold := [f])`, `(defeq := [f])` and any option as `(name := value)`, for
 example `(timeLimit := 20)` for `vampire.timeLimit`.
 
+Use `vampire?` to find a proof and get a checked `vampire_replay`
+suggestion. Accept it and commit the referenced `.tstp` files in
+`vampire-proofs/` next to your Lean file. Re-elaboration reconstructs
+the proof in Lean without running Vampire. See
+[saving and replaying proofs](docs/TACTIC_OPTIONS.md#saving-and-replaying-proofs).
+
 To finish a proof by hand, use `(leaveGoals := true)`. Here VampireHammer
 proves the first conjunct from `hp` and leaves `Q` for the next tactic.
 

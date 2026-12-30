@@ -21,6 +21,30 @@ axiom other : f false = false
 private def source (name : Name) : MetaM Source := do
   return { name, statement := (← getConstInfo name).type, proof? := some (mkConst name) }
 
+-- Keep a general law alongside the instances reached from the original
+-- problem. The new occurrence of g must not start a second matching round.
+set_option vampire.irInstanceMode "specialize" in
+run_meta do
+  let rules ← #[``fg, ``gh].mapM source
+  let inputs := #[← source ``observed, ← source ``other] ++ rules
+  let result ← ExportProfile.wide.normalizeInstances inputs [] (fun _ => true)
+  unless (result.extract 0 inputs.size).map (·.statement) == inputs.map (·.statement) do
+    throwError "instance specialization changed an original premise"
+  let extra := result.extract inputs.size result.size
+  let copies := extra.filter fun s => s.proof?.any (·.getAppFn.isConstOf ``fg)
+  unless copies.size == 2 && !extra.any (fun s => s.proof?.any (·.getAppFn.isConstOf ``gh)) do
+    throwError "expected exactly the two observed instances of fg"
+  for copy in copies do
+    let some proof := copy.proof? | throwError "missing specialization proof"
+    check proof
+    unless ← isDefEq (← inferType proof) copy.statement do throwError "invalid instance"
+  let compact ← ExportProfile.focused.normalizeInstances inputs [] (fun _ => true)
+  unless compact.size == 5 && compact.back!.name == ``gh &&
+      !compact.any (·.name == ``fg) && copies.all (fun c => compact.any (·.statement == c.statement)) do
+    throwError "expected only direct matches in the focused export"
+  let skipped ← ExportProfile.wide.normalizeInstances inputs [] (fun _ => false)
+  unless skipped.size + 2 == result.size do throwError "specialized an unselected law"
+
 run_meta do
   let rules ← #[``last, ``gh, ``fg].mapM source
   let seed ← source ``observed
@@ -41,6 +65,31 @@ run_meta do
   unless capped.facts.size == 3 do throwError "per-premise limit"
   let invalid := { (← source ``fg) with proof? := some (mkConst ``last) }
   unless (← Discovery.run #[invalid] seeds []).facts.isEmpty do throwError "bad proof accepted"
+
+-- A generated equation can predate the match that makes it useful.
+-- A disjoint instance of the same head must not consume the rule budget.
+axiom link : g 0 = h 0
+axiom linkBool : g false = h false
+
+run_meta do
+  let goal := { (← source ``observed) with role := .negatedConjecture }
+  let noise ← source ``other
+  let rules ← #[``fg, ``last].mapM source
+  let seeds := #[noise, ← source ``linkBool, ← source ``link, goal]
+  let relevant ← Discovery.run rules seeds []
+  let heads := relevant.facts.filterMap fun f => f.proof?.bind (·.getAppFn.constName?)
+  unless heads == #[``fg, ``last] do
+    throwError "expected fg to activate the Nat link and then last, got {heads}"
+  for fact in relevant.facts do
+    unless fact.statement.getUsedConstants.contains ``Nat do
+      throwError "unrelated Bool operation started a chain"
+  let tight ← Discovery.run rules seeds [] {perPremise := 1, facts := 1}
+  unless tight.facts.size == 1 && tight.facts[0]!.statement.getUsedConstants.contains ``Nat do
+    throwError "a background fact displaced the goal"
+  let localPlan : Discovery.Planning := {
+    plan := {}, labels := ({} : Std.HashMap Name VampireHammer.DTr).insert noise.name (.leaf "lctxLem h") }
+  let both ← Discovery.run rules seeds [] (planning? := some localPlan)
+  unless both.facts.size == 4 do throwError "a selected local hypothesis must start its own chain"
 
 -- The second match is possible only after extracting the equation of wrap.
 noncomputable def wrap {α : Type} [Ops α] (x : α) := h x

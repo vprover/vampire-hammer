@@ -35,7 +35,9 @@ def observedProperties (sources : Array Source) : MetaM (Array Source) := do
   let seen ← IO.mkRef ({} : Std.HashSet Expr)
   let out ← IO.mkRef (#[] : Array Source)
   for source in sources do
-    Meta.forEachExpr source.statement fun e => do
+    -- Keep binders closed so the loose-variable check below excludes
+    -- projections whose values would escape the traversal's scope.
+    source.statement.forEach fun e => do
       let some x := projected? e | return
       if x.hasLooseBVars || x.hasMVar || (← seen.get).contains x then return
       seen.modify (·.insert x)

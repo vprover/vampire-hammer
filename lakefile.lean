@@ -92,13 +92,35 @@ private def prepareVampireSubmodules (source : FilePath) : LogIO Unit := do
 private def compileVampire (source build : FilePath) : LogIO Unit := do
   let jobs ← vampireJobs
   logInfo s!"building Vampire in {build} with {jobs} parallel jobs"
-  proc { cmd := "cmake", args := #["-S", source.toString, "-B", build.toString,
+  -- Vampire uses POSIX process APIs. Scope Cygwin to the prover build
+  -- so Lean and the parser still use the native Windows toolchain.
+  let cygwin? ← if Platform.isWindows then do
+      let root := (← IO.getEnv "VAMPIRE_CYGWIN_ROOT").getD "C:/cygwin64"
+      let bin := FilePath.mk root / "bin"
+      unless ← (bin / "cmake.exe").pathExists do
+        error "Install Cygwin with cmake, make and gcc-g++ and set VAMPIRE_CYGWIN_ROOT to its root directory."
+      pure (some bin)
+    else pure none
+  let cmake := cygwin?.map (· / "cmake.exe") |>.getD (FilePath.mk "cmake")
+  let env ← if let some bin := cygwin? then do
+      let path := (← IO.getEnv "PATH").getD ""
+      pure #[("PATH", some s!"{bin};{path}")]
+    else pure #[]
+  let cmakePath (path : FilePath) : LogIO String := do
+    let some bin := cygwin? | return path.toString
+    let posix ← captureProc { cmd := (bin / "cygpath.exe").toString, args := #["-au", path.toString] }
+    return posix.trimAscii.toString
+  let sourceDir ← cmakePath source
+  let buildDir ← cmakePath build
+  proc { cmd := cmake.toString, env, args := #["-S", sourceDir, "-B", buildDir,
     "-DCMAKE_BUILD_TYPE=Release",
-    s!"-DCMAKE_RUNTIME_OUTPUT_DIRECTORY_RELEASE={build}",
+    s!"-DCMAKE_RUNTIME_OUTPUT_DIRECTORY_RELEASE={buildDir}",
     if vampireStatic then "-DBUILD_SHARED_LIBS=OFF" else "-DBUILD_SHARED_LIBS=ON",
     "-DTHREADS_PREFER_PTHREAD_FLAG=ON"] }
-  proc { cmd := "cmake", args := #["--build", build.toString, "--config", "Release", "--target", "vampire",
+  proc { cmd := cmake.toString, env, args := #["--build", buildDir, "--config", "Release", "--target", "vampire",
     "--parallel", toString jobs] }
+  if cygwin?.isSome then
+    proc { cmd := cmake.toString, env, args := #["-E", "copy_if_different", "/usr/bin/cygwin1.dll", buildDir] }
 
 /-- Fetch the pinned Vampire commit (shallow), initialize its required
 submodules, and build a Release binary. The build is

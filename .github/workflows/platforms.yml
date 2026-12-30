@@ -1,4 +1,4 @@
-name: Windows diagnostics
+name: Platform builds
 on:
   push:
     branches: [main, ci/platforms]
@@ -16,11 +16,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2022]
+        os: [ubuntu-24.04, macos-26, windows-2022]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75
     steps:
-      - uses: actions/checkout@v4
+      - name: Keep Unix line endings for the Cygwin build
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - name: Install elan on Unix
@@ -39,20 +42,37 @@ jobs:
           "$HOME\.elan\bin" >> $env:GITHUB_PATH
       - name: Check Lean toolchain
         run: lake --version
-      - name: Isolate parser and compiler errors
+      - name: Install Cygwin for the Windows prover
+        if: runner.os == 'Windows'
+        uses: cygwin/cygwin-install-action@v6
+        id: cygwin
+        with:
+          packages: gcc-g++,make,cmake
+          add-to-path: false
+      - name: Build library, parser and bundled Vampire
+        env:
+          VAMPIRE_CYGWIN_ROOT: ${{ steps.cygwin.outputs.root }}
         shell: bash
         run: |
-          check() {
-            if ! lake -R -KbuildVampire=false build "$@" 2>&1 | tee diagnostic.log; then
-              python - <<'PY'
-          from pathlib import Path
-          lines = Path('diagnostic.log').read_text(errors='replace').splitlines()
-          errors = [l for l in lines if any(p in l.lower() for p in ('error', 'failed', 'undefined', 'unrecognized', 'not found', 'cannot'))]
-          for line in (errors or lines[-8:])[:8]:
-              print('::error::' + line[:500].replace('%', '%25'))
-          PY
-              exit 1
-            fi
-          }
-          check tptp_parser/libtptp_cparser
-          check
+          if ! lake build 2>&1 | tee build.log; then
+            grep -Ei 'error:|failed|undefined reference|unrecognized|not found|cannot|fatal error|no such file' build.log |
+              cut -c1-400 | head -10 | sed 's/^/::error::/' || true
+            exit 1
+          fi
+      - name: Check external proof replay
+        shell: bash
+        run: |
+          cat > Smoke.lean <<'LEAN'
+          import VampireHammer
+          set_option vampire.directProof false
+          set_option vampire.cache false
+          set_option vampire.diskCache false
+          set_option vampire.use_portfolio false
+          set_option trace.vampire.routes true
+          theorem smoke (P Q : Prop) (h : P) (f : P → Q) : Q := by
+            vampire only [h, f]
+          #print axioms smoke
+          LEAN
+          lake lean Smoke.lean 2>&1 | tee smoke.log
+          grep -F 'replayed successfully' smoke.log
+          ! grep -E 'PANIC at |sorryAx' smoke.log

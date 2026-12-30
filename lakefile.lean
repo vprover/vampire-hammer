@@ -10,7 +10,7 @@ Optional tests and benchmarks use `mathlib=true`.
 package vampire_hammer where
   preferReleaseBuild := true
   releaseRepo := "https://github.com/vprover/vampire-hammer"
-  version := v!"0.1.0"
+  version := v!"4.37.1"
   extraDepTargets := #[`vampire]
 
 require tptp_parser from "vendor/tptp_parser"

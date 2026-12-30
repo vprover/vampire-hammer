@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-26, windows-2022]
+        os: [ubuntu-24.04, macos-15-intel, macos-26, windows-2022]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75
     steps:
@@ -55,7 +55,7 @@ jobs:
         shell: bash
         run: |
           if ! lake build 2>&1 | tee build.log; then
-            grep -Ei 'error:|failed|undefined reference|unrecognized|not found|cannot|fatal error|no such file' build.log |
+            grep -Ei 'error:|undefined reference|unrecognized|cannot|no such file|no rule to make|\*\*\*' build.log |
               cut -c1-400 | head -10 | sed 's/^/::error::/' || true
             exit 1
           fi

@@ -112,7 +112,12 @@ private def compileVampire (source build : FilePath) : LogIO Unit := do
     return posix.trimAscii.toString
   let sourceDir ← cmakePath source
   let buildDir ← cmakePath build
-  proc { cmd := cmake.toString, env, args := #["-S", sourceDir, "-B", buildDir,
+  -- CMake prefers gmake even when it comes from a native Windows
+  -- toolchain that cannot resolve Cygwin's /cygdrive paths.
+  let generatorArgs := if cygwin?.isSome then
+      #["-G", "Unix Makefiles", "-DCMAKE_MAKE_PROGRAM=/usr/bin/make.exe", "-DCCACHE_PROGRAM=OFF"]
+    else #[]
+  proc { cmd := cmake.toString, env, args := generatorArgs ++ #["-S", sourceDir, "-B", buildDir,
     "-DCMAKE_BUILD_TYPE=Release",
     s!"-DCMAKE_RUNTIME_OUTPUT_DIRECTORY_RELEASE={buildDir}",
     if vampireStatic then "-DBUILD_SHARED_LIBS=OFF" else "-DBUILD_SHARED_LIBS=ON",
